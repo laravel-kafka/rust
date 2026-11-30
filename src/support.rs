@@ -1,0 +1,273 @@
+//! Helpers shared by producers and consumers.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use rdkafka::error::RDKafkaErrorCode;
+
+use crate::error::{Error, Result};
+
+/// Conditionally call a builder method, like the `Conditionable` trait of Laravel.
+///
+/// ```
+/// use laravel_kafka::{Conditionable, Kafka};
+///
+/// let debug = false;
+/// let builder = Kafka::publish()
+///     .on_topic("orders")
+///     .when(debug, |builder| builder.with_debug_enabled(true));
+/// ```
+pub trait Conditionable: Sized {
+    /// Apply the callback when the condition is true.
+    fn when(self, condition: bool, callback: impl FnOnce(Self) -> Self) -> Self {
+        if condition { callback(self) } else { self }
+    }
+
+    /// Apply the callback when the condition is false.
+    fn unless(self, condition: bool, callback: impl FnOnce(Self) -> Self) -> Self {
+        self.when(!condition, callback)
+    }
+}
+
+/// Sleeps between retries. Replace it in tests to avoid waiting.
+#[async_trait]
+pub trait Sleeper: Send + Sync + 'static {
+    async fn sleep(&self, duration: Duration);
+}
+
+/// Sleeps with tokio.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeSleeper;
+
+#[async_trait]
+impl Sleeper for NativeSleeper {
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// Retries an operation when it fails with one of the retryable errors, doubling the
+/// delay between attempts.
+pub struct Retryable<'a> {
+    sleeper: &'a dyn Sleeper,
+    maximum_retries: u32,
+    retryable_errors: Option<&'a [RDKafkaErrorCode]>,
+}
+
+impl<'a> Retryable<'a> {
+    /// Retry only on the given error codes, or on any error when `retryable_errors` is `None`.
+    pub fn new(
+        sleeper: &'a dyn Sleeper,
+        maximum_retries: u32,
+        retryable_errors: Option<&'a [RDKafkaErrorCode]>,
+    ) -> Self {
+        Self {
+            sleeper,
+            maximum_retries,
+            retryable_errors,
+        }
+    }
+
+    pub async fn retry<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.retry_with(operation, Duration::from_secs(1), true).await
+    }
+
+    pub async fn retry_with<T, F, Fut>(
+        &self,
+        mut operation: F,
+        initial_delay: Duration,
+        exponentially: bool,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut retries = 0;
+        let mut delay = initial_delay;
+
+        loop {
+            match operation().await {
+                Ok(value) => return Ok(value),
+                Err(error) if retries < self.maximum_retries && self.is_retryable(&error) => {
+                    self.sleeper.sleep(delay).await;
+                    retries += 1;
+
+                    if exponentially {
+                        delay *= 2;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn is_retryable(&self, error: &Error) -> bool {
+        match self.retryable_errors {
+            None => true,
+            Some(codes) => error
+                .kafka_error_code()
+                .map(|code| codes.contains(&code))
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Counts consumed messages.
+#[derive(Debug)]
+pub struct MessageCounter {
+    max_messages: i64,
+    count: AtomicU64,
+}
+
+impl MessageCounter {
+    /// A counter without a limit when `max_messages` is negative.
+    pub fn new(max_messages: i64) -> Self {
+        Self {
+            max_messages,
+            count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn add(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn messages_counted(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    pub fn max_messages_limit_reached(&self) -> bool {
+        self.max_messages >= 0 && self.messages_counted() as i64 == self.max_messages
+    }
+}
+
+/// A timer that times out after the given duration, or never.
+#[derive(Debug)]
+pub(crate) struct Timer {
+    started: Instant,
+    duration: Option<Duration>,
+}
+
+impl Timer {
+    pub(crate) fn start(duration: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            duration: Some(duration),
+        }
+    }
+
+    pub(crate) fn infinite() -> Self {
+        Self {
+            started: Instant::now(),
+            duration: None,
+        }
+    }
+
+    pub(crate) fn is_timed_out(&self) -> bool {
+        self.duration
+            .map(|duration| self.started.elapsed() >= duration)
+            .unwrap_or(false)
+    }
+}
+
+/// The current time, in seconds since the epoch.
+pub(crate) fn current_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A value that can be read and replaced atomically.
+#[derive(Debug, Default)]
+pub(crate) struct AtomicTimestamp(AtomicI64);
+
+impl AtomicTimestamp {
+    pub(crate) fn get(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set(&self, value: i64) {
+        self.0.store(value, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub(crate) struct FakeSleeper(pub Mutex<Vec<Duration>>);
+
+    #[async_trait]
+    impl Sleeper for FakeSleeper {
+        async fn sleep(&self, duration: Duration) {
+            self.0.lock().unwrap().push(duration);
+        }
+    }
+
+    fn timed_out() -> Error {
+        Error::Consumer {
+            message: "timed out".into(),
+            code: Some(RDKafkaErrorCode::RequestTimedOut),
+        }
+    }
+
+    #[tokio::test]
+    async fn it_retries_retryable_errors_with_exponential_backoff() {
+        let sleeper = FakeSleeper::default();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let codes = [RDKafkaErrorCode::RequestTimedOut];
+        let retryable = Retryable::new(&sleeper, 3, Some(&codes));
+
+        let result: Result<()> = retryable
+            .retry(|| {
+                let attempts = attempts.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(timed_out())
+                }
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            *sleeper.0.lock().unwrap(),
+            vec![Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)]
+        );
+    }
+
+    #[tokio::test]
+    async fn it_does_not_retry_other_errors() {
+        let sleeper = FakeSleeper::default();
+        let codes = [RDKafkaErrorCode::RequestTimedOut];
+        let retryable = Retryable::new(&sleeper, 3, Some(&codes));
+
+        let result: Result<()> = retryable.retry(|| async { Err(Error::MessageIdNotSet) }).await;
+
+        assert!(matches!(result, Err(Error::MessageIdNotSet)));
+        assert!(sleeper.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_message_counter_detects_the_limit() {
+        let counter = MessageCounter::new(2);
+        counter.add();
+        assert!(!counter.max_messages_limit_reached());
+        counter.add();
+        assert!(counter.max_messages_limit_reached());
+
+        let unlimited = MessageCounter::new(-1);
+        unlimited.add();
+        assert!(!unlimited.max_messages_limit_reached());
+    }
+}
