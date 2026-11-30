@@ -1,0 +1,322 @@
+//! Tests against a real Kafka cluster. They are skipped unless `LARAVEL_KAFKA_TEST_BROKERS` is
+//! set, and the Avro tests also need `LARAVEL_KAFKA_TEST_SCHEMA_REGISTRY`.
+//!
+//! ```sh
+//! docker compose up -d
+//! LARAVEL_KAFKA_TEST_BROKERS=localhost:9092 \
+//! LARAVEL_KAFKA_TEST_SCHEMA_REGISTRY=http://localhost:8081 \
+//! cargo test --all-features --test live
+//! ```
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use laravel_kafka::{Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig};
+use serde_json::json;
+
+fn brokers() -> Option<String> {
+    std::env::var("LARAVEL_KAFKA_TEST_BROKERS")
+        .ok()
+        .filter(|brokers| !brokers.is_empty())
+}
+
+fn unique(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4())
+}
+
+fn factory(brokers: String) -> Factory {
+    Factory::new(KafkaConfig {
+        brokers,
+        consumer_timeout_ms: 1000,
+        offset_reset: "earliest".into(),
+        consumer_group_id: unique("group"),
+        ..KafkaConfig::default()
+    })
+    .with_restart_signal_store(laravel_kafka::restart::MemoryRestartSignalStore::default())
+}
+
+type Received = Arc<Mutex<Vec<ConsumerMessage>>>;
+
+async fn drain(factory: &Factory, topic: &str) -> Vec<ConsumerMessage> {
+    let received: Received = Arc::new(Mutex::new(Vec::new()));
+    let handled = received.clone();
+
+    factory
+        .consumer([topic])
+        .with_option("enable.partition.eof", true)
+        .stop_after_last_message(true)
+        .with_max_time(60)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    received.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn messages_round_trip_through_a_real_cluster() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers);
+    let topic = unique("orders");
+
+    for id in 0..3 {
+        factory
+            .publish()
+            .on_topic(&topic)
+            .with_kafka_key(format!("order-{id}"))
+            .with_body_key("id", id)
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let messages = drain(&factory, &topic).await;
+    let ids: Vec<i64> = messages
+        .iter()
+        .map(|message| message.body()["id"].as_i64().unwrap())
+        .collect();
+
+    assert_eq!(ids, vec![0, 1, 2]);
+    assert_eq!(messages[0].key_str(), Some("order-0"));
+}
+
+#[tokio::test]
+async fn a_stopped_consumer_leaves_the_failed_message_for_the_next_consumer() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers);
+    let topic = unique("orders");
+
+    for id in 0..3 {
+        factory
+            .publish()
+            .on_topic(&topic)
+            .with_body_key("id", id)
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let error = factory
+        .consumer([topic.as_str()])
+        .stop_on_failure(true)
+        .with_max_time(60)
+        .with_handler(|message: ConsumerMessage, _consumer: Consumer| async move {
+            match message.body()["id"].as_i64() {
+                Some(1) => Err(HandlerError::msg("failed").into()),
+                _ => Ok(()),
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::StoppedOnFailure { offset: 1, .. }));
+
+    let ids: Vec<i64> = drain(&factory, &topic)
+        .await
+        .iter()
+        .map(|message| message.body()["id"].as_i64().unwrap())
+        .collect();
+
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn failed_messages_reach_the_dead_letter_queue() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers);
+    let topic = unique("orders");
+    let failures = Arc::new(AtomicUsize::new(0));
+
+    factory
+        .publish()
+        .on_topic(&topic)
+        .with_kafka_key("order-1")
+        .with_body(json!({"id": 1}))
+        .send()
+        .await
+        .unwrap();
+
+    let counter = failures.clone();
+    factory
+        .consumer([topic.as_str()])
+        .with_dlq()
+        .with_option("enable.partition.eof", true)
+        .stop_after_last_message(true)
+        .with_max_time(60)
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(HandlerError::msg("invalid order").with_context("reason", "test").into())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(failures.load(Ordering::SeqCst), 1);
+
+    let dead_letters = drain(&factory, &format!("{topic}-dlq")).await;
+
+    assert_eq!(dead_letters.len(), 1);
+    assert_eq!(dead_letters[0].key_str(), Some("order-1"));
+    assert_eq!(dead_letters[0].header("kafka_throwable_message"), Some("invalid order"));
+    assert_eq!(dead_letters[0].header("reason"), Some("test"));
+}
+
+#[cfg(feature = "avro")]
+#[tokio::test]
+async fn avro_messages_round_trip_through_the_schema_registry() {
+    use laravel_kafka::serializers::avro::{
+        AvroDeserializer, AvroSchemaRegistry, AvroSerializer, CachedSchemaRegistry, KafkaAvroSchema,
+    };
+
+    let (Some(brokers), Ok(registry_url)) = (brokers(), std::env::var("LARAVEL_KAFKA_TEST_SCHEMA_REGISTRY")) else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS or LARAVEL_KAFKA_TEST_SCHEMA_REGISTRY is not set.");
+        return;
+    };
+
+    let topic = unique("orders");
+    let subject = format!("{topic}-value");
+    let schema =
+        r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"int"},{"name":"customer","type":"string"}]}"#;
+
+    let response = reqwest::Client::new()
+        .post(format!("{registry_url}/subjects/{subject}/versions"))
+        .header("Content-Type", "application/vnd.schemaregistry.v1+json")
+        .json(&json!({ "schema": schema }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "The schema could not be registered: {}",
+        response.status()
+    );
+
+    let mut registry = AvroSchemaRegistry::new(CachedSchemaRegistry::new(registry_url));
+    registry.add_body_schema_mapping_for_topic(topic.clone(), KafkaAvroSchema::new(subject));
+    let registry = Arc::new(registry);
+
+    let factory = factory(brokers);
+
+    factory
+        .publish()
+        .on_topic(&topic)
+        .using_serializer(AvroSerializer::new(registry.clone()))
+        .with_body(json!({"id": 1, "customer": "Mateus"}))
+        .send()
+        .await
+        .unwrap();
+
+    let received: Received = Arc::new(Mutex::new(Vec::new()));
+    let handled = received.clone();
+
+    factory
+        .consumer([topic.as_str()])
+        .using_deserializer(AvroDeserializer::new(registry))
+        .with_option("enable.partition.eof", true)
+        .stop_after_last_message(true)
+        .with_max_time(60)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].body(), &json!({"id": 1, "customer": "Mateus"}));
+    assert_eq!(received[0].payload().unwrap()[0], 0);
+}
+
+#[derive(Default)]
+struct Orders(Mutex<Vec<i64>>);
+
+async fn store_order(message: ConsumerMessage, orders: laravel::container::Inject<Orders>) -> laravel::Result<()> {
+    orders
+        .0
+        .lock()
+        .unwrap()
+        .push(message.body()["id"].as_i64().unwrap_or_default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_application_publishes_and_its_consume_command_consumes() {
+    use laravel::testing::MakesConsoleRequests;
+
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let topic = unique("orders");
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([
+            ("KAFKA_BROKERS", brokers),
+            ("KAFKA_OFFSET_RESET", "earliest".to_owned()),
+            ("KAFKA_CONSUMER_DEFAULT_TIMEOUT", "1000".to_owned()),
+        ]))
+        .with_providers(|providers| {
+            providers.add(laravel_kafka::KafkaServiceProvider::new().consumer("orders", store_order));
+        })
+        .with_services(|services| {
+            services.instance(Orders::default());
+        })
+        .create();
+
+    app.scope(async || {
+        for id in 1..=2 {
+            laravel_kafka::Kafka::publish()
+                .on_topic(&topic)
+                .with_body_key("id", id)
+                .send()
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+
+    app.command(&format!(
+        "kafka:consume --topics={topic} --consumer=orders --groupId={} --maxMessage=2 --maxTime=60",
+        unique("group")
+    ))
+    .await
+    .assert_successful();
+
+    assert_eq!(*app.resolve::<Orders>().await.0.lock().unwrap(), vec![1, 2]);
+}
