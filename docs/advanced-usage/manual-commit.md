@@ -5,16 +5,17 @@ weight: 5
 
 Manual commit gives you complete control over when message offsets are committed to Kafka. This provides stronger processing guarantees than auto commit.
 
-By default, consumers use auto commit, which commits the offset of each message after your handler runs, even when it fails (see [handling failed messages](/consuming-messages/handling-failed-messages)). With manual commit, you decide when each message is committed. That allows at-least-once delivery (messages are committed only after they are processed), custom commit strategies such as batch or conditional commits, and asynchronous commits for better throughput.
+By default, consumers use auto commit, which commits the offset of each message after your handler runs, even when it fails (see [handling failed messages](/consuming-messages/handling-failed-messages)). With manual commit, you decide when each message is committed. That allows at least once delivery (messages are committed only after they are processed), custom commit strategies such as batch or conditional commits, and asynchronous commits for better throughput.
 
 ### Enabling manual commit
 
-Call `with_manual_commit()` when building your consumer, and take the `Consumer` as an argument of your handler:
+Add the `manual_commit` option to your consumer, and take the `Consumer` as an argument of your handler:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Kafka};
+use laravel_kafka::{Consumer, ConsumerMessage, consumer};
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], group_id = "orders", manual_commit)]
+pub async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
     println!("{}", message.body());
 
     consumer.commit(&message).await?;
@@ -22,10 +23,24 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
     Ok(())
 }
 
-async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
+fn main() {}
+```
+
+For a consumer built in code, call `with_manual_commit()` on the builder:
+
+```rust no_run
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
+
+async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+    consumer.commit(&message).await?;
+
+    Ok(())
+}
+
+async fn consume_orders() -> laravel_kafka::Result<()> {
+    kafka::consumer(["orders"])
         .with_manual_commit()
-        .with_handler(handle)
+        .with_handler(store_order)
         .build()?
         .consume()
         .await
@@ -70,17 +85,19 @@ Commits go through the consumer's [committer](/advanced-usage/custom-committers)
 
 Not committing a failed message is not enough to consume it again. Offsets are committed per partition, so committing any later message of the same partition also moves past the failed one. If the consumer moves on after a failure, the failed message is lost unless it is sent to a dead letter queue.
 
-To process a failed message again, return the error from your handler. With `retry_failed_messages`, the handler is called again right away. With `stop_on_failure`, the consumer stops without committing the offset of the failed message, and the next consumer of its partition starts from it:
+To process a failed message again, return the error from your handler. With `retries`, the handler is called again after the `backoff`. With `stop_on_failure`, the consumer stops without committing the offset of the failed message, and the next consumer of its partition starts from it:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Kafka};
+use laravel::time::ToSpan;
+use laravel_kafka::{Consumer, ConsumerMessage, consumer};
 
 async fn process_order(message: &ConsumerMessage) -> laravel::Result<()> {
     println!("Processing order {}", message.body()["id"]);
     Ok(())
 }
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], manual_commit, retries = 3, backoff = 1.seconds(), stop_on_failure)]
+pub async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
     process_order(&message).await?;
 
     // Not reached when processing fails, so the offset is not committed.
@@ -89,16 +106,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
     Ok(())
 }
 
-async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
-        .with_manual_commit()
-        .retry_failed_messages(3, 1000)
-        .stop_on_failure(true)
-        .with_handler(handle)
-        .build()?
-        .consume()
-        .await
-}
+fn main() {}
 ```
 
 See [handling failed messages](/consuming-messages/handling-failed-messages) for details.
@@ -108,12 +116,13 @@ See [handling failed messages](/consuming-messages/handling-failed-messages) for
 Manual commit works with dead letter queues. When the handler returns an error, the message is sent to the dead letter queue, and its offset is committed by the consumer:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, HandlerError, Kafka};
+use laravel_kafka::{Consumer, ConsumerMessage, consumer};
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], manual_commit, dlq = "orders-dlq")]
+pub async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
     if message.body()["id"].is_null() {
         // Not committed here. The message is sent to the orders-dlq topic.
-        return Err(HandlerError::msg("The order has no id").into());
+        return Err(laravel::Error::msg("The order has no id"));
     }
 
     consumer.commit(&message).await?;
@@ -121,15 +130,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
     Ok(())
 }
 
-async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
-        .with_manual_commit()
-        .with_dlq_topic("orders-dlq")
-        .with_handler(handle)
-        .build()?
-        .consume()
-        .await
-}
+fn main() {}
 ```
 
 ### Batch commits
@@ -137,9 +138,10 @@ async fn example() -> laravel_kafka::Result<()> {
 Committing every message is the slowest option. Since committing a message also commits every earlier message of its partition, you can commit once every few messages instead. The consumer counts the messages it consumed:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage};
+use laravel_kafka::{Consumer, ConsumerMessage, consumer};
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], manual_commit)]
+pub async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
     println!("{}", message.body());
 
     if consumer.consumed_messages_count() % 100 == 0 {
@@ -148,34 +150,36 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
 
     Ok(())
 }
+
+fn main() {}
 ```
 
 Keep in mind that with several partitions, a message only commits its own partition, and that uncommitted messages are consumed again after a restart or a rebalance.
 
 ### Migrating from auto commit
 
-A consumer using auto commit:
+A consumer using auto commit, the default:
 
 ```rust no_run
-use laravel_kafka::{ConsumerBuilder, ConsumerMessage, Kafka};
+use laravel_kafka::{ConsumerMessage, consumer};
 
-async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+#[consumer(topics = ["orders"])]
+pub async fn store_order(message: ConsumerMessage) -> laravel::Result<()> {
     println!("{}", message.body());
+
     Ok(())
 }
 
-fn consumer() -> ConsumerBuilder {
-    // with_auto_commit(true) is the default, unless KAFKA_AUTO_COMMIT is false.
-    Kafka::consumer(["orders"]).with_auto_commit(true).with_handler(handle)
-}
+fn main() {}
 ```
 
 The same consumer, committing manually:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerBuilder, ConsumerMessage, Kafka};
+use laravel_kafka::{Consumer, ConsumerMessage, consumer};
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], manual_commit)]
+pub async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
     println!("{}", message.body());
 
     consumer.commit(&message).await?;
@@ -183,15 +187,13 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
     Ok(())
 }
 
-fn consumer() -> ConsumerBuilder {
-    Kafka::consumer(["orders"]).with_manual_commit().with_handler(handle)
-}
+fn main() {}
 ```
 
 ### Best practices
 
-Commit only after a message is fully processed. Use `commit_async` unless you need to know the commit completed. Return the errors of messages that failed to process, and use a dead letter queue or `stop_on_failure` so they are not skipped. Manual commit gives you at-least-once delivery, so make your processing idempotent: a message may be handled more than once.
+Commit only after a message is fully processed. Use `commit_async` unless you need to know the commit completed. Return the errors of messages that failed to process, and use a dead letter queue or `stop_on_failure` so they are not skipped. Manual commit gives you at least once delivery, so make your processing idempotent: a message may be handled more than once.
 
 ### Troubleshooting
 
-If messages are processed again and again, check that your handler commits after processing, and that errors do not skip the commit of messages that were processed. If throughput is low, use `commit_async` and commit in batches. If commits fail, check the connection to the brokers, the permissions of the consumer group, and the `COMMIT_ERROR` entries of your logs.
+If messages are processed again and again, check that your handler commits after processing, and that errors do not skip the commit of messages that were processed. If throughput is low, use `commit_async` and commit in batches. If commits fail, check the connection to the brokers, the permissions of the consumer group, and the `COMMIT_ERROR` reports of your logs.

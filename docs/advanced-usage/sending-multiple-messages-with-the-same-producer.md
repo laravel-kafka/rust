@@ -6,10 +6,10 @@ weight: 9
 `send()` creates a producer, publishes one message and waits for its delivery. To send several messages over the same connection, build the producer once with `build()`, and publish each message with `produce`:
 
 ```rust no_run
-use laravel_kafka::{Kafka, Message};
+use laravel_kafka::{self as kafka, Message};
 
-async fn example() -> laravel_kafka::Result<()> {
-    let producer = Kafka::publish()
+async fn publish_orders() -> laravel_kafka::Result<()> {
+    let producer = kafka::publish()
         .with_config_option("linger.ms", 5)
         .build()
         .await?;
@@ -30,14 +30,14 @@ async fn example() -> laravel_kafka::Result<()> {
 
 Each message needs its own topic, set with `Message::create` or `on_topic`, since `produce` does not use the topic of the builder. The producer is cheap to clone, and every clone uses the same connection, so you can share it between tasks.
 
-`produce` waits for the delivery of each message. To let librdkafka batch messages instead, use the async producer, which is created once and reused by every `Kafka::async_publish()` call. Sending does not wait for delivery, so flush before your program exits:
+`produce` waits for the delivery of each message. To let librdkafka batch messages instead, use the async producer, which is created once and reused by every `kafka::async_publish()` call. Sending does not wait for delivery, so flush before your program exits:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
-async fn example() -> laravel_kafka::Result<()> {
+async fn publish_orders() -> laravel_kafka::Result<()> {
     for id in 1..=10 {
-        Kafka::async_publish()
+        kafka::async_publish()
             .on_topic("orders")
             .with_body_key("id", id)
             .send()
@@ -45,7 +45,7 @@ async fn example() -> laravel_kafka::Result<()> {
     }
 
     // Wait for the delivery of every message sent with the async producer.
-    Kafka::flush().await
+    kafka::flush().await
 }
 ```
 

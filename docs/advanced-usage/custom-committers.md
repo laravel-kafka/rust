@@ -3,16 +3,16 @@ title: Custom Committers
 weight: 4
 ---
 
-A committer decides when and how a consumer commits offsets. By default, consumers use the committer made by `DefaultCommitterFactory`, which commits once every `with_commit_batch_size` messages and retries commits that fail with retryable errors.
+A committer decides when and how a consumer commits offsets. By default, consumers use the committer made by `DefaultCommitterFactory`, which commits after every message, or once every batch of messages set with the `commit` option of `#[consumer]` (`with_commit_batch_size` on a builder), and retries commits that fail with retryable errors.
 
-To use your own committer, implement the `Committer` trait, and a `CommitterFactory` that creates it for each consumer:
+To use your own committer, implement the `Committer` trait, and a `CommitterFactory` that creates it for each consumer. Give the factory to a consumer you build in code with `kafka::consumer(..)`, through `using_committer_factory`:
 
 ```rust no_run
 use std::sync::Arc;
 
 use laravel_kafka::consumer::committer::{KafkaCommitter, KafkaConsumer};
 use laravel_kafka::support::MessageCounter;
-use laravel_kafka::{CommitOffsets, Committer, CommitterFactory, ConsumerConfig, ConsumerMessage, Kafka, async_trait};
+use laravel_kafka::{self as kafka, CommitOffsets, Committer, CommitterFactory, ConsumerConfig, ConsumerMessage, async_trait};
 
 struct MyCommitter;
 
@@ -49,7 +49,7 @@ impl CommitterFactory for MyCommitterFactory {
 }
 
 fn main() {
-    let builder = Kafka::consumer(["orders"]).using_committer_factory(MyCommitterFactory);
+    let builder = kafka::consumer(["orders"]).using_committer_factory(MyCommitterFactory);
 }
 ```
 
@@ -113,7 +113,7 @@ use std::sync::Arc;
 
 use laravel_kafka::consumer::committer::{BatchCommitter, KafkaCommitter, KafkaConsumer, RetryableCommitter};
 use laravel_kafka::support::{MessageCounter, NativeSleeper};
-use laravel_kafka::{CommitOffsets, Committer, CommitterFactory, ConsumerConfig, ConsumerMessage, Kafka, async_trait};
+use laravel_kafka::{self as kafka, CommitOffsets, Committer, CommitterFactory, ConsumerConfig, ConsumerMessage, async_trait};
 
 struct SuccessCommitter {
     committer: KafkaCommitter,
@@ -162,8 +162,8 @@ impl CommitterFactory for SuccessCommitterFactory {
     }
 }
 
-async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
+async fn consume_orders() -> laravel_kafka::Result<()> {
+    kafka::consumer(["orders"])
         .using_committer_factory(SuccessCommitterFactory)
         .with_handler(async |message: ConsumerMessage| {
             println!("{}", message.body());
