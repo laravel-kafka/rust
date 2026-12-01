@@ -5,156 +5,123 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use indexmap::IndexMap;
+use laravel::config::{Env, Section};
 
 use crate::error::Error;
 
-/// The package configuration.
+/// The `kafka` configuration section, the equivalent of the `config/kafka.php` file.
 ///
-/// [`KafkaConfig::from_env`] reads the same environment variables as the `config/kafka.php`
-/// file of the PHP package, so existing `.env` files keep working.
-#[derive(Clone, Debug, PartialEq)]
+/// It reads the same environment variables as the PHP package, so existing `.env` files keep
+/// working. [`KafkaServiceProvider`](crate::KafkaServiceProvider) reads it from the
+/// application's environment. Change a setting in code from `src/app.rs`:
+///
+/// ```
+/// use laravel::Application;
+/// use laravel_kafka::{KafkaConfig, KafkaServiceProvider};
+///
+/// Application::configure()
+///     .with_providers(|providers| {
+///         providers.add(KafkaServiceProvider::new());
+///     })
+///     .with_config(|config, _env| {
+///         config.section_mut::<KafkaConfig>().brokers = "kafka-1:9092,kafka-2:9092".into();
+///     });
+/// ```
+#[derive(Clone, Debug, PartialEq, Section)]
 pub struct KafkaConfig {
-    /// Your Kafka brokers url. `KAFKA_BROKERS`.
+    /// Your Kafka brokers url.
+    #[env("KAFKA_BROKERS", default = "localhost:9092")]
     pub brokers: String,
-    /// The default security protocol. `KAFKA_SECURITY_PROTOCOL`.
+    /// The default security protocol.
+    #[env("KAFKA_SECURITY_PROTOCOL", default = "PLAINTEXT")]
     pub security_protocol: String,
-    /// The default SASL configuration. `KAFKA_MECHANISMS`, `KAFKA_USERNAME` and `KAFKA_PASSWORD`.
+    /// The default SASL configuration, read from `KAFKA_MECHANISMS`, `KAFKA_USERNAME` and
+    /// `KAFKA_PASSWORD`.
+    #[env(with = SaslConfig::from_env)]
     pub sasl: SaslConfig,
-    /// The default consumer group id. `KAFKA_CONSUMER_GROUP_ID`.
+    /// The default consumer group id.
+    #[env("KAFKA_CONSUMER_GROUP_ID", default = "group")]
     pub consumer_group_id: String,
-    /// How long, in milliseconds, the consumer waits for a message. `KAFKA_CONSUMER_DEFAULT_TIMEOUT`.
+    /// How long, in milliseconds, the consumer waits for a message.
+    #[env("KAFKA_CONSUMER_DEFAULT_TIMEOUT", default = 2000)]
     pub consumer_timeout_ms: u64,
-    /// The `auto.offset.reset` policy: `latest`, `earliest` or `none`. `KAFKA_OFFSET_RESET`.
+    /// The `auto.offset.reset` policy: `latest`, `earliest` or `none`.
+    #[env("KAFKA_OFFSET_RESET", default = "latest")]
     pub offset_reset: String,
-    /// Whether consumers commit offsets automatically. `KAFKA_AUTO_COMMIT`.
+    /// Whether consumers commit offsets automatically.
+    #[env("KAFKA_AUTO_COMMIT", default = true)]
     pub auto_commit: bool,
-    /// Seconds to sleep on errors. `KAFKA_ERROR_SLEEP`.
+    /// Seconds to sleep on errors.
+    #[env("KAFKA_ERROR_SLEEP", default = 5)]
     pub sleep_on_error: u64,
-    /// The default partition. `KAFKA_PARTITION`.
+    /// The default partition.
+    #[env("KAFKA_PARTITION", default = 0)]
     pub partition: i32,
-    /// The compression codec: `none`, `gzip`, `lz4`, `snappy` or `zstd`. `KAFKA_COMPRESSION_TYPE`.
+    /// The compression codec: `none`, `gzip`, `lz4`, `snappy` or `zstd`.
+    #[env("KAFKA_COMPRESSION_TYPE", default = "snappy")]
     pub compression: String,
-    /// Whether debug is enabled. `KAFKA_DEBUG`.
+    /// Whether debug is enabled.
+    #[env("KAFKA_DEBUG", default = false)]
     pub debug: bool,
     /// The time, in milliseconds, to sleep between flush retries.
+    #[section(default = 100)]
     pub flush_retry_sleep_in_ms: u64,
     /// The number of times the producer retries a flush.
+    #[section(default = 10)]
     pub flush_retries: u32,
     /// The flush timeout, in milliseconds.
+    #[section(default = 1000)]
     pub flush_timeout_in_ms: u64,
-    /// Where the consumer restart signal is stored. `KAFKA_RESTART_SIGNAL_PATH`.
+    /// Where the consumer restart signal is stored outside a Laravel application.
     ///
-    /// Inside a Laravel application, the signal is stored in the default cache store, like the
-    /// PHP package does. Outside an application, it is stored in this file.
+    /// Inside an application, the signal is stored in the default cache store, like the PHP
+    /// package does.
+    #[env(
+        "KAFKA_RESTART_SIGNAL_PATH",
+        default = "storage/framework/cache/laravel-kafka-consumer-restart"
+    )]
     pub restart_signal_path: PathBuf,
-    /// The header used to identify messages. `MESSAGE_ID_KEY`.
+    /// The header used to identify messages.
+    #[env("MESSAGE_ID_KEY", default = "laravel-kafka::message-id")]
     pub message_id_key: String,
 }
 
+impl KafkaConfig {
+    /// Read the configuration from the process environment, for use outside a Laravel
+    /// application.
+    pub fn from_process_env() -> Self {
+        Self::from_env(&Env::from_process())
+    }
+}
+
 /// The default SASL configuration.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SaslConfig {
     pub mechanisms: String,
     pub username: Option<String>,
     pub password: Option<String>,
 }
 
-impl Default for KafkaConfig {
+impl Default for SaslConfig {
     fn default() -> Self {
         Self {
-            brokers: "localhost:9092".into(),
-            security_protocol: "PLAINTEXT".into(),
-            sasl: SaslConfig {
-                mechanisms: "PLAINTEXT".into(),
-                username: None,
-                password: None,
-            },
-            consumer_group_id: "group".into(),
-            consumer_timeout_ms: 2000,
-            offset_reset: "latest".into(),
-            auto_commit: true,
-            sleep_on_error: 5,
-            partition: 0,
-            compression: "snappy".into(),
-            debug: false,
-            flush_retry_sleep_in_ms: 100,
-            flush_retries: 10,
-            flush_timeout_in_ms: 1000,
-            restart_signal_path: PathBuf::from("storage/framework/cache/laravel-kafka-consumer-restart"),
-            message_id_key: "laravel-kafka::message-id".into(),
+            mechanisms: "PLAINTEXT".into(),
+            username: None,
+            password: None,
         }
     }
 }
 
-impl KafkaConfig {
-    /// Build the configuration from the process environment, using the defaults of
-    /// `config/kafka.php`.
-    ///
-    /// Inside a Laravel application, [`KafkaServiceProvider`](crate::KafkaServiceProvider)
-    /// reads the same variables from the application's environment, `.env` included.
-    pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok())
-    }
-
-    /// Build the configuration from the environment of a Laravel application, `.env` included.
-    pub fn from_laravel_env(env: &laravel::config::Env) -> Self {
-        Self::from_lookup(|key| env.get::<String>(key))
-    }
-
-    /// Build the configuration from a function that returns the value of an environment variable.
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let defaults = Self::default();
-        let env = Lookup(lookup);
-
-        Self {
-            brokers: env.string("KAFKA_BROKERS", defaults.brokers),
-            security_protocol: env.string("KAFKA_SECURITY_PROTOCOL", defaults.security_protocol),
-            sasl: SaslConfig {
-                mechanisms: env.string("KAFKA_MECHANISMS", defaults.sasl.mechanisms),
-                username: env.get("KAFKA_USERNAME"),
-                password: env.get("KAFKA_PASSWORD"),
-            },
-            consumer_group_id: env.string("KAFKA_CONSUMER_GROUP_ID", defaults.consumer_group_id),
-            consumer_timeout_ms: env.parse("KAFKA_CONSUMER_DEFAULT_TIMEOUT", defaults.consumer_timeout_ms),
-            offset_reset: env.string("KAFKA_OFFSET_RESET", defaults.offset_reset),
-            auto_commit: env.bool("KAFKA_AUTO_COMMIT", defaults.auto_commit),
-            sleep_on_error: env.parse("KAFKA_ERROR_SLEEP", defaults.sleep_on_error),
-            partition: env.parse("KAFKA_PARTITION", defaults.partition),
-            compression: env.string("KAFKA_COMPRESSION_TYPE", defaults.compression),
-            debug: env.bool("KAFKA_DEBUG", defaults.debug),
-            flush_retry_sleep_in_ms: defaults.flush_retry_sleep_in_ms,
-            flush_retries: defaults.flush_retries,
-            flush_timeout_in_ms: defaults.flush_timeout_in_ms,
-            restart_signal_path: env
-                .get("KAFKA_RESTART_SIGNAL_PATH")
-                .map(PathBuf::from)
-                .unwrap_or(defaults.restart_signal_path),
-            message_id_key: env.string("MESSAGE_ID_KEY", defaults.message_id_key),
-        }
-    }
-}
-
-struct Lookup<F>(F);
-
-impl<F: Fn(&str) -> Option<String>> Lookup<F> {
-    fn get(&self, key: &str) -> Option<String> {
-        (self.0)(key)
-    }
-
-    fn string(&self, key: &str, default: String) -> String {
-        self.get(key).filter(|value| !value.is_empty()).unwrap_or(default)
-    }
-
-    fn parse<T: FromStr>(&self, key: &str, default: T) -> T {
-        self.get(key).and_then(|value| value.parse().ok()).unwrap_or(default)
-    }
-
-    fn bool(&self, key: &str, default: bool) -> bool {
-        match self.get(key).map(|value| value.to_lowercase()) {
-            Some(value) if matches!(value.as_str(), "true" | "1" | "(true)" | "on" | "yes") => true,
-            Some(value) if matches!(value.as_str(), "false" | "0" | "(false)" | "off" | "no") => false,
-            _ => default,
-        }
+impl SaslConfig {
+    fn from_env(env: &Env) -> Option<Self> {
+        Some(Self {
+            mechanisms: env
+                .get::<String>("KAFKA_MECHANISMS")
+                .filter(|mechanisms| !mechanisms.is_empty())
+                .unwrap_or_else(|| Self::default().mechanisms),
+            username: env.get("KAFKA_USERNAME"),
+            password: env.get("KAFKA_PASSWORD"),
+        })
     }
 }
 
