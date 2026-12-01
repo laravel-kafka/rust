@@ -5,25 +5,26 @@ weight: 1
 
 Do you use Kafka in your Rust projects? Most Kafka clients give you a lot of power, but very little help: you end up writing the same producer setup, consumer loop, retry logic and dead letter queue handling over and over again, and testing all of that is painful.
 
-Laravel Kafka for Rust is a port of the [Laravel Kafka](https://github.com/mateusjunges/laravel-kafka) PHP package. It brings the same fluent API for producing and consuming Kafka messages to async Rust, built on top of [rdkafka](https://crates.io/crates/rdkafka) and [tokio](https://tokio.rs), and it integrates with [Laravel for Rust](https://crates.io/crates/laravel-rust): a service provider reads the configuration from your application environment, message handlers receive services from the container, and the `kafka:consume` and `kafka:restart-consumers` commands run from your application binary.
+Laravel Kafka for Rust is a port of the [Laravel Kafka](https://github.com/mateusjunges/laravel-kafka) PHP package. It brings the same fluent API for producing and consuming Kafka messages to async Rust, built on top of [rdkafka](https://crates.io/crates/rdkafka) and [tokio](https://tokio.rs), and it follows the conventions of [Laravel for Rust](https://crates.io/crates/laravel-rust). A service provider reads the configuration from your application environment, consumers are functions marked with `#[consumer]` that Laravel discovers like listeners and jobs, their handlers receive services from the container, and the `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands run from your application binary.
+
+Publish a message from a request handler, a command or a job, and declare the consumer that handles it:
 
 ```rust no_run
-use std::process::ExitCode;
-
-use laravel::Application;
 use laravel::container::Inject;
-use laravel_kafka::{ConsumerMessage, Kafka, KafkaServiceProvider};
+use laravel_kafka::{self as kafka, ConsumerMessage, consumer};
 
 pub struct Orders;
 
 impl Orders {
-    fn store(&self, id: u64) {
-        println!("Stored order {id}");
+    async fn store(&self, order: &serde_json::Value) -> laravel::Result<()> {
+        println!("Stored order {}", order["id"]);
+
+        Ok(())
     }
 }
 
-async fn place_order() -> laravel::Result<&'static str> {
-    Kafka::publish()
+pub async fn place_order() -> laravel::Result<&'static str> {
+    kafka::publish()
         .on_topic("orders")
         .with_kafka_key("order-1")
         .with_body_key("id", 1)
@@ -33,36 +34,35 @@ async fn place_order() -> laravel::Result<&'static str> {
     Ok("placed")
 }
 
-async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
-    orders.store(message.body()["id"].as_u64().unwrap_or_default());
-
-    Ok(())
+#[consumer(topics = ["orders"], group_id = "orders", dlq)]
+pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
+    orders.store(message.body()).await
 }
 
-fn main() -> ExitCode {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new().consumer("orders", store_order));
-        })
-        .with_services(|services| {
-            services.instance(Orders);
-        })
-        .with_routing(|routing, _| {
-            routing.api(|routes| {
-                routes.post("/orders", place_order);
-            });
-        })
-        .run()
+fn main() {}
+```
+
+Register the `KafkaServiceProvider` in `src/app.rs`, and it finds the consumer on its own:
+
+```rust no_run
+use laravel::Application;
+use laravel::foundation::ApplicationBuilder;
+use laravel_kafka::KafkaServiceProvider;
+
+pub fn configure() -> ApplicationBuilder {
+    Application::configure().with_providers(|providers| {
+        providers.add(KafkaServiceProvider::new());
+    })
 }
 ```
 
-The route publishes a message on the `orders` topic, and the `store_order` handler consumes it:
+Then run the consumer by its name:
 
 ```bash
-cargo run -- kafka:consume --topics=orders --consumer=orders
+laravel kafka:consume --consumer=store_order
 ```
 
-The package also works without the framework. Outside a Laravel application, the `Kafka` facade reads its configuration from the process environment, and handlers receive the message and, optionally, the consumer.
+The package also works without the framework. Outside a Laravel application, the crate's functions read their configuration from the process environment, and handlers receive the message and, optionally, the consumer.
 
 If you already know the PHP package, most of what you know applies here. Method names are the same, written in snake case (`withBodyKey` becomes `with_body_key`), and the configuration reads the same environment variables. The [migrating from the PHP package](/migrating-from-the-php-package) page lists the differences.
 

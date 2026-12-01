@@ -3,12 +3,13 @@ title: Installation and Setup
 weight: 3
 ---
 
-You can install this package using cargo. Applications built with [Laravel for Rust](https://crates.io/crates/laravel-rust) import the framework as `laravel`, so add it under that name if your application doesn't have it yet:
+From your application's root directory, add the package with cargo:
 
 ```bash
 cargo add laravel-kafka
-cargo add laravel-rust --rename laravel
 ```
+
+The package depends on `laravel-rust` with its default features disabled, and Cargo merges the features it needs with your application's, so you don't need to enable anything on the framework.
 
 Message bodies are [serde_json](https://crates.io/crates/serde_json) values, so you will probably want `serde` and `serde_json` as well. If you use the package outside a Laravel application, or write tests with `#[tokio::test]`, add tokio too:
 
@@ -20,7 +21,7 @@ cargo add tokio --features full
 
 ### Cargo features
 
-Every feature is opt in:
+Every feature is opt in, and none of them is needed to use the package in a Laravel application:
 
 | Feature | Description |
 |---|---|
@@ -40,30 +41,49 @@ cargo add laravel-kafka --features avro,ssl
 
 ### Registering the service provider
 
-Add the `KafkaServiceProvider` to your application:
+Register the `KafkaServiceProvider` in the `configure` function of `src/app.rs`:
 
 ```rust no_run
-use std::process::ExitCode;
-
 use laravel::Application;
+use laravel::foundation::ApplicationBuilder;
 use laravel_kafka::KafkaServiceProvider;
 
-fn main() -> ExitCode {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .run()
+pub fn configure() -> ApplicationBuilder {
+    Application::configure().with_providers(|providers| {
+        providers.add(KafkaServiceProvider::new());
+    })
 }
 ```
 
-The provider reads the `KafkaConfig` configuration section, binds the services producers and consumers use (the serializer, the deserializer, the logger, the restart signal store and the queue adapter), binds the `Factory` that creates producers and consumers, and registers the `kafka:consume` and `kafka:restart-consumers` commands. From then on, `Kafka::publish()`, `Kafka::consumer()` and the other facade methods use the application's factory. Handlers, routes and commands can also take the factory as `Inject<Factory>`.
+The provider reads the `KafkaConfig` section from the environment, binds the services producers and consumers use (the serializer, the deserializer, the logger, the restart signal store and the queue adapter), and binds the `Factory` that creates producers and consumers. From then on, `kafka::publish()`, `kafka::consumer()` and the other functions of the crate use the application's factory. Handlers, routes and commands can also take the factory as `Inject<Factory>`.
 
-The `kafka:consume` command runs consumers you register by name on the provider, with `KafkaServiceProvider::new().consumer("orders", store_order)`. See [consuming messages](/consuming-messages/class-structure) for the details.
+The provider also discovers the `#[consumer]` functions of your `app` crate, like Laravel discovers listeners and jobs, and registers three commands. `kafka:consume --consumer=<name>` runs one of them, `kafka:consumers` lists them, and `kafka:restart-consumers` asks the running consumers to restart:
+
+```rust no_run
+use laravel_kafka::{ConsumerMessage, consumer};
+
+#[consumer(topics = ["orders"], group_id = "orders")]
+pub async fn store_order(message: ConsumerMessage) -> laravel::Result<()> {
+    println!("Storing order {}", message.body()["id"]);
+
+    Ok(())
+}
+
+fn main() {}
+```
+
+```bash
+laravel kafka:consumers
+laravel kafka:consume --consumer=store_order
+```
+
+These pages run commands with the framework's `laravel` CLI. Without it, run them with `cargo run -- kafka:consume --consumer=store_order`.
+
+If your application's library crate isn't named `app`, or a package of yours declares consumers, add its crate with `KafkaServiceProvider::new().discover("crate_name")`. See [consuming messages](/consuming-messages/class-structure) for the consumer options.
 
 ### Configuration
 
-There is no configuration file to publish. The provider builds the `KafkaConfig` section from the application environment, `.env` file included, reading the same variables as the `config/kafka.php` file of the PHP package, so your existing `.env` values keep working.
+There is no configuration file to publish. `KafkaConfig` is a configuration section (it derives the framework's `Section`), and the provider reads it from the application environment, `.env` file included. It reads the same variables as the `config/kafka.php` file of the PHP package, so your existing `.env` values keep working.
 
 These are the fields of `KafkaConfig`, the environment variable each one is read from, and its default value:
 
@@ -92,7 +112,7 @@ A few notes about these values:
 
 The `offset_reset` field accepts `latest`, `earliest` or `none`, and is used as the `auto.offset.reset` option of every consumer. The `compression` field accepts `none`, `gzip`, `lz4`, `snappy` or `zstd` (the last one needs the `zstd` feature), and is used as the `compression.codec` of every producer.
 
-Boolean variables accept `true`, `1`, `on` and `yes`, or `false`, `0`, `off` and `no`. Numbers that can not be parsed fall back to the default value.
+Boolean variables accept `true`, `1`, `on` and `yes`, or `false`, `0`, `off` and `no`. Like any configuration section, a value that doesn't parse, such as `KAFKA_AUTO_COMMIT=maybe`, stops the application from starting, and the error names the variable.
 
 The `security_protocol` and `sasl` fields are used by the `kafka:consume` command. Producers and consumers you build yourself use `PLAINTEXT` unless you call `with_sasl` or `with_security_protocol` on the builder (see [SASL authentication](/advanced-usage/sasl-authentication)).
 
@@ -105,12 +125,11 @@ The `cache_driver` option of the PHP package does not exist here. Inside an appl
 To change the configuration in code, edit the section in `with_config`. It runs after the provider read the environment, so your values win:
 
 ```rust no_run
-use std::process::ExitCode;
-
 use laravel::Application;
+use laravel::foundation::ApplicationBuilder;
 use laravel_kafka::{KafkaConfig, KafkaServiceProvider};
 
-fn main() -> ExitCode {
+pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_providers(|providers| {
             providers.add(KafkaServiceProvider::new());
@@ -121,34 +140,37 @@ fn main() -> ExitCode {
             kafka.brokers = "kafka-1:9092,kafka-2:9092".into();
             kafka.consumer_group_id = "my-app".into();
         })
-        .run()
 }
 ```
 
-To read the configuration, take the section as `Section<KafkaConfig>` in a handler, route or command, or call `Kafka::config()`:
+To read the configuration, take the section as `Section<KafkaConfig>` in a handler, route, command or consumer, or call `kafka::config()`:
 
 ```rust no_run
 use laravel::config::Section;
-use laravel_kafka::KafkaConfig;
+use laravel_kafka::{self as kafka, KafkaConfig};
 
-async fn brokers(config: Section<KafkaConfig>) -> String {
+pub async fn brokers(config: Section<KafkaConfig>) -> String {
     config.brokers.clone()
+}
+
+pub fn consumer_group_id() -> String {
+    kafka::config().consumer_group_id
 }
 ```
 
 ### Replacing the services
 
-The services are bound in the container as trait objects: `Arc<dyn MessageSerializer>`, `Arc<dyn MessageDeserializer>`, `Arc<dyn Logger>`, `Arc<dyn RestartSignalStore>` and `Arc<dyn QueueAdapter>`. Bind your own implementation in `with_services` to replace one, and the application's factory uses it:
+The services are bound in the container as trait objects: `Arc<dyn MessageSerializer>`, `Arc<dyn MessageDeserializer>`, `Arc<dyn Logger>`, `Arc<dyn RestartSignalStore>` and `Arc<dyn QueueAdapter>`. The default logger reports failed messages through the application's error handler, the way failed jobs are reported, and the default restart signal store uses the application's cache. Bind your own implementation in `with_services` to replace one, and the application's factory uses it:
 
 ```rust no_run
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use laravel::Application;
+use laravel::foundation::ApplicationBuilder;
 use laravel_kafka::KafkaServiceProvider;
 use laravel_kafka::serializers::{MessageDeserializer, RawDeserializer};
 
-fn main() -> ExitCode {
+pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_providers(|providers| {
             providers.add(KafkaServiceProvider::new());
@@ -156,7 +178,6 @@ fn main() -> ExitCode {
         .with_services(|services| {
             services.instance_as(Arc::new(RawDeserializer) as Arc<dyn MessageDeserializer>);
         })
-        .run()
 }
 ```
 
@@ -164,39 +185,39 @@ See [setting global configurations](/advanced-usage/setting-global-configuration
 
 ### Using the package without the framework
 
-Outside a Laravel application, the `Kafka` facade uses a global factory, built from the process environment the first time you use it. It reads the same variables, but it does not load a `.env` file, so use a crate such as [dotenvy](https://crates.io/crates/dotenvy) if you keep your settings in one.
+Outside a Laravel application, the crate's functions use a global factory, built with `KafkaConfig::from_process_env()` the first time you use it. It reads the same variables, but it does not load a `.env` file, so use a crate such as [dotenvy](https://crates.io/crates/dotenvy) if you keep your settings in one. Handlers can't inject services there, because there is no container.
 
-To configure it in code, give the facade your configuration before producing or consuming any message:
+To configure it in code, call `kafka::configure` before producing or consuming any message:
 
 ```rust no_run
-use laravel_kafka::{Kafka, KafkaConfig};
+use laravel_kafka::{self as kafka, KafkaConfig};
 
 #[tokio::main]
 async fn main() -> laravel_kafka::Result<()> {
-    Kafka::configure(KafkaConfig {
+    kafka::configure(KafkaConfig {
         brokers: "kafka-1:9092,kafka-2:9092".into(),
         consumer_group_id: "my-app".into(),
         offset_reset: "earliest".into(),
-        ..KafkaConfig::from_env()
+        ..KafkaConfig::from_process_env()
     });
 
-    Kafka::publish().on_topic("orders").with_body_key("id", 1).send().await?;
+    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await?;
 
     Ok(())
 }
 ```
 
-`Kafka::configure` replaces the global factory with one using your configuration and the default services. To replace the services too, build a `Factory` and give it to `Kafka::swap`:
+`kafka::configure` replaces the global factory with one using your configuration and the default services. To replace the services too, build a `Factory` and give it to `kafka::swap`:
 
 ```rust no_run
 use laravel_kafka::serializers::RawSerializer;
-use laravel_kafka::{Factory, Kafka, KafkaConfig};
+use laravel_kafka::{self as kafka, Factory, KafkaConfig};
 
 fn main() {
-    let factory = Factory::new(KafkaConfig::from_env()).with_serializer(RawSerializer);
+    let factory = Factory::new(KafkaConfig::from_process_env()).with_serializer(RawSerializer);
 
-    Kafka::swap(factory);
+    kafka::swap(factory);
 }
 ```
 
-Neither method changes the factory of a Laravel application. Inside an application, the facade always uses the application's factory.
+Neither function changes the factory of a Laravel application. Inside an application, the crate's functions always use the application's factory, so configure it with `with_config` and `with_services` instead.
