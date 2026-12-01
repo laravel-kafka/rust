@@ -24,7 +24,8 @@ pub trait RestartSignalStore: Send + Sync + 'static {
     async fn signal_restart(&self, time: i64) -> Result<()>;
 }
 
-/// Stores the restart signal in a file. This is the default store.
+/// Stores the restart signal in a file. This is the default store outside a Laravel
+/// application; inside one, it is [`CacheRestartSignalStore`](crate::CacheRestartSignalStore).
 #[derive(Clone, Debug)]
 pub struct FileRestartSignalStore {
     path: PathBuf,

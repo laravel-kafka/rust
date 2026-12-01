@@ -4,7 +4,8 @@ use std::fmt::Display;
 
 use crate::message::ConsumerMessage;
 
-/// Logs consumer errors. The default logger writes to [`tracing`].
+/// Logs consumer errors. Inside a Laravel application, the default is [`ReportingLogger`]; outside
+/// one, it is [`TracingLogger`].
 pub trait Logger: Send + Sync + 'static {
     /// Log an error. The message is missing when the error happened before a message was received.
     fn error(&self, message: Option<&ConsumerMessage>, error: Option<&dyn Display>, prefix: &str);
