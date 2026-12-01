@@ -147,7 +147,8 @@ pub use testing::{KafkaFake, fake};
 ///
 /// For hooks besides `handle`, put it on the `impl` block of a unit struct. The functions take
 /// no `self`: `handle` takes the same arguments as a consumer function, `failed` runs when the
-/// message fails, before the dead letter queue (return `Ok` to mark the message as handled),
+/// message fails, before the dead letter queue, and returns a `laravel::Result<()>` (`Ok` marks
+/// the message as handled, an error sends it on to the dead letter queue),
 /// and `dlq_key` returns the key of the message sent to the dead letter queue:
 ///
 /// ```no_run
@@ -178,6 +179,12 @@ pub use laravel_kafka_macros::consumer;
 pub mod __private {
     pub use crate::consumer::registry::__ConsumerRegistration;
     pub use inventory;
+
+    /// The result of a consumer struct's `failed` hook. Requiring a `laravel::Result<()>` keeps
+    /// a hook that returns `()` from marking every failed message as handled.
+    pub fn failed(result: laravel::Result<()>) -> crate::HandlerResult {
+        result.map_err(crate::HandlerError::from_laravel)
+    }
 }
 
 /// The types needed to produce and consume messages.

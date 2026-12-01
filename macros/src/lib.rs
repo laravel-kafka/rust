@@ -244,7 +244,7 @@ fn expand_impl(options: Options, implementation: ItemImpl) -> syn::Result<TokenS
                 message: &::laravel_kafka::ConsumerMessage,
                 error: &::laravel_kafka::HandlerError,
             ) -> ::laravel_kafka::HandlerResult {
-                ::laravel_kafka::HandlerOutput::into_handler_result(<#ty>::failed(message, error).await)
+                ::laravel_kafka::__private::failed(<#ty>::failed(message, error).await)
             }
         });
     }
