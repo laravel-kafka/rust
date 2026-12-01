@@ -3,14 +3,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use laravel_kafka::prelude::*;
+use laravel_kafka::{self as kafka, prelude::*};
 use serde_json::json;
 
 #[tokio::test]
 async fn published_messages_are_recorded() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    Kafka::publish()
+    kafka::publish()
         .on_topic("orders")
         .with_kafka_key("order-1")
         .with_header("x-source", "checkout")
@@ -24,8 +24,8 @@ async fn published_messages_are_recorded() {
     fake.assert_published_on("orders");
     fake.assert_published_on_times("orders", 1);
     fake.assert_published_on_times("payments", 0);
-    fake.assert_published_matching(|message| message.key_str() == Some("order-1"));
-    fake.assert_published_on_matching("orders", |message| message.body()["id"] == 1);
+    fake.assert_published_where(|message| message.key_str() == Some("order-1"));
+    fake.assert_published_on_where("orders", |message| message.body()["id"] == 1);
     fake.assert_published_message(
         &Message::new()
             .with_key("order-1")
@@ -38,52 +38,30 @@ async fn published_messages_are_recorded() {
 }
 
 #[tokio::test]
-async fn the_facade_forwards_assertions_to_the_fake() {
-    Kafka::fake();
-
-    Kafka::publish()
-        .on_topic("orders")
-        .with_body_key("id", 1)
-        .send()
-        .await
-        .unwrap();
-    Kafka::publish()
-        .on_topic("orders")
-        .with_body_key("id", 2)
-        .send()
-        .await
-        .unwrap();
-
-    Kafka::assert_published_times(2);
-    Kafka::assert_published_on_times("orders", 2);
-    Kafka::assert_published_on_matching("orders", |message| message.body()["id"] == 2);
-}
-
-#[tokio::test]
 async fn nothing_is_published_until_a_message_is_sent() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    let _builder = Kafka::publish().on_topic("orders").with_body_key("id", 1);
+    let _builder = kafka::publish().on_topic("orders").with_body_key("id", 1);
 
     fake.assert_nothing_published();
 }
 
 #[tokio::test]
-#[should_panic(expected = "The expected message was not published.")]
+#[should_panic(expected = "The expected message was not published on [payments].")]
 async fn assert_published_on_fails_for_other_topics() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    Kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish().on_topic("orders").send().await.unwrap();
 
     fake.assert_published_on("payments");
 }
 
 #[tokio::test]
-#[should_panic(expected = "Kafka published 1 messages instead of 2.")]
+#[should_panic(expected = "Kafka published 1 matching messages instead of 2.")]
 async fn assert_published_times_fails_with_the_php_message() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    Kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish().on_topic("orders").send().await.unwrap();
 
     fake.assert_published_times(2);
 }
@@ -91,27 +69,20 @@ async fn assert_published_times_fails_with_the_php_message() {
 #[tokio::test]
 #[should_panic(expected = "Messages were published unexpectedly.")]
 async fn assert_nothing_published_fails_when_messages_were_published() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    Kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish().on_topic("orders").send().await.unwrap();
 
     fake.assert_nothing_published();
 }
 
 #[tokio::test]
-#[should_panic(expected = "Kafka is not faked")]
-async fn facade_assertions_require_a_fake() {
-    Kafka::restore();
-    Kafka::assert_nothing_published();
-}
-
-#[tokio::test]
 async fn producers_built_while_faked_publish_several_messages() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
     let flushed = Arc::new(AtomicUsize::new(0));
 
     let counter = flushed.clone();
-    let producer = Kafka::publish()
+    let producer = kafka::publish()
         .with_flush_callback(move |messages| {
             counter.fetch_add(messages.len(), Ordering::SeqCst);
         })
@@ -132,22 +103,22 @@ async fn producers_built_while_faked_publish_several_messages() {
 
 #[tokio::test]
 async fn async_producers_are_faked() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    Kafka::async_publish()
+    kafka::async_publish()
         .on_topic("orders")
         .with_body_key("id", 1)
         .send()
         .await
         .unwrap();
-    Kafka::flush().await.unwrap();
+    kafka::flush().await.unwrap();
 
     fake.assert_published_on("orders");
 }
 
 #[tokio::test]
 async fn fake_consumers_handle_the_given_messages() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
     fake.should_receive_messages([
         ConsumerMessage::new("orders").with_body(json!({"id": 1})),
         ConsumerMessage::new("orders").with_body(json!({"id": 2})),
@@ -158,7 +129,7 @@ async fn fake_consumers_handle_the_given_messages() {
 
     let handled = received.clone();
     let stop_counter = stopped.clone();
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -181,10 +152,10 @@ async fn fake_consumers_handle_the_given_messages() {
 
 #[tokio::test]
 async fn fake_consumers_respect_the_max_messages_limit() {
-    Kafka::fake();
-    Kafka::should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
+    let fake = kafka::fake();
+    fake.should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
 
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .with_max_messages(2)
         .with_handler(|_message: ConsumerMessage, _consumer: Consumer| async { Ok(()) })
         .build()
@@ -197,10 +168,10 @@ async fn fake_consumers_respect_the_max_messages_limit() {
 
 #[tokio::test]
 async fn handlers_can_stop_the_consumer() {
-    Kafka::fake();
-    Kafka::should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
+    let fake = kafka::fake();
+    fake.should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
 
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
             if message.offset() == 1 {
                 consumer.stop_consuming();
@@ -218,13 +189,13 @@ async fn handlers_can_stop_the_consumer() {
 
 #[tokio::test]
 async fn middlewares_run_in_order_around_the_handler() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
     fake.should_receive_message(ConsumerMessage::new("orders"));
 
     let calls = Arc::new(Mutex::new(Vec::new()));
 
     let (first, second, handler) = (calls.clone(), calls.clone(), calls.clone());
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .with_middleware(move |message: ConsumerMessage, next: Next| {
             let calls = first.clone();
             async move {
@@ -270,10 +241,10 @@ impl Middleware for RejectEverything {
 
 #[tokio::test]
 async fn handler_errors_are_returned_by_fake_consumers() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
     fake.should_receive_message(ConsumerMessage::new("orders"));
 
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .using_middleware(RejectEverything)
         .build()
         .unwrap();
@@ -295,11 +266,11 @@ impl Handler for CountOrders {
 
 #[tokio::test]
 async fn handler_types_can_be_used() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
     fake.should_receive_messages([ConsumerMessage::new("orders"), ConsumerMessage::new("orders")]);
 
     let count = Arc::new(AtomicUsize::new(0));
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .using_handler(CountOrders(count.clone()))
         .build()
         .unwrap();
@@ -325,11 +296,11 @@ impl Handler for QueuedHandler {
 
 #[tokio::test]
 async fn queued_handlers_run_in_the_background() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
     fake.should_receive_message(ConsumerMessage::new("orders"));
 
     let count = Arc::new(AtomicUsize::new(0));
-    let consumer = Kafka::consumer(["orders"])
+    let consumer = kafka::consumer(["orders"])
         .using_handler(QueuedHandler(count.clone()))
         .build()
         .unwrap();
@@ -349,9 +320,9 @@ async fn queued_handlers_run_in_the_background() {
 
 #[tokio::test]
 async fn builders_are_conditionable() {
-    let fake = Kafka::fake();
+    let fake = kafka::fake();
 
-    Kafka::publish()
+    kafka::publish()
         .on_topic("orders")
         .when(true, |builder| builder.with_body_key("applied", true))
         .unless(true, |builder| builder.with_body_key("skipped", true))
@@ -359,15 +330,35 @@ async fn builders_are_conditionable() {
         .await
         .unwrap();
 
-    fake.assert_published_matching(|message| message.body() == &json!({"applied": true}));
+    fake.assert_published_where(|message| message.body() == &json!({"applied": true}));
 }
 
 #[test]
 fn the_dlq_requires_a_subscribed_topic() {
-    let error = Kafka::create_consumer().with_dlq().build().err().unwrap();
+    let error = kafka::create_consumer().with_dlq().build().err().unwrap();
 
     assert_eq!(
         error.to_string(),
         "You must subscribe to a kafka topic before specifying the DLQ."
     );
+}
+
+#[tokio::test]
+async fn the_fake_ends_when_its_handle_is_dropped() {
+    let fake = kafka::fake();
+    kafka::publish().on_topic("orders").send().await.unwrap();
+    fake.assert_published_on_times("orders", 1);
+    drop(fake);
+
+    let fake = kafka::fake();
+    fake.assert_nothing_published();
+
+    let nested = kafka::fake();
+    kafka::publish().on_topic("orders").send().await.unwrap();
+    nested.assert_published_times(1);
+    drop(nested);
+
+    // The enclosing fake is active again once the nested one is dropped.
+    kafka::publish().on_topic("orders").send().await.unwrap();
+    fake.assert_published_times(1);
 }
