@@ -8,44 +8,34 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::config::KafkaConfig;
-use crate::console::{ConsumeCommand, ConsumerRegistry, RestartConsumersCommand};
-use crate::consumer::{Handler, QueueAdapter, TokioQueue};
+use crate::console::{Consume, Consumers, RestartConsumers};
+use crate::consumer::{ConsumerOptions, ConsumerRegistry, Handler, HandlerFn, QueueAdapter, TokioQueue};
 use crate::error::Result;
 use crate::factory::Factory;
-use crate::logger::{Logger, TracingLogger};
+use crate::logger::{Logger, ReportingLogger};
 use crate::restart::{RESTART_CACHE_KEY, RestartSignalStore};
 use crate::serializers::{JsonDeserializer, JsonSerializer, MessageDeserializer, MessageSerializer};
-use crate::testing::KafkaFake;
+use crate::testing::Fakes;
 
 /// Adds Kafka to a Laravel application.
 ///
 /// The provider reads the [`KafkaConfig`] section from the environment, binds the services
-/// that producers and consumers use, and registers the `kafka:consume` and
-/// `kafka:restart-consumers` commands. Inside the application, [`Kafka`](crate::Kafka) uses
-/// the application's configuration and services.
+/// producers and consumers use, discovers the [`#[consumer]`](macro@crate::consumer) functions
+/// of the application's `app` crate, and registers the `kafka:consume`, `kafka:consumers` and
+/// `kafka:restart-consumers` commands. Register it in `src/app.rs`:
 ///
-/// ```no_run
-/// use std::process::ExitCode;
-///
+/// ```
 /// use laravel::Application;
-/// use laravel_kafka::{ConsumerMessage, KafkaServiceProvider};
+/// use laravel_kafka::KafkaServiceProvider;
 ///
-/// async fn store_order(message: ConsumerMessage) -> laravel::Result<()> {
-///     println!("Storing order {}", message.body()["id"]);
-///     Ok(())
-/// }
-///
-/// fn main() -> ExitCode {
-///     Application::configure()
-///         .with_providers(|providers| {
-///             providers.add(KafkaServiceProvider::new().consumer("orders", store_order));
-///         })
-///         .run()
-/// }
+/// Application::configure()
+///     .with_providers(|providers| {
+///         providers.add(KafkaServiceProvider::new());
+///     });
 /// ```
 ///
-/// The services are bound as trait objects, so the application replaces one by binding its
-/// own implementation:
+/// The services are bound as trait objects, so the application replaces one in
+/// `with_services`:
 ///
 /// ```
 /// use std::sync::Arc;
@@ -59,54 +49,79 @@ use crate::testing::KafkaFake;
 ///         services.instance_as(Arc::new(RawDeserializer) as Arc<dyn MessageDeserializer>);
 ///     });
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct KafkaServiceProvider {
     consumers: ConsumerRegistry,
+    crates: Vec<String>,
+}
+
+impl Default for KafkaServiceProvider {
+    fn default() -> Self {
+        Self {
+            consumers: ConsumerRegistry::default(),
+            crates: vec!["app".to_owned()],
+        }
+    }
 }
 
 impl KafkaServiceProvider {
-    /// Create the provider.
+    /// Create the provider. It discovers the consumers of the `app` crate.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register a handler function the `kafka:consume` command runs with `--consumer=<name>`.
-    ///
-    /// The handler takes the same arguments as the handlers given to
-    /// [`ConsumerBuilder::with_handler`](crate::ConsumerBuilder::with_handler).
-    pub fn consumer<Args: 'static>(mut self, name: impl Into<String>, handler: impl crate::HandlerFn<Args>) -> Self {
-        self.consumers = self.consumers.handler_fn(name, handler);
+    /// Discover the `#[consumer]` functions of another crate too, such as a package's, or an
+    /// application whose library crate isn't named `app`.
+    pub fn discover(mut self, crate_name: impl Into<String>) -> Self {
+        self.crates.push(crate_name.into());
+        self
+    }
+
+    /// Register a handler function the `kafka:consume` command runs with `--consumer=<name>`,
+    /// for a handler without `#[consumer]`, such as one defined in another crate.
+    pub fn consumer<Args: 'static>(
+        mut self,
+        name: impl Into<String>,
+        handler: impl HandlerFn<Args>,
+        options: ConsumerOptions,
+    ) -> Self {
+        self.consumers.add(name, handler, options);
         self
     }
 
     /// Register a [`Handler`] the `kafka:consume` command runs with `--consumer=<name>`.
-    pub fn handler(mut self, name: impl Into<String>, handler: impl Handler) -> Self {
-        self.consumers = self.consumers.handler(name, handler);
+    pub fn handler(mut self, name: impl Into<String>, handler: impl Handler, options: ConsumerOptions) -> Self {
+        self.consumers.add_handler(name, handler, options);
         self
     }
 
     /// Register a deserializer the `kafka:consume` command uses with `--deserializer=<name>`.
     pub fn deserializer(mut self, name: impl Into<String>, deserializer: impl MessageDeserializer) -> Self {
-        self.consumers = self.consumers.deserializer(name, deserializer);
+        self.consumers.deserializer(name, deserializer);
         self
     }
 }
 
 impl ServiceProvider for KafkaServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        config.set(KafkaConfig::from_laravel_env(env));
+        config.discover(env!("CARGO_CRATE_NAME"), env);
         config.set(Runtime::default());
     }
 
     fn register(&self, app: &mut Registrar) {
         app.singleton_as(|_| async { Ok(Arc::new(JsonSerializer) as Arc<dyn MessageSerializer>) });
         app.singleton_as(|_| async { Ok(Arc::new(JsonDeserializer) as Arc<dyn MessageDeserializer>) });
-        app.singleton_as(|_| async { Ok(Arc::new(TracingLogger) as Arc<dyn Logger>) });
+        app.singleton_as(|_| async { Ok(Arc::new(ReportingLogger) as Arc<dyn Logger>) });
         app.singleton_as(|_| async { Ok(Arc::new(CacheRestartSignalStore) as Arc<dyn RestartSignalStore>) });
         app.singleton_as(|_| async { Ok(Arc::new(TokioQueue) as Arc<dyn QueueAdapter>) });
-        app.instance(self.consumers.clone());
 
-        app.singleton(|app: Container| async move {
+        let mut consumers = self.consumers.clone();
+        for crate_name in &self.crates {
+            consumers.discover(crate_name);
+        }
+        app.instance(consumers);
+
+        app.singleton(async |app: Container| {
             let config = app.config().section::<KafkaConfig>().clone();
 
             Ok(Factory::new(config)
@@ -117,10 +132,19 @@ impl ServiceProvider for KafkaServiceProvider {
                 .with_shared_queue_adapter(app.resolve::<dyn QueueAdapter>().await?))
         });
 
-        app.commands().add::<ConsumeCommand>().add::<RestartConsumersCommand>();
+        app.commands()
+            .add::<Consume>()
+            .add::<Consumers>()
+            .add::<RestartConsumers>();
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        let consumers = app.resolve::<ConsumerRegistry>().await?;
+
+        if let Some(conflict) = consumers.conflicts().first() {
+            return Err(laravel::Error::msg(conflict.clone()));
+        }
+
         let factory = app.resolve::<Factory>().await?;
 
         if let Some(runtime) = app.config().get::<Runtime>() {
@@ -138,7 +162,7 @@ impl ServiceProvider for KafkaServiceProvider {
 #[derive(Default)]
 pub(crate) struct Runtime {
     factory: OnceLock<Factory>,
-    fake: Mutex<Option<KafkaFake>>,
+    fakes: Mutex<Fakes>,
 }
 
 impl Runtime {
@@ -162,12 +186,8 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn fake(&self) -> Option<KafkaFake> {
-        self.fake.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub(crate) fn set_fake(&self, fake: Option<KafkaFake>) {
-        *self.fake.lock().unwrap_or_else(PoisonError::into_inner) = fake;
+    pub(crate) fn with_fakes<T>(&self, callback: impl FnOnce(&mut Fakes) -> T) -> T {
+        callback(&mut self.fakes.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 

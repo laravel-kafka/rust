@@ -4,6 +4,7 @@ mod builder;
 pub mod committer;
 mod config;
 mod handler;
+pub(crate) mod registry;
 
 use std::ffi::CString;
 use std::future::Future;
@@ -20,11 +21,11 @@ use tokio::sync::Notify;
 pub use builder::ConsumerBuilder;
 pub use committer::{CommitOffsets, Committer, CommitterFactory, DefaultCommitterFactory, KafkaConsumer};
 pub use config::ConsumerConfig;
-pub(crate) use handler::FnHandler;
 pub use handler::{
     DefaultRetryStrategy, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueAdapter,
     QueueOptions, QueuedMessage, RetryStrategy, RetryableHandler, TokioQueue,
 };
+pub use registry::{ConsumerOptions, ConsumerRegistry, RegisteredConsumer};
 
 use crate::config::client_config;
 use crate::context::{ConfigCallbacks, KafkaContext};
@@ -87,7 +88,7 @@ struct Inner {
     state: RwLock<Option<Arc<RunState>>>,
 }
 
-/// A Kafka consumer. Build one with [`crate::Kafka::consumer`].
+/// A Kafka consumer. Build one with [`crate::consumer()`].
 ///
 /// Consumers are cheap to clone, and every clone controls the same consumer. Handlers receive
 /// a clone, which they can use to commit offsets or to stop consuming.
@@ -169,7 +170,7 @@ impl Consumer {
         self.inner
             .services
             .clone()
-            .unwrap_or_else(|| crate::Kafka::factory().services().clone())
+            .unwrap_or_else(|| crate::factory().services().clone())
     }
 
     pub(crate) fn queue_adapter(&self) -> Arc<dyn QueueAdapter> {
