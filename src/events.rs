@@ -53,38 +53,38 @@ macro_rules! event {
 }
 
 /// Dispatched before a message is published.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, laravel::event::Event)]
 pub struct PublishingMessage {
     pub message: Message,
 }
 
 /// Dispatched after a message is handed to librdkafka.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, laravel::event::Event)]
 pub struct MessagePublished {
     pub message: Message,
 }
 
 /// Dispatched when a message could not be delivered.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, laravel::event::Event)]
 pub struct CouldNotPublishMessage {
     pub error_code: Option<i32>,
     pub message: String,
 }
 
 /// Dispatched when a message is received, before it is deserialized and handled.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, laravel::event::Event)]
 pub struct StartedConsumingMessage {
     pub message: ConsumerMessage,
 }
 
 /// Dispatched after a message is handled successfully.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, laravel::event::Event)]
 pub struct MessageConsumed {
     pub message: ConsumerMessage,
 }
 
 /// Dispatched after a failed message is sent to the dead letter queue.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, laravel::event::Event)]
 pub struct MessageSentToDlq {
     pub payload: Option<Vec<u8>>,
     pub key: Option<Vec<u8>>,
