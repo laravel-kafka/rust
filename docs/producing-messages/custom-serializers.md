@@ -50,11 +50,11 @@ A `payload` of `None` publishes a message without a payload (a tombstone), and a
 Tell your producer which serializer it should use with the `using_serializer` method:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 use laravel_kafka::serializers::RawSerializer;
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::publish()
+    kafka::publish()
         .on_topic("topic")
         .using_serializer(RawSerializer)
         .with_body("a plain text payload")
@@ -106,7 +106,7 @@ It encodes messages with the Confluent wire format (a zero magic byte, the schem
 ```rust no_run
 use std::sync::Arc;
 
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 use laravel_kafka::serializers::avro::{AvroSchemaRegistry, AvroSerializer, CachedSchemaRegistry, KafkaAvroSchema};
 
 async fn example() -> laravel_kafka::Result<()> {
@@ -119,7 +119,7 @@ async fn example() -> laravel_kafka::Result<()> {
 
     let serializer = AvroSerializer::new(Arc::new(registry));
 
-    Kafka::publish()
+    kafka::publish()
         .on_topic("test-topic")
         .using_serializer(serializer)
         .with_kafka_key("order-1")

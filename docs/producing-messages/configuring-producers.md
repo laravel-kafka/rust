@@ -10,10 +10,10 @@ The producer builder, returned by the `publish` call, gives you a series of meth
 The `with_config_option` method sets a librdkafka option. You can check all available options [here][rdkafka_config]. This method sets one option per call. To set several options at once, use `with_config_options`, which takes any iterator of name and value pairs. Values can be anything that implements `ToString`:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::publish()
+    kafka::publish()
         .on_topic("topic")
         .with_config_option("linger.ms", 5)
         .with_config_options([
@@ -32,10 +32,10 @@ The producer starts from `bootstrap.servers` and `metadata.broker.list` (the bro
 While you are developing your application, you can enable the librdkafka debug logs with the `with_debug_enabled` method. Unlike the PHP method, it always takes a boolean. To disable debug mode, use `with_debug_enabled(false)` or `with_debug_disabled()`:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::publish()
+    kafka::publish()
         .on_topic("topic")
         .with_debug_enabled(true) // To enable debug mode
         .with_debug_disabled() // To disable debug mode
@@ -52,10 +52,10 @@ async fn example() -> laravel_kafka::Result<()> {
 When the producer sends a message, it waits for librdkafka to report its delivery. Each attempt waits for `flush_timeout_in_ms` milliseconds (1000 by default), and the producer tries `flush_retries` times (10 by default) before it fails with `Error::CouldNotPublishMessage`. Both defaults come from `KafkaConfig`, and you can change them per producer:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::publish()
+    kafka::publish()
         .on_topic("topic")
         .with_flush_retries(3)
         .with_flush_timeout(500)
@@ -72,10 +72,10 @@ async fn example() -> laravel_kafka::Result<()> {
 The builder also takes the librdkafka callbacks as closures. `with_dr_msg_cb` receives the delivery report of each message, and `with_error_cb`, `with_log_cb` and `with_stats_cb` receive the client errors, logs and statistics:
 
 ```rust no_run
-use laravel_kafka::{DeliveryReport, Kafka};
+use laravel_kafka::{self as kafka, DeliveryReport};
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::publish()
+    kafka::publish()
         .on_topic("topic")
         .with_dr_msg_cb(|report: &DeliveryReport| {
             match &report.error {

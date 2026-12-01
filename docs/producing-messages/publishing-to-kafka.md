@@ -6,10 +6,10 @@ weight: 5
 After configuring all your message options, use the `send` method to send the message to Kafka. It consumes the builder, and returns once the message is delivered:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 async fn example() -> laravel_kafka::Result<()> {
-    let producer = Kafka::publish()
+    let producer = kafka::publish()
         .on_topic("topic")
         .with_config_options([("acks", "all")])
         .with_kafka_key("kafka-key")
@@ -24,10 +24,10 @@ async fn example() -> laravel_kafka::Result<()> {
 `send` returns a `laravel_kafka::Result<()>`. When the message can not be delivered, it returns `Error::CouldNotPublishMessage`, with the librdkafka error code when there is one. Inside a Laravel handler, command or route, `?` converts the error into a `laravel::Error`:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 async fn place_order() -> laravel::Result<&'static str> {
-    Kafka::publish()
+    kafka::publish()
         .on_topic("orders")
         .with_body_key("id", 1)
         .send()
