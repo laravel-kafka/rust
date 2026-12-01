@@ -115,7 +115,7 @@ impl Consume {
                     .consumer(topics)
                     .with_brokers(config.brokers.clone())
                     .with_consumer_group_id(config.consumer_group_id.clone())
-                    .with_auto_commit(true),
+                    .with_auto_commit(config.auto_commit),
             )
             .with_security_protocol(security_protocol.clone())
             .with_max_messages(self.max_message.filter(|max| *max >= 1).unwrap_or(-1))
