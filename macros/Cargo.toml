@@ -1,0 +1,17 @@
+[package]
+name = "laravel-kafka-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The procedural macros of laravel-kafka."
+license = "MIT"
+authors = ["Mateus Junges"]
+repository = "https://github.com/mateusjunges/laravel-kafka-rs"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
