@@ -10,7 +10,7 @@ The package provides several methods to discover and work with partition assignm
 A running consumer returns its current partition assignment from `assigned_partitions`. Handlers receive the consumer as an argument, so this is the easiest place to read it:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
 
 async fn handle(message: ConsumerMessage, consumer: Consumer) {
     for partition in consumer.assigned_partitions() {
@@ -19,7 +19,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) {
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["my-topic"])
+    kafka::consumer(["my-topic"])
         .with_consumer_group_id("my-group")
         .with_handler(handle)
         .build()?
@@ -35,14 +35,14 @@ async fn example() -> laravel_kafka::Result<()> {
 You can set a callback that runs whenever partitions are assigned to your consumer:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka, TopicPartition};
+use laravel_kafka::{self as kafka, ConsumerMessage, TopicPartition};
 
 async fn handle(message: ConsumerMessage) {
     // Handle the message.
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["my-topic"])
+    kafka::consumer(["my-topic"])
         .with_consumer_group_id("my-group")
         .with_partition_assignment_callback(|partitions: &[TopicPartition]| {
             println!("Assigned {} partitions:", partitions.len());
@@ -63,10 +63,10 @@ This callback is particularly useful for logging partition assignments while deb
 To also know when partitions are revoked, use `with_rebalance_cb`. It runs before partitions are assigned or revoked, and when a rebalance fails:
 
 ```rust no_run
-use laravel_kafka::{Kafka, RebalanceEvent};
+use laravel_kafka::{self as kafka, RebalanceEvent};
 
 fn example() {
-    let builder = Kafka::consumer(["my-topic"])
+    let builder = kafka::consumer(["my-topic"])
         .with_consumer_group_id("my-group")
         .with_rebalance_cb(|event: &RebalanceEvent| match event {
             RebalanceEvent::Assign(partitions) => println!("Assigning {} partitions", partitions.len()),
@@ -81,14 +81,14 @@ fn example() {
 The most powerful feature is choosing the offsets of the partitions Kafka assigns to the consumer. The closure given to `assign_partitions_with_offsets` receives the assigned partitions, and returns the partitions to assign, with their offsets:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka, Offset, TopicPartition};
+use laravel_kafka::{self as kafka, ConsumerMessage, Offset, TopicPartition};
 
 async fn handle(message: ConsumerMessage) {
     // Handle the message.
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["my-topic"])
+    kafka::consumer(["my-topic"])
         .with_consumer_group_id("my-group")
         .assign_partitions_with_offsets(|partitions: Vec<TopicPartition>| {
             partitions
@@ -130,7 +130,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::console::{Console, command};
-use laravel_kafka::{ConsumerMessage, Kafka, KafkaServiceProvider, Offset, TopicPartition};
+use laravel_kafka::{self as kafka, ConsumerMessage, KafkaServiceProvider, Offset, TopicPartition};
 
 const OFFSETS: &str = "kafka_offsets_user_events";
 
@@ -144,7 +144,7 @@ async fn consume_user_events(console: &mut Console) -> laravel::Result<()> {
     let assigned = offsets.clone();
     let handled = offsets.clone();
 
-    Kafka::consumer(["user-events"])
+    kafka::consumer(["user-events"])
         .with_consumer_group_id("analytics-group")
         .assign_partitions_with_offsets(move |partitions: Vec<TopicPartition>| {
             let offsets = assigned.lock().unwrap();
@@ -204,7 +204,7 @@ Partitions without a stored offset use `Offset::Stored`, the offset committed by
 ### Partition specific processing
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka, TopicPartition};
+use laravel_kafka::{self as kafka, ConsumerMessage, TopicPartition};
 
 fn initialize_region_processor(partition: i32) {
     // Each partition might handle a different region.
@@ -216,7 +216,7 @@ async fn process_order_for_region(message: ConsumerMessage) {
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
+    kafka::consumer(["orders"])
         .with_consumer_group_id("order-processor")
         .with_partition_assignment_callback(|partitions: &[TopicPartition]| {
             for partition in partitions {
@@ -236,7 +236,7 @@ async fn example() -> laravel_kafka::Result<()> {
 You can also assign partitions yourself, and still read the assignment while consuming:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Kafka, Offset, TopicPartition};
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, Offset, TopicPartition};
 
 async fn handle(message: ConsumerMessage, consumer: Consumer) {
     let partitions = consumer.assigned_partitions();
@@ -244,7 +244,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) {
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::create_consumer()
+    kafka::create_consumer()
         .assign_partitions([
             // Start from offset 100.
             TopicPartition::new("my-topic", 0).with_offset(Offset::Offset(100)),

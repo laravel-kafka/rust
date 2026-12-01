@@ -38,14 +38,14 @@ impl MessageDeserializer for EnvelopeDeserializer {
 
 An error returned by the deserializer fails the message, as a failing handler does (see [handling failed messages](/consuming-messages/handling-failed-messages)).
 
-To set the deserializer of a consumer, use the `using_deserializer` method:
+To set the deserializer of a consumer built in code, use the `using_deserializer` method:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 use laravel_kafka::serializers::RawDeserializer;
 
 fn example() {
-    let builder = Kafka::consumer(["orders"]).using_deserializer(RawDeserializer);
+    let builder = kafka::consumer(["orders"]).using_deserializer(RawDeserializer);
 }
 ```
 
@@ -75,7 +75,7 @@ fn main() -> ExitCode {
 }
 ```
 
-The `kafka:consume` command uses this deserializer too. To choose a deserializer per command instead, register it by name on the provider, and pass the name with `--deserializer`:
+The `kafka:consume` command uses this deserializer too. To choose a deserializer when running a consumer instead, register it by name on the provider, and pass the name with `--deserializer`:
 
 ```rust no_run
 use std::process::ExitCode;
@@ -85,7 +85,7 @@ use laravel_kafka::KafkaServiceProvider;
 use laravel_kafka::serializers::RawDeserializer;
 
 fn main() -> ExitCode {
-    // cargo run -- kafka:consume --topics=logs --consumer=logs --deserializer=raw
+    // cargo run -- kafka:consume --consumer=store_log --deserializer=raw
     Application::configure()
         .with_providers(|providers| {
             providers.add(KafkaServiceProvider::new().deserializer("raw", RawDeserializer));
@@ -109,7 +109,7 @@ It decodes messages encoded in the Confluent wire format, using a Confluent comp
 ```rust no_run
 use std::sync::Arc;
 
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 use laravel_kafka::serializers::avro::{AvroDeserializer, AvroSchemaRegistry, CachedSchemaRegistry, KafkaAvroSchema};
 
 async fn example() -> laravel_kafka::Result<()> {
@@ -120,7 +120,7 @@ async fn example() -> laravel_kafka::Result<()> {
 
     let deserializer = AvroDeserializer::new(Arc::new(registry));
 
-    let consumer = Kafka::consumer(["test-topic"])
+    let consumer = kafka::consumer(["test-topic"])
         .using_deserializer(deserializer)
         .build()?;
 

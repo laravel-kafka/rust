@@ -3,10 +3,10 @@ title: Message handlers
 weight: 5
 ---
 
-Now that you have created your kafka consumer, you must create a handler for the messages it receives. A handler is an async function or closure, given to the `with_handler` method. It takes the `ConsumerMessage`, and returns either `()` or `laravel::Result<()>`:
+A handler receives each message a consumer reads. A [`#[consumer]`](/consuming-messages/creating-consumer#declaring-consumers) function is a handler, and so is any async function or closure given to the `with_handler` method of a consumer built in code. It takes the `ConsumerMessage`, and returns either `()` or `laravel::Result<()>`:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, ConsumerMessage};
 
 async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
     println!("Received {}", message.body());
@@ -15,17 +15,17 @@ async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
 }
 
 fn example() {
-    let builder = Kafka::consumer(["orders"]).with_handler(handle);
+    let builder = kafka::consumer(["orders"]).with_handler(handle);
 }
 ```
 
 Closures work too. Annotate the type of the message argument, so the compiler knows which handler it is:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, ConsumerMessage};
 
 fn example() {
-    let builder = Kafka::consumer(["orders"]).with_handler(|message: ConsumerMessage| async move {
+    let builder = kafka::consumer(["orders"]).with_handler(|message: ConsumerMessage| async move {
         println!("Received {}", message.body());
     });
 }
@@ -64,7 +64,7 @@ async fn store_order(
 }
 ```
 
-Services and configuration sections come from the current Laravel application, so a handler that takes them must run inside one: in a console command (the `kafka:consume` command included), in a request, or inside `Application::scope`. Elsewhere, the message fails with an error saying so. Handlers that only take the message and the `Consumer` run anywhere.
+Services and configuration sections come from the current Laravel application, so a handler that takes them must run inside one: in a console command (the `kafka:consume` command included), in a queue worker, in a request, or inside `Application::scope`. Elsewhere, the message fails with an error saying so. Handlers that only take the message and the `Consumer` run anywhere.
 
 ## The consumer message
 
@@ -128,12 +128,13 @@ What happens to a failed message is described in [handling failed messages](/con
 
 ## Manual commit in handlers
 
-When you use manual commit mode (`with_manual_commit`, or `with_auto_commit(false)`), take the `Consumer` as an argument and commit the offsets yourself. This lets you control exactly when message offsets are committed:
+When the consumer commits manually, take the `Consumer` as an argument and commit the offsets yourself. This lets you control exactly when message offsets are committed. Declare it with the `manual_commit` option:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Kafka};
+use laravel_kafka::{Consumer, ConsumerMessage, consumer};
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], manual_commit)]
+pub async fn store_order(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
     // Process the message first.
     let order = message.body();
 
@@ -143,8 +144,22 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
     Ok(())
 }
 
+fn main() {}
+```
+
+A consumer built in code uses `with_manual_commit`, or `with_auto_commit(false)`, instead:
+
+```rust no_run
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
+
+async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
+    consumer.commit(&message).await?;
+
+    Ok(())
+}
+
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
+    kafka::consumer(["orders"])
         .with_manual_commit()
         .with_handler(handle)
         .build()?
@@ -175,10 +190,10 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
 
 ## Handler types
 
-You can also create a dedicated handler type by implementing the `Handler` trait, the equivalent of the consumer classes of the PHP package. Besides `handle`, the trait has optional methods to customize what happens when a message fails (`failed`), the key used when the message is sent to the dead letter queue (`producer_key`), and whether the handler [runs on a queue](/consuming-messages/queueable-handlers) (`should_queue`). Use the `async_trait` attribute re-exported by the package:
+For a consumer built in code, you can also create a dedicated handler type by implementing the `Handler` trait, the equivalent of the consumer classes of the PHP package. A [consumer struct](/consuming-messages/creating-consumer#consumer-structs) is the attribute version of the same idea, and `#[consumer]` implements this trait for it. Besides `handle`, the trait has optional methods to customize what happens when a message fails (`failed`), the key used when the message is sent to the dead letter queue (`producer_key`), and whether the handler [runs in the background](/consuming-messages/queueable-handlers#queueable-handlers-built-in-code) (`should_queue`). Use the `async_trait` attribute re-exported by the package:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Handler, HandlerError, HandlerResult, Kafka};
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, Handler, HandlerError, HandlerResult};
 
 struct ProcessOrder;
 
@@ -214,7 +229,7 @@ impl Handler for ProcessOrder {
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
+    kafka::consumer(["orders"])
         .with_manual_commit()
         .using_handler(ProcessOrder)
         .build()?
@@ -242,40 +257,4 @@ impl Handler for StoreOrder {
 }
 ```
 
-## Handlers for the kafka:consume command
-
-To run a handler with the `kafka:consume` command, register it by name on the service provider. Use `consumer` for handler functions and `handler` for `Handler` types:
-
-```rust no_run
-use std::process::ExitCode;
-
-use laravel::Application;
-use laravel_kafka::{Consumer, ConsumerMessage, Handler, HandlerResult, KafkaServiceProvider};
-
-struct ProcessPayment;
-
-#[laravel_kafka::async_trait]
-impl Handler for ProcessPayment {
-    async fn handle(&self, message: ConsumerMessage, _consumer: Consumer) -> HandlerResult {
-        Ok(())
-    }
-}
-
-async fn store_order(message: ConsumerMessage) -> laravel::Result<()> {
-    Ok(())
-}
-
-fn main() -> ExitCode {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(
-                KafkaServiceProvider::new()
-                    .consumer("orders", store_order)
-                    .handler("payments", ProcessPayment),
-            );
-        })
-        .run()
-}
-```
-
-Then pass the name with `--consumer`, as in `kafka:consume --topics=orders --consumer=orders`. See [consumer commands](/consuming-messages/class-structure).
+To run a handler type with the `kafka:consume` command, register it by name with the `handler` method of the provider, as shown in [registering consumers manually](/consuming-messages/creating-consumer#registering-consumers-manually).

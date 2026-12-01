@@ -8,13 +8,13 @@ Kafka clients allow you to implement your own partition assignment strategies fo
 To start consuming a partition from a given offset, assign the partition with `assign_partitions`, and set the offset on the `TopicPartition` with `with_offset`:
 
 ```rust no_run
-use laravel_kafka::{Kafka, Offset, TopicPartition};
+use laravel_kafka::{self as kafka, Offset, TopicPartition};
 
 fn example() {
     let partition = 1; // The partition number you want to assign.
     let offset = 0; // The offset you want to start consuming messages from.
 
-    let builder = Kafka::create_consumer().assign_partitions([
+    let builder = kafka::create_consumer().assign_partitions([
         TopicPartition::new("your-topic-name", partition).with_offset(Offset::Offset(offset)),
     ]);
 }
@@ -37,14 +37,14 @@ A `TopicPartition` created without `with_offset` has the `Offset::Invalid` offse
 If you need to set offsets based on the partitions Kafka assigns to the consumer (useful when you don't know the partition numbers in advance), use the `assign_partitions_with_offsets` method. The closure receives the assigned partitions, and returns them with the offsets to start from:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka, Offset, TopicPartition};
+use laravel_kafka::{self as kafka, ConsumerMessage, Offset, TopicPartition};
 
 async fn handle(message: ConsumerMessage) {
     // Handle the message.
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["your-topic-name"])
+    kafka::consumer(["your-topic-name"])
         .with_consumer_group_id("your-group")
         .assign_partitions_with_offsets(|partitions: Vec<TopicPartition>| {
             partitions

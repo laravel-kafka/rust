@@ -3,17 +3,17 @@ title: Consuming messages
 weight: 8
 ---
 
-Once the consumer builder is configured, call `build` to create the consumer. It returns an error if the configuration is invalid, for instance an empty topic name, or a dead letter queue without topics:
+Consumers declared with `#[consumer]` are built and consumed for you by the [`kafka:consume` command](/consuming-messages/class-structure). This page covers consumers built in code. Once the consumer builder is configured, call `build` to create the consumer. It returns an error if the configuration is invalid, for instance an empty topic name, or a dead letter queue without topics:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, ConsumerMessage};
 
 async fn handle(message: ConsumerMessage) {
     // Handle the message.
 }
 
 fn example() -> laravel_kafka::Result<()> {
-    let consumer = Kafka::consumer(["orders"]).with_handler(handle).build()?;
+    let consumer = kafka::consumer(["orders"]).with_handler(handle).build()?;
 
     Ok(())
 }
@@ -24,14 +24,14 @@ fn example() -> laravel_kafka::Result<()> {
 After building the consumer, call the `consume` method to consume the messages. It is async, and returns once the consumer stops:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, ConsumerMessage};
 
 async fn handle(message: ConsumerMessage) {
     // Handle the message.
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    let consumer = Kafka::consumer(["orders"]).with_handler(handle).build()?;
+    let consumer = kafka::consumer(["orders"]).with_handler(handle).build()?;
 
     consumer.consume().await
 }
@@ -42,7 +42,7 @@ The consumer handles one message at a time. It stops, and `consume` returns `Ok(
 The `Consumer` is cheap to clone, and every clone controls the same consumer. Call `stop_consuming` on any clone to stop it, from a handler or from another task:
 
 ```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
 
 async fn handle(message: ConsumerMessage, consumer: Consumer) {
     if message.header("last") == Some("true") {
@@ -51,7 +51,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) {
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"]).with_handler(handle).build()?.consume().await
+    kafka::consumer(["orders"]).with_handler(handle).build()?.consume().await
 }
 ```
 
@@ -60,7 +60,7 @@ async fn example() -> laravel_kafka::Result<()> {
 To stop the consumer when something else happens, use `consume_until`. It consumes like `consume`, and stops once the given future completes, after the message being handled. While it runs this way, the consumer doesn't listen for termination signals itself:
 
 ```rust no_run
-use laravel_kafka::{ConsumerMessage, Kafka};
+use laravel_kafka::{self as kafka, ConsumerMessage};
 use tokio::sync::oneshot;
 
 async fn handle(message: ConsumerMessage) {
@@ -68,7 +68,7 @@ async fn handle(message: ConsumerMessage) {
 }
 
 async fn example(stop: oneshot::Receiver<()>) -> laravel_kafka::Result<()> {
-    Kafka::consumer(["orders"])
+    kafka::consumer(["orders"])
         .with_handler(handle)
         .build()?
         .consume_until(async move {
@@ -120,4 +120,4 @@ fn main() -> ExitCode {
 }
 ```
 
-A failing listener is logged, and does not fail the message. Events are not dispatched outside a Laravel application.
+A failing listener is logged, and does not fail the message. Events are not dispatched outside a Laravel application. The [Kafka fake](/testing/fake) dispatches them too, so tests can check them with `laravel::event::fake()`.
