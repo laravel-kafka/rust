@@ -206,7 +206,7 @@ impl Message {
 }
 
 /// A message consumed from Kafka.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct ConsumerMessage {
     topic_name: String,
     partition: i32,
