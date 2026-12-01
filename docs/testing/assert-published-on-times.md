@@ -6,14 +6,14 @@ weight: 6
 To assert that messages were published on a given topic a given number of times, use the `assert_published_on_times` method:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 #[tokio::test]
 async fn publishes_twice_on_the_topic() {
-    let fake = Kafka::fake();
+    let kafka = kafka::fake();
 
     for _ in 0..2 {
-        Kafka::publish()
+        kafka::publish()
             .on_topic("some-kafka-topic")
             .with_headers([("key", "value")])
             .with_body_key("key", "value")
@@ -22,24 +22,21 @@ async fn publishes_twice_on_the_topic() {
             .unwrap();
     }
 
-    fake.assert_published_on_times("some-kafka-topic", 2);
-
-    // Or, through the facade:
-    Kafka::assert_published_on_times("some-kafka-topic", 2);
+    kafka.assert_published_on_times("some-kafka-topic", 2);
 }
 ```
 
-To count only the messages of the topic that pass a callback, use `assert_published_on_times_matching`:
+To count only the messages of the topic that pass a callback, use `assert_published_on_times_where`:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 #[tokio::test]
 async fn publishes_one_large_order() {
-    let fake = Kafka::fake();
+    let kafka = kafka::fake();
 
     for total in [10, 500] {
-        Kafka::publish()
+        kafka::publish()
             .on_topic("orders")
             .with_body_key("total", total)
             .send()
@@ -47,8 +44,10 @@ async fn publishes_one_large_order() {
             .unwrap();
     }
 
-    fake.assert_published_on_times_matching("orders", 1, |message| message.body()["total"] == 500);
+    kafka
+        .assert_published_on_times("orders", 2)
+        .assert_published_on_times_where("orders", 1, |message| message.body()["total"] == 500);
 }
 ```
 
-Asserting zero messages works too. `assert_published_on_times("payments", 0)` passes when nothing was published on the `payments` topic, even if other topics received messages.
+Asserting zero messages works too, and reads better as [`assert_not_published_on`](/testing/assert-published-on): it passes when nothing was published on the topic, even if other topics received messages.

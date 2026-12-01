@@ -5,24 +5,26 @@ weight: 7
 
 If you want to test that your consumers are working correctly, you can mock and execute the consumer to ensure that everything works as expected.
 
-You just need to tell Kafka which messages the consumer should receive, and then start your consumer. The fake consumer runs the given messages through your middlewares and handler, and stops after the last message, so you can perform whatever assertions you want to.
+You just need to tell the fake which messages the consumer should receive, and then run your consumer. The fake consumer runs the given messages through your middlewares and handler, and stops after the last message, so you can perform whatever assertions you want to.
 
-For example, let's say you want to test that a blog post is marked as published after consuming a `post-published` message. The handler takes the message and a `Posts` service from the container:
+### Testing a consumer through the command
+
+For example, let's say you want to test that a blog post is marked as published after consuming a `post-published` message. The `#[consumer]` takes the message and a `Posts` service from the container. The test fakes Kafka, gives the fake the messages, and runs the consumer the way production does, with `kafka:consume --consumer=<name>`. The command shares the application's fake, so it consumes the given messages and exits:
 
 ```rust no_run
 use std::sync::Mutex;
 
-use laravel::Application;
 use laravel::container::Inject;
-use laravel_kafka::{ConsumerMessage, Kafka, KafkaServiceProvider};
-use serde_json::json;
+use laravel::testing::prelude::*;
+use laravel_kafka::{self as kafka, ConsumerMessage, KafkaServiceProvider, consumer};
 
 #[derive(Default)]
-struct Posts {
+pub struct Posts {
     published: Mutex<Vec<u64>>,
 }
 
-async fn mark_post_as_published(message: ConsumerMessage, posts: Inject<Posts>) -> laravel::Result<()> {
+#[consumer(topics = ["post-published"])]
+pub async fn mark_post_as_published(message: ConsumerMessage, posts: Inject<Posts>) -> laravel::Result<()> {
     let id = message.body()["post_id"].as_u64().unwrap_or_default();
 
     posts.published.lock().unwrap().push(id);
@@ -30,10 +32,11 @@ async fn mark_post_as_published(message: ConsumerMessage, posts: Inject<Posts>) 
     Ok(())
 }
 
-fn application() -> Application {
+fn create() -> Application {
     Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
+            providers.add(KafkaServiceProvider::new().discover(env!("CARGO_CRATE_NAME")));
         })
         .with_services(|services| {
             services.instance(Posts::default());
@@ -41,32 +44,122 @@ fn application() -> Application {
         .create()
 }
 
-#[laravel::test(app = application)]
-async fn post_is_marked_as_published(app: Application) -> laravel::Result<()> {
-    // First, fake Kafka:
-    let fake = Kafka::fake();
+#[laravel::test(app = create)]
+async fn the_post_is_marked_as_published(app: Application) {
+    let kafka = kafka::fake();
 
-    // Then, tell Kafka what messages the consumer should receive:
-    fake.should_receive_messages([
-        ConsumerMessage::new("mark-post-as-published-topic").with_body(json!({ "post_id": 1 })),
+    kafka.should_receive_messages([
+        ConsumerMessage::new("post-published").with_body(json!({ "post_id": 1 })),
     ]);
 
-    // Now, build your consumer and start consuming messages. It consumes only the messages
-    // given to `should_receive_messages`:
-    Kafka::consumer(["mark-post-as-published-topic"])
-        .with_handler(mark_post_as_published)
-        .build()?
-        .consume()
-        .await?;
+    app.command("kafka:consume --consumer=mark_post_as_published")
+        .await
+        .assert_successful();
 
-    // Now, you can test that the post was published, or anything else you want to test:
     assert_eq!(*app.resolve::<Posts>().await.published.lock().unwrap(), vec![1]);
+}
+
+fn main() {}
+```
+
+In an application, the consumer lives in your `app` crate, which `KafkaServiceProvider::new()` discovers on its own, and `#[laravel::test]` builds the application with `app::testing::create`. This example declares the consumer next to the test, so its provider discovers the test crate too.
+
+`should_receive_messages` returns the fake, so you can chain it, and `should_receive_message` adds a single message. Give the fake its messages before the consumer is built: the consumer takes them when it's built, and only consumes those.
+
+### Testing a consumer built in code
+
+Consumers you build with `kafka::consumer` are faked the same way, as long as the fake is active when you call `kafka::consumer`:
+
+```rust no_run
+use laravel::testing::prelude::*;
+use laravel_kafka::{self as kafka, ConsumerMessage, KafkaServiceProvider};
+
+async fn log_order(message: ConsumerMessage) {
+    println!("Received order {}", message.body()["id"]);
+}
+
+fn create() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new());
+        })
+        .create()
+}
+
+#[laravel::test(app = create)]
+async fn orders_are_consumed(_app: Application) -> laravel::Result<()> {
+    let kafka = kafka::fake();
+    kafka.should_receive_message(ConsumerMessage::new("orders").with_body(json!({ "id": 1 })));
+
+    let consumer = kafka::consumer(["orders"]).with_handler(log_order).build()?;
+
+    consumer.consume().await?;
+
+    assert_eq!(consumer.consumed_messages_count(), 1);
 
     Ok(())
 }
+
+fn main() {}
 ```
 
-Call `should_receive_messages` before building the consumer, because the consumer takes the messages when it is built. `Kafka::should_receive_messages` does the same through the facade, and `should_receive_message` adds a single message.
+Handlers that take services with `Inject<T>` or config sections with `Section<T>` need an application, so test them in a `#[laravel::test]` test that takes an `Application`. Outside an application, such a handler fails the message with an error saying it must run inside a Laravel application. Handlers that take only the message, or the `Consumer`, also work in a plain `#[tokio::test]`.
+
+### Testing queued consumers
+
+A `#[consumer(queued)]` consumer doesn't handle its messages: it pushes a `laravel_kafka::queue::HandleMessage` job for each one, and a queue worker runs the handler (see [queueable handlers](/consuming-messages/queueable-handlers)). Test the two halves separately. Fake the queue with `laravel::queue::fake()` to assert what the consumer pushes, and run the job with `app.job(..)` to test the handler:
+
+```rust no_run
+use laravel::testing::prelude::*;
+use laravel_kafka::queue::HandleMessage;
+use laravel_kafka::{self as kafka, ConsumerMessage, KafkaServiceProvider, consumer};
+
+#[consumer(topics = ["receipts"], queued, queue = "kafka")]
+pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
+    println!("Sending the receipt of order {}", message.body()["id"]);
+
+    Ok(())
+}
+
+fn create() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new().discover(env!("CARGO_CRATE_NAME")));
+        })
+        .create()
+}
+
+#[laravel::test(app = create)]
+async fn receipts_are_queued(app: Application) {
+    let queue = laravel::queue::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_message(ConsumerMessage::new("receipts").with_body(json!({ "id": 1 })));
+
+    app.command("kafka:consume --consumer=send_receipt")
+        .await
+        .assert_successful();
+
+    queue.assert_pushed_where::<HandleMessage>(|job| {
+        job.consumer == "send_receipt" && job.message.body()["id"] == 1 && job.queue() == "kafka"
+    });
+}
+
+#[laravel::test(app = create)]
+async fn the_job_sends_the_receipt(app: Application) {
+    app.job(HandleMessage {
+        consumer: "send_receipt".into(),
+        message: ConsumerMessage::new("receipts").with_body(json!({ "id": 1 })),
+    })
+    .await
+    .assert_succeeded();
+}
+
+fn main() {}
+```
+
+The job retries a failing message as many times as the consumer's `retries`, so `app.job(..).attempt(n)` together with `assert_released_after` and `assert_failed` test the retries too.
 
 ### Building fake messages
 
@@ -76,7 +169,7 @@ Call `should_receive_messages` before building the consumer, because the consume
 use laravel_kafka::ConsumerMessage;
 use serde_json::json;
 
-fn example() -> ConsumerMessage {
+pub fn order_message() -> ConsumerMessage {
     ConsumerMessage::new("orders")
         .with_body(json!({ "id": 1 }))
         .with_key("order-1")
@@ -89,61 +182,6 @@ fn example() -> ConsumerMessage {
 
 `with_body` sets the decoded body, which is what your handler reads. The fake consumer does not run the deserializer, so you don't need to encode the payload.
 
-### Testing the console command
-
-Named consumers, registered on the provider for the `kafka:consume` command, can be tested through the command itself. Fake Kafka in a scope of the application, then run the command with the framework's `MakesConsoleRequests` trait. The command shares the application's fake, so it consumes the given messages and exits:
-
-```rust no_run
-use std::sync::Mutex;
-
-use laravel::Application;
-use laravel::container::Inject;
-use laravel::testing::MakesConsoleRequests;
-use laravel_kafka::{ConsumerMessage, Kafka, KafkaServiceProvider};
-use serde_json::json;
-
-#[derive(Default)]
-struct Orders(Mutex<Vec<u64>>);
-
-async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
-    orders.0.lock().unwrap().push(message.body()["id"].as_u64().unwrap_or_default());
-
-    Ok(())
-}
-
-fn application() -> Application {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new().consumer("orders", store_order));
-        })
-        .with_services(|services| {
-            services.instance(Orders::default());
-        })
-        .create()
-}
-
-#[tokio::test]
-async fn the_command_stores_the_orders() {
-    let app = application();
-
-    app.scope(async || {
-        Kafka::fake().should_receive_messages([
-            ConsumerMessage::new("orders").with_body(json!({ "id": 1 })),
-            ConsumerMessage::new("orders").with_body(json!({ "id": 2 })),
-        ]);
-    })
-    .await;
-
-    app.command("kafka:consume --topics=orders --consumer=orders")
-        .await
-        .assert_successful();
-
-    assert_eq!(*app.resolve::<Orders>().await.0.lock().unwrap(), vec![1, 2]);
-}
-```
-
 ### What the fake consumer does
 
 The fake consumer handles the messages in order, through the middlewares and the handler, and respects `with_max_messages` and `stop_consuming`. Once the messages run out, it runs the `on_stop_consuming` callback and `consume` returns. When a handler fails, `consume` returns the handler error (`Error::Handler`) right away. Retries, the dead letter queue and commits only apply to consumers connected to Kafka. The `StartedConsumingMessage` and `MessageConsumed` [events](/advanced-usage/events) are dispatched for fake messages too.
-
-Handlers that inject services with `Inject<T>` or `Section<T>` need an application, so consume inside a scope of the application, as the examples above do. Outside an application, the message fails with an error saying the handler must run inside a Laravel application.

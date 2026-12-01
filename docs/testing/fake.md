@@ -3,78 +3,53 @@ title: Kafka fake
 weight: 1
 ---
 
-When testing your application, you may wish to "mock" certain aspects of the app, so they are not actually executed during a given test. This package provides a fake for the Kafka producers and consumers out of the box, so your tests don't need a Kafka cluster.
+When testing your application, you may wish to "mock" certain aspects of the app, so they are not actually executed during a given test. This package provides a fake for Kafka producers and consumers out of the box, so your tests don't need a Kafka cluster.
 
-Call `Kafka::fake()` to fake Kafka. From then on, published messages are recorded instead of being sent, and consumers handle the messages you give them instead of connecting to the brokers (see [mocking your kafka consumer](/testing/mocking-your-kafka-consumer)). `fake` returns a `KafkaFake`, which performs assertions over the published messages, such as `assert_published`, `assert_published_on` and `assert_nothing_published`. The `Kafka` facade has the same assertions as static methods, which forward to the current fake.
+Call `kafka::fake()` to fake Kafka. Published messages are then recorded instead of being sent, and consumers handle the messages you give them instead of connecting to the brokers (see [mocking your kafka consumer](/testing/mocking-your-kafka-consumer)). Like the framework's own fakes, `kafka::fake()` returns a guard: the `KafkaFake` handle keeps the fake active until it's dropped. Bind it to a variable, such as `let kafka = kafka::fake();`, rather than discarding it with `let _ = ...`, which would end the fake right away.
 
-### Faking Kafka in an application
+The handle performs the assertions. Each assertion returns the handle, so you can chain them, and panics with a descriptive message when it fails.
 
-Inside a Laravel application, the fake belongs to the application, like the framework's own fakes. HTTP requests, console commands and scopes of the same application share it, and separate applications never do, so tests running in parallel don't see each other's messages. Run your test in a scope of the application:
+### Faking Kafka in an application test
+
+Write your tests as the framework does, with `#[laravel::test]` and the `laravel::testing::prelude`. A test that takes an `Application` runs inside a fresh application of its own, and `kafka::fake()` fakes Kafka for that application:
 
 ```rust no_run
-use laravel::Application;
-use laravel_kafka::{Kafka, KafkaServiceProvider};
+use laravel::testing::prelude::*;
+use laravel_kafka::{self as kafka, KafkaServiceProvider};
 
-fn application() -> Application {
+fn create() -> Application {
     Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(KafkaServiceProvider::new());
         })
         .create()
 }
 
-#[tokio::test]
-async fn it_publishes_the_order() {
-    application()
-        .scope(async || {
-            let fake = Kafka::fake();
+#[laravel::test(app = create)]
+async fn orders_are_published(_app: Application) -> laravel::Result<()> {
+    let kafka = kafka::fake();
 
-            Kafka::publish()
-                .on_topic("orders")
-                .with_body_key("id", 1)
-                .send()
-                .await
-                .unwrap();
+    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await?;
 
-            fake.assert_published_on("orders");
-        })
-        .await;
-}
-```
-
-The framework's `#[laravel::test]` attribute does the same. A test that takes an `Application` argument runs in a scope of a fresh application, created by `app::testing::create` by default (see the framework testing docs), or by the factory you name with `app = ...`:
-
-```rust no_run
-use laravel::Application;
-use laravel_kafka::{Kafka, KafkaServiceProvider};
-
-fn application() -> Application {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .create()
-}
-
-#[laravel::test(app = application)]
-async fn it_publishes_the_order(_app: Application) -> laravel::Result<()> {
-    let fake = Kafka::fake();
-
-    Kafka::publish().on_topic("orders").with_body_key("id", 1).send().await?;
-
-    fake.assert_published_on("orders");
+    kafka
+        .assert_published_on("orders")
+        .assert_published_times(1);
 
     Ok(())
 }
+
+fn main() {}
 ```
 
-Because the fake belongs to the application, it also covers the code your test calls through the application, such as a route or a console command:
+In an application, `#[laravel::test]` already builds the application with `app::testing::create`, which registers the provider through `src/app.rs`, so you can leave out `app = create`. The examples of these pages build a small application of their own so they are complete.
+
+The fake belongs to the application. HTTP requests, console commands and scopes of the same application share it, and separate applications never do, so tests running in parallel never see each other's messages. That means the fake also covers the code your test reaches through the application, such as a route or a console command:
 
 ```rust no_run
-use laravel::Application;
 use laravel::console::clap;
-use laravel::testing::MakesConsoleRequests;
-use laravel_kafka::{Kafka, KafkaServiceProvider};
+use laravel::testing::prelude::*;
+use laravel_kafka::{self as kafka, KafkaServiceProvider};
 
 /// Publish an order on the orders topic.
 #[derive(clap::Parser)]
@@ -87,14 +62,15 @@ struct PublishOrder {
 #[laravel::console::command]
 impl PublishOrder {
     async fn handle(self) -> laravel::Result<()> {
-        Kafka::publish().on_topic("orders").with_body_key("id", self.id).send().await?;
+        kafka::publish().on_topic("orders").with_body_key("id", self.id).send().await?;
 
         Ok(())
     }
 }
 
-fn application() -> Application {
+fn create() -> Application {
     Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(KafkaServiceProvider::new());
         })
@@ -104,38 +80,123 @@ fn application() -> Application {
         .create()
 }
 
-#[tokio::test]
-async fn the_command_publishes_the_order() {
-    let app = application();
-    let fake = app.scope(async || Kafka::fake()).await;
+#[laravel::test(app = create)]
+async fn the_command_publishes_the_order(app: Application) {
+    let kafka = kafka::fake();
 
     app.command("orders:publish 42").await.assert_successful();
 
-    fake.assert_published_on_matching("orders", |message| message.body()["id"] == 42);
+    kafka.assert_published_on_where("orders", |message| message.body()["id"] == 42);
+}
+
+fn main() {}
+```
+
+To change a variable for some tests, such as the brokers, write another factory that chains `with_env` or `with_envs`, and name it in the attribute:
+
+```rust no_run
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+use laravel_kafka::{self as kafka, KafkaServiceProvider};
+
+fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new());
+        })
+}
+
+fn with_other_brokers() -> Application {
+    configure().with_env("KAFKA_BROKERS", "kafka-1:9092").create()
+}
+
+#[laravel::test(app = with_other_brokers)]
+async fn the_brokers_come_from_the_environment() {
+    assert_eq!(kafka::config().brokers, "kafka-1:9092");
+}
+
+fn main() {}
+```
+
+If you are writing a package that uses Laravel Kafka, the "Testing packages" section of the framework's package development guide applies: put `configure` and `create` in `tests/common/mod.rs`, declare `mod common;` in each test file, and use `#[laravel::test(app = common::create)]`.
+
+### Nested fakes
+
+Faking Kafka again while a fake is active starts a new, empty fake. Once the inner handle is dropped, the outer fake is active again:
+
+```rust no_run
+use laravel_kafka as kafka;
+
+#[tokio::test]
+async fn nested_fakes_restore_the_outer_one() {
+    let outer = kafka::fake();
+
+    {
+        let inner = kafka::fake();
+        kafka::publish().on_topic("orders").send().await.unwrap();
+        inner.assert_published_on("orders");
+    }
+
+    kafka::publish().on_topic("payments").send().await.unwrap();
+
+    outer
+        .assert_published_on("payments")
+        .assert_not_published_on("orders");
 }
 ```
 
-Call `Kafka::restore()` in a scope of the application to stop faking Kafka.
+There is nothing to restore by hand: the fake ends when its last handle is dropped, usually at the end of the test.
 
 ### Faking Kafka without an application
 
-Outside an application, the fake is installed for the current thread. `#[tokio::test]` runs its tasks on the test thread, so tasks spawned by the code under test are faked as well:
+Code that doesn't run inside a Laravel application can be tested with a plain `#[tokio::test]`. Outside an application, the fake belongs to the current thread. `#[tokio::test]` runs its tasks on the test thread, so tasks spawned by the code under test are faked as well:
 
 ```rust no_run
-use laravel_kafka::Kafka;
+use laravel_kafka as kafka;
 
 #[tokio::test]
 async fn it_publishes_the_order() {
-    let fake = Kafka::fake();
+    let kafka = kafka::fake();
 
-    Kafka::publish().on_topic("orders").with_body_key("id", 1).send().await.unwrap();
+    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await.unwrap();
 
-    fake.assert_published();
-
-    Kafka::restore();
+    kafka.assert_published();
 }
+```
+
+### Faking events too
+
+The fake still dispatches the package's publishing and consuming [events](/advanced-usage/events), so `laravel::event::fake()` works together with it:
+
+```rust no_run
+use laravel::testing::prelude::*;
+use laravel_kafka::events::MessagePublished;
+use laravel_kafka::{self as kafka, KafkaServiceProvider};
+
+fn create() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new());
+        })
+        .create()
+}
+
+#[laravel::test(app = create)]
+async fn publishing_dispatches_the_event(_app: Application) {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+
+    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await.unwrap();
+
+    kafka.assert_published_on("orders");
+    events.assert_dispatched_where::<MessagePublished>(|event| event.message.body()["id"] == 1);
+}
+
+fn main() {}
 ```
 
 ### What the fake does not do
 
-The fake replaces the connection to Kafka, so serializers, delivery reports and librdkafka options are not used. The package still dispatches its publishing and consuming [events](/advanced-usage/events), so `laravel::event::fake()` can assert them. To test the rest, run your test against a Kafka cluster, such as the one in the [example docker-compose file](/example-docker-compose).
+The fake replaces the connection to Kafka, so serializers, delivery reports and librdkafka options are not used, and the flush callback receives the recorded messages. To test those, run your test against a Kafka cluster, such as the one in the [example docker-compose file](/example-docker-compose).
