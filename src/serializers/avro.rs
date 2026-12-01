@@ -6,7 +6,7 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use laravel_kafka::Kafka;
+//! use laravel_kafka as kafka;
 //! use laravel_kafka::serializers::avro::{AvroDeserializer, AvroSchemaRegistry, AvroSerializer, CachedSchemaRegistry, KafkaAvroSchema};
 //!
 //! # async fn run() -> laravel_kafka::Result<()> {
@@ -15,7 +15,7 @@
 //! registry.add_key_schema_mapping_for_topic("orders", KafkaAvroSchema::new("orders-key").with_version(1));
 //! let registry = Arc::new(registry);
 //!
-//! Kafka::publish()
+//! kafka::publish()
 //!     .on_topic("orders")
 //!     .using_serializer(AvroSerializer::new(registry.clone()))
 //!     .with_kafka_key("order-1")
@@ -23,7 +23,7 @@
 //!     .send()
 //!     .await?;
 //!
-//! let consumer = Kafka::consumer(["orders"])
+//! let consumer = kafka::consumer(["orders"])
 //!     .using_deserializer(AvroDeserializer::new(registry))
 //!     .build()?;
 //! # Ok(())

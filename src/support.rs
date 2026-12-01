@@ -12,10 +12,10 @@ use crate::error::{Error, Result};
 /// Conditionally call a builder method, like the `Conditionable` trait of Laravel.
 ///
 /// ```
-/// use laravel_kafka::{Conditionable, Kafka};
+/// use laravel_kafka::{self as kafka, Conditionable};
 ///
 /// let debug = false;
-/// let builder = Kafka::publish()
+/// let builder = kafka::publish()
 ///     .on_topic("orders")
 ///     .when(debug, |builder| builder.with_debug_enabled(true));
 /// ```

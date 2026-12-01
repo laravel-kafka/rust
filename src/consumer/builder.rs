@@ -18,13 +18,13 @@ use crate::serializers::MessageDeserializer;
 use crate::support::Conditionable;
 use crate::testing::KafkaFake;
 
-/// Builds a consumer. Create one with [`crate::Kafka::consumer`].
+/// Builds a consumer. Create one with [`crate::consumer()`].
 ///
 /// ```no_run
-/// use laravel_kafka::{Kafka, ConsumerMessage, Consumer};
+/// use laravel_kafka::{self as kafka, ConsumerMessage, Consumer};
 ///
 /// # async fn run() -> laravel_kafka::Result<()> {
-/// let consumer = Kafka::consumer(["orders"])
+/// let consumer = kafka::consumer(["orders"])
 ///     .with_consumer_group_id("orders-group")
 ///     .with_auto_commit(true)
 ///     .with_handler(async |message: ConsumerMessage| {
@@ -135,7 +135,7 @@ impl ConsumerBuilder {
     ///
     /// ```
     /// use laravel::container::Inject;
-    /// use laravel_kafka::{Consumer, ConsumerMessage, Kafka};
+    /// use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
     ///
     /// pub struct Orders;
     ///
@@ -147,7 +147,7 @@ impl ConsumerBuilder {
     ///     Ok(())
     /// }
     ///
-    /// let builder = Kafka::consumer(["orders"]).with_handler(store_order);
+    /// let builder = kafka::consumer(["orders"]).with_handler(store_order);
     /// ```
     pub fn with_handler<Args: 'static>(mut self, handler: impl HandlerFn<Args>) -> Self {
         self.handler = Arc::new(FnHandler(handler, PhantomData));
@@ -234,9 +234,9 @@ impl ConsumerBuilder {
     /// Add a middleware closure.
     ///
     /// ```
-    /// use laravel_kafka::{Kafka, ConsumerMessage, Next};
+    /// use laravel_kafka::{self as kafka, ConsumerMessage, Next};
     ///
-    /// let builder = Kafka::consumer(["orders"]).with_middleware(|message: ConsumerMessage, next: Next| async move {
+    /// let builder = kafka::consumer(["orders"]).with_middleware(|message: ConsumerMessage, next: Next| async move {
     ///     println!("Before handling offset {}", message.offset());
     ///     next.run(message).await
     /// });
@@ -388,9 +388,9 @@ impl ConsumerBuilder {
     /// Choose the offsets of the partitions assigned to the consumer.
     ///
     /// ```
-    /// use laravel_kafka::{Kafka, Offset, TopicPartition};
+    /// use laravel_kafka::{self as kafka, Offset, TopicPartition};
     ///
-    /// let builder = Kafka::consumer(["orders"]).assign_partitions_with_offsets(|partitions: Vec<TopicPartition>| {
+    /// let builder = kafka::consumer(["orders"]).assign_partitions_with_offsets(|partitions: Vec<TopicPartition>| {
     ///     partitions.into_iter().map(|partition| partition.with_offset(Offset::Beginning)).collect()
     /// });
     /// ```
@@ -408,7 +408,7 @@ impl ConsumerBuilder {
     ///
     /// ```no_run
     /// use laravel::console::{Console, command};
-    /// use laravel_kafka::{ConsumerMessage, Kafka};
+    /// use laravel_kafka::{self as kafka, ConsumerMessage};
     ///
     /// async fn print_order(message: ConsumerMessage) {
     ///     println!("{}", message.body());
@@ -419,7 +419,7 @@ impl ConsumerBuilder {
     /// async fn consume_orders(console: &mut Console) -> laravel::Result<()> {
     ///     let shutdown = console.trap_shutdown()?;
     ///
-    ///     Kafka::consumer(["orders"])
+    ///     kafka::consumer(["orders"])
     ///         .with_handler(print_order)
     ///         .without_signal_handling()
     ///         .build()?

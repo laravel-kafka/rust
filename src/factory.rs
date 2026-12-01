@@ -1,4 +1,4 @@
-//! The factory behind the [`crate::Kafka`] facade, and the services it uses.
+//! The factory behind the crate's functions, such as [`crate::publish()`], and the services it uses.
 
 use std::sync::Arc;
 
@@ -44,12 +44,12 @@ impl Services {
 ///
 /// Inside a Laravel application, [`KafkaServiceProvider`](crate::KafkaServiceProvider) binds
 /// a factory built from the application's configuration and services, which handlers and
-/// commands can take as `Inject<Factory>`, and [`crate::Kafka`] forwards its calls to it.
-/// Outside an application, [`crate::Kafka`] forwards its calls to a global factory, which can
-/// be replaced with [`crate::Kafka::swap`].
+/// commands can take as `Inject<Factory>`, and [`crate::publish()`] and the other functions use it.
+/// Outside an application, they use a global factory, which can
+/// be replaced with [`crate::swap`].
 ///
 /// ```
-/// use laravel_kafka::{Factory, Kafka, KafkaConfig};
+/// use laravel_kafka::{Factory, KafkaConfig};
 /// use laravel_kafka::serializers::RawSerializer;
 ///
 /// let factory = Factory::new(KafkaConfig {
@@ -58,7 +58,7 @@ impl Services {
 /// })
 /// .with_serializer(RawSerializer);
 ///
-/// Kafka::swap(factory);
+/// laravel_kafka::swap(factory);
 /// ```
 #[derive(Clone)]
 pub struct Factory {
@@ -74,9 +74,9 @@ impl Factory {
         }
     }
 
-    /// A factory configured from the environment. See [`KafkaConfig::from_env`].
-    pub fn from_env() -> Self {
-        Self::new(KafkaConfig::from_env())
+    /// A factory configured from the process environment, for use outside a Laravel application.
+    pub fn from_process_env() -> Self {
+        Self::new(KafkaConfig::from_process_env())
     }
 
     fn map_services(mut self, callback: impl FnOnce(&mut Services)) -> Self {

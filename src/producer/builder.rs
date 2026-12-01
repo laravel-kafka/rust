@@ -15,13 +15,13 @@ use crate::serializers::MessageSerializer;
 use crate::support::Conditionable;
 use crate::testing::KafkaFake;
 
-/// Builds a message and the producer that publishes it. Create one with [`crate::Kafka::publish`].
+/// Builds a message and the producer that publishes it. Create one with [`crate::publish()`].
 ///
 /// ```no_run
-/// use laravel_kafka::Kafka;
+/// use laravel_kafka as kafka;
 ///
 /// # async fn run() -> laravel_kafka::Result<()> {
-/// Kafka::publish()
+/// kafka::publish()
 ///     .on_topic("orders")
 ///     .with_kafka_key("order-1")
 ///     .with_headers([("x-source", "checkout")])
