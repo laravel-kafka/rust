@@ -292,7 +292,11 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
             ("KAFKA_CONSUMER_DEFAULT_TIMEOUT", "1000".to_owned()),
         ]))
         .with_providers(|providers| {
-            providers.add(laravel_kafka::KafkaServiceProvider::new().consumer("orders", store_order));
+            providers.add(laravel_kafka::KafkaServiceProvider::new().consumer(
+                "orders",
+                store_order,
+                laravel_kafka::ConsumerOptions::new(),
+            ));
         })
         .with_services(|services| {
             services.instance(Orders::default());
@@ -301,7 +305,7 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
 
     app.scope(async || {
         for id in 1..=2 {
-            laravel_kafka::Kafka::publish()
+            laravel_kafka::publish()
                 .on_topic(&topic)
                 .with_body_key("id", id)
                 .send()

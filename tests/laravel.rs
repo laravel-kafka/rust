@@ -1,200 +1,260 @@
-//! Tests of the integration with a Laravel application: the service provider, the commands,
-//! handlers injecting services, and fakes scoped to the application.
+//! Tests of the integration with a Laravel application: the service provider, `#[consumer]`,
+//! the commands, handlers injecting services, and fakes scoped to the application.
+
+mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use laravel::Application;
-use laravel::config::Env;
+use common::{Orders, order};
 use laravel::console::Signal;
 use laravel::container::Inject;
-use laravel::testing::MakesConsoleRequests;
+use laravel::testing::prelude::*;
+use laravel_kafka::events::{MessageConsumed, MessagePublished, PublishingMessage, StartedConsumingMessage};
+use laravel_kafka::queue::HandleMessage;
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
 use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore};
 use laravel_kafka::serializers::MessageDeserializer;
 use laravel_kafka::{
-    CacheRestartSignalStore, Conditionable, Consumer, ConsumerMessage, Factory, HandlerError, Kafka, KafkaConfig,
-    KafkaServiceProvider, Message,
+    self as kafka, CacheRestartSignalStore, Conditionable, Consumer, ConsumerMessage, ConsumerOptions,
+    ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider, Message, consumer,
 };
-use serde_json::json;
 
-/// Records the ids of the orders it stores.
-#[derive(Default)]
-struct Orders(Mutex<Vec<i64>>);
-
-impl Orders {
-    fn store(&self, message: &ConsumerMessage) {
-        self.0.lock().unwrap().push(message.body()["id"].as_i64().unwrap());
-    }
-
-    fn ids(&self) -> Vec<i64> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
+#[consumer(topics = ["orders"], group_id = "orders", retries = 2, backoff = 0.seconds())]
+pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(&message);
     Ok(())
 }
 
-fn application(env: impl IntoIterator<Item = (&'static str, String)>) -> Application {
-    let env: Vec<(&str, String)> = env.into_iter().collect();
+/// Counts the payments it handles and fails the ones without an amount.
+pub struct StorePayment;
 
-    Application::configure()
-        .replace_env(Env::from_iter(env))
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new().consumer("orders", store_order));
-        })
-        .with_services(|services| {
-            services.instance(Orders::default());
-        })
+static FAILED_PAYMENTS: AtomicUsize = AtomicUsize::new(0);
+
+#[consumer(name = "payments", topics = ["payments"])]
+impl StorePayment {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        if message.body()["amount"].is_null() {
+            return Err(HandlerError::msg("The payment has no amount").into());
+        }
+
+        Ok(())
+    }
+
+    async fn failed(_message: &ConsumerMessage, _error: &HandlerError) -> laravel::Result<()> {
+        FAILED_PAYMENTS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn with_brokers() -> Application {
+    common::configure()
+        .with_envs([
+            ("KAFKA_BROKERS", "kafka-1:9092"),
+            ("KAFKA_CONSUMER_GROUP_ID", "orders"),
+            ("KAFKA_AUTO_COMMIT", "false"),
+        ])
         .create()
 }
 
-fn order(id: i64) -> ConsumerMessage {
-    ConsumerMessage::new("orders").with_body(json!({ "id": id }))
-}
-
-#[tokio::test]
-async fn the_configuration_is_read_from_the_application_environment() {
-    let app = application([
-        ("KAFKA_BROKERS", "kafka-1:9092".to_owned()),
-        ("KAFKA_CONSUMER_GROUP_ID", "orders".to_owned()),
-        ("KAFKA_AUTO_COMMIT", "false".to_owned()),
-    ]);
-
+#[laravel::test(app = with_brokers)]
+async fn the_configuration_is_read_from_the_application_environment(app: Application) {
     let config = app.config().section::<KafkaConfig>();
     assert_eq!(config.brokers, "kafka-1:9092");
     assert_eq!(config.consumer_group_id, "orders");
     assert!(!config.auto_commit);
 
-    let brokers = app.scope(async || Kafka::config().brokers).await;
-    assert_eq!(brokers, "kafka-1:9092");
-
+    assert_eq!(kafka::config().brokers, "kafka-1:9092");
     assert_eq!(app.resolve::<Factory>().await.config().brokers, "kafka-1:9092");
 }
 
-#[tokio::test]
-async fn the_application_configuration_can_replace_the_environment() {
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
+fn with_brokers_in_code() -> Application {
+    common::configure()
         .with_config(|config, _env| {
             config.section_mut::<KafkaConfig>().brokers = "kafka-2:9092".into();
         })
-        .create();
-
-    assert_eq!(app.scope(async || Kafka::config().brokers).await, "kafka-2:9092");
+        .create()
 }
 
-#[tokio::test]
-async fn fakes_belong_to_the_application() {
-    let app = application([]);
-    let other = application([]);
-
-    let fake = app.scope(async || Kafka::fake()).await;
-
-    app.scope(async || {
-        Kafka::publish()
-            .on_topic("orders")
-            .with_body_key("id", 1)
-            .send()
-            .await
-            .unwrap();
-    })
-    .await;
-
-    fake.assert_published_on_times("orders", 1);
-
-    // The fake belongs to the application, not to the thread or to other applications.
-    let faked = |app: &Application| {
-        let app = app.clone();
-        async move {
-            app.scope(async || {
-                std::panic::catch_unwind(|| Kafka::assert_nothing_published()).is_ok()
-                    || std::panic::catch_unwind(|| Kafka::assert_published()).is_ok()
-            })
-            .await
-        }
-    };
-
-    assert!(faked(&app).await);
-    assert!(!faked(&other).await);
-    assert!(std::panic::catch_unwind(|| Kafka::assert_published()).is_err());
-
-    app.scope(async || Kafka::restore()).await;
-    assert!(!faked(&app).await);
+#[laravel::test(app = with_brokers_in_code)]
+async fn the_application_configuration_replaces_the_environment(_app: Application) {
+    assert_eq!(kafka::config().brokers, "kafka-2:9092");
 }
 
-#[tokio::test]
-async fn handlers_receive_services_from_the_container() {
-    let app = application([]);
+#[laravel::test(app = common::create)]
+async fn consumers_are_discovered_with_their_options(app: Application) {
+    let registry = app.resolve::<ConsumerRegistry>().await;
 
-    app.scope(async || {
-        Kafka::fake().should_receive_messages([order(1), order(2)]);
+    let store_order = registry.get("store_order").expect("store_order is discovered");
+    assert_eq!(store_order.options().subscribed_topics(), ["orders"]);
+    assert_eq!(store_order.options().consumer_group_id(), Some("orders"));
+    assert!(store_order.path().ends_with("store_order"), "{}", store_order.path());
 
-        Kafka::consumer(["orders"])
-            .with_handler(store_order)
-            .build()
-            .unwrap()
-            .consume()
-            .await
-            .unwrap();
-    })
-    .await;
+    let payments = registry.get("payments").expect("the payments consumer is discovered");
+    assert_eq!(payments.options().subscribed_topics(), ["payments"]);
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_runs_a_discovered_consumer(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2)]);
+
+    app.command("kafka:consume --consumer=store_order")
+        .await
+        .assert_successful();
 
     assert_eq!(app.resolve::<Orders>().await.ids(), vec![1, 2]);
 }
 
-#[tokio::test]
+#[laravel::test(app = common::create)]
+async fn consumer_structs_run_their_failed_hook(app: Application) {
+    let failed = FAILED_PAYMENTS.load(Ordering::SeqCst);
+
+    let payments = app
+        .resolve::<ConsumerRegistry>()
+        .await
+        .get("payments")
+        .unwrap()
+        .handler();
+    let message = ConsumerMessage::new("payments").with_body(json!({}));
+    let error = payments
+        .handle(message.clone(), Consumer::detached())
+        .await
+        .unwrap_err();
+    payments.failed(&message, &error).await.unwrap();
+
+    assert_eq!(error.message(), "The payment has no amount");
+    assert_eq!(FAILED_PAYMENTS.load(Ordering::SeqCst), failed + 1);
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consumers_command_lists_the_consumers(app: Application) {
+    app.command("kafka:consumers")
+        .await
+        .assert_successful()
+        .assert_output_contains("store_order")
+        .assert_output_contains("payments")
+        .assert_output_contains("(orders)");
+}
+
+async fn other_store_order(_message: ConsumerMessage) {}
+
+#[laravel::test]
+async fn two_consumers_with_one_name_stop_the_application_from_booting() {
+    let error = common::configure()
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new().discover(env!("CARGO_CRATE_NAME")).consumer(
+                "store_order",
+                other_store_order,
+                ConsumerOptions::new(),
+            ));
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(
+        error.contains("the Kafka consumer `store_order` is registered by both"),
+        "{error}"
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn fakes_belong_to_the_application(app: Application) {
+    let kafka = kafka::fake();
+
+    kafka::publish()
+        .on_topic("orders")
+        .with_body_key("id", 1)
+        .send()
+        .await
+        .unwrap();
+
+    kafka.assert_published_on_times("orders", 1);
+
+    // Commands of the same application share the fake.
+    app.command("kafka:consume --consumer=store_order")
+        .await
+        .assert_successful();
+
+    // Another application has fakes of its own.
+    let other = common::create();
+    other
+        .scope(async || {
+            let other_kafka = kafka::fake();
+            kafka::publish().on_topic("payments").send().await.unwrap();
+            other_kafka
+                .assert_published_on("payments")
+                .assert_not_published_on("orders");
+        })
+        .await;
+
+    kafka.assert_published_times(1).assert_not_published_on("payments");
+}
+
+#[laravel::test(app = common::create)]
+async fn handlers_receive_services_from_the_container(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2)]);
+
+    kafka::consumer(["orders"])
+        .with_handler(store_order)
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(app.resolve::<Orders>().await.ids(), vec![1, 2]);
+}
+
+fn with_kafka_3() -> Application {
+    common::configure().with_env("KAFKA_BROKERS", "kafka-3:9092").create()
+}
+
+#[laravel::test(app = with_kafka_3)]
 async fn handlers_receive_the_consumer_and_config_sections() {
-    let app = application([("KAFKA_BROKERS", "kafka-3:9092".to_owned())]);
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2)]);
     let brokers = Arc::new(Mutex::new(Vec::new()));
 
     let seen = brokers.clone();
-    app.scope(async || {
-        Kafka::fake().should_receive_messages([order(1), order(2)]);
-
-        Kafka::consumer(["orders"])
-            .with_handler(
-                move |_message: ConsumerMessage, config: laravel::config::Section<KafkaConfig>, consumer: Consumer| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push(config.brokers.clone());
-                        consumer.stop_consuming();
-                    }
-                },
-            )
-            .build()
-            .unwrap()
-            .consume()
-            .await
-            .unwrap();
-    })
-    .await;
+    kafka::consumer(["orders"])
+        .with_handler(
+            move |_message: ConsumerMessage, config: laravel::config::Section<KafkaConfig>, consumer: Consumer| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(config.brokers.clone());
+                    consumer.stop_consuming();
+                }
+            },
+        )
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
 
     assert_eq!(*brokers.lock().unwrap(), vec!["kafka-3:9092".to_owned()]);
 }
 
 #[tokio::test]
 async fn injecting_services_outside_an_application_fails_the_message() {
-    let fake = Kafka::fake();
-    fake.should_receive_message(order(1));
+    let kafka = kafka::fake();
+    kafka.should_receive_message(order(1));
 
-    let error = Kafka::consumer(["orders"])
+    let error = kafka::consumer(["orders"])
         .with_handler(store_order)
         .build()
         .unwrap()
         .consume()
         .await
         .unwrap_err();
-
-    Kafka::restore();
 
     assert!(
         error.to_string().contains("must run inside a Laravel application"),
@@ -213,28 +273,23 @@ impl std::fmt::Display for Permanent {
 
 impl std::error::Error for Permanent {}
 
-#[tokio::test]
+#[laravel::test(app = common::create)]
 async fn handler_errors_keep_their_code_and_type_through_laravel_errors() {
-    let app = application([]);
+    let kafka = kafka::fake();
+    kafka.should_receive_message(order(1));
 
-    let error = app
-        .scope(async || {
-            Kafka::fake().should_receive_message(order(1));
-
-            Kafka::consumer(["orders"])
-                .with_handler(|_message: ConsumerMessage| async {
-                    Err(HandlerError::msg("The order is invalid")
-                        .with_code(422)
-                        .with_context("order_id", "1")
-                        .into())
-                })
-                .build()
-                .unwrap()
-                .consume()
-                .await
-                .unwrap_err()
+    let error = kafka::consumer(["orders"])
+        .with_handler(|_message: ConsumerMessage| async {
+            Err(HandlerError::msg("The order is invalid")
+                .with_code(422)
+                .with_context("order_id", "1")
+                .into())
         })
-        .await;
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
 
     let laravel_kafka::Error::Handler(error) = error else {
         panic!("expected a handler error, got {error:?}");
@@ -244,19 +299,13 @@ async fn handler_errors_keep_their_code_and_type_through_laravel_errors() {
     assert_eq!(error.context().get("order_id").map(String::as_str), Some("1"));
     assert_eq!(error.message(), "The order is invalid");
 
-    let error = app
-        .scope(async || {
-            Kafka::fake().should_receive_message(order(1));
-
-            Kafka::consumer(["orders"])
-                .with_handler(|_message: ConsumerMessage| async { Err(Permanent.into()) })
-                .build()
-                .unwrap()
-                .consume()
-                .await
-                .unwrap_err()
-        })
-        .await;
+    let error = kafka::consumer(["orders"])
+        .with_handler(|_message: ConsumerMessage| async { Err(Permanent.into()) })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
 
     let laravel_kafka::Error::Handler(error) = error else {
         panic!("expected a handler error, got {error:?}");
@@ -268,43 +317,30 @@ async fn handler_errors_keep_their_code_and_type_through_laravel_errors() {
 
 static MEMO_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-#[tokio::test]
-async fn each_message_gets_a_fresh_context_with_the_application() {
-    let app = application([]);
-    let memos = Arc::new(Mutex::new(Vec::new()));
+#[laravel::test(app = common::create)]
+async fn each_message_gets_a_fresh_context_with_the_application(app: Application) {
+    let consume = async |with_application: bool| {
+        let kafka = kafka::fake();
+        kafka.should_receive_messages([order(1), order(2)]);
+        let memos = Arc::new(Mutex::new(Vec::new()));
 
-    let consume = |with_application: bool| {
-        let memos = memos.clone();
-        let app = app.clone();
+        let recorded = memos.clone();
+        kafka::consumer(["orders"])
+            .when(with_application, |builder| builder.with_application(&app))
+            .with_handler(move |_message: ConsumerMessage| {
+                let recorded = recorded.clone();
+                async move {
+                    let memo = laravel::once(|| async { MEMO_CALLS.fetch_add(1, Ordering::SeqCst) }).await;
+                    recorded.lock().unwrap().push(memo);
+                }
+            })
+            .build()
+            .unwrap()
+            .consume()
+            .await
+            .unwrap();
 
-        async move {
-            memos.lock().unwrap().clear();
-            let shared = memos.clone();
-
-            app.clone()
-                .scope(async move || {
-                    Kafka::fake().should_receive_messages([order(1), order(2)]);
-
-                    let recorded = memos.clone();
-                    Kafka::consumer(["orders"])
-                        .when(with_application, |builder| builder.with_application(&app))
-                        .with_handler(move |_message: ConsumerMessage| {
-                            let recorded = recorded.clone();
-                            async move {
-                                let memo = laravel::once(|| async { MEMO_CALLS.fetch_add(1, Ordering::SeqCst) }).await;
-                                recorded.lock().unwrap().push(memo);
-                            }
-                        })
-                        .build()
-                        .unwrap()
-                        .consume()
-                        .await
-                        .unwrap();
-                })
-                .await;
-
-            shared.lock().unwrap().clone()
-        }
+        memos.lock().unwrap().clone()
     };
 
     let shared = consume(false).await;
@@ -314,51 +350,41 @@ async fn each_message_gets_a_fresh_context_with_the_application() {
     assert_ne!(fresh[0], fresh[1], "each message has a context of its own");
 }
 
-#[tokio::test]
-async fn the_consume_command_runs_the_registered_consumer() {
-    let app = application([]);
-    app.scope(async || Kafka::fake().should_receive_messages([order(1), order(2)]))
-        .await;
-
-    app.command("kafka:consume --topics=orders --consumer=orders --groupId=orders")
-        .await
-        .assert_successful();
-
-    assert_eq!(app.resolve::<Orders>().await.ids(), vec![1, 2]);
-}
-
-#[tokio::test]
-async fn the_consume_command_requires_a_registered_consumer_and_topics() {
-    let app = application([]);
-
+#[laravel::test(app = common::create)]
+async fn the_consume_command_requires_a_registered_consumer_and_topics(app: Application) {
     app.command("kafka:consume --topics=orders")
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("The [--consumer] option is required.");
 
-    app.command("kafka:consume --consumer=orders")
+    app.command("kafka:consume --topics=orders --consumer=refunds")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains("The [--topics] option is required.");
+        .assert_error_output_contains("The consumer [refunds] is not registered.");
 
-    app.command("kafka:consume --topics=orders --consumer=payments")
-        .await
-        .assert_exit_code(1)
-        .assert_error_output_contains("The consumer [payments] is not registered.");
-
-    app.command("kafka:consume --topics=orders --consumer=orders --deserializer=avro")
+    app.command("kafka:consume --consumer=store_order --deserializer=avro")
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("The deserializer [avro] is not registered.");
 }
 
-#[tokio::test]
-async fn the_restart_command_stores_the_signal_in_the_cache() {
-    let app = application([]);
+#[laravel::test]
+async fn the_consume_command_requires_topics_when_the_consumer_declares_none() {
+    let app = common::configure()
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new().consumer("refunds", other_store_order, ConsumerOptions::new()));
+        })
+        .create();
 
-    let before: Option<i64> = app
-        .scope(async || laravel::cache::get(RESTART_CACHE_KEY).await.unwrap())
-        .await;
+    app.command("kafka:consume --consumer=refunds")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("The [--topics] option is required.");
+}
+
+#[laravel::test(app = common::create)]
+async fn the_restart_command_stores_the_signal_in_the_cache(app: Application) {
+    let before: Option<i64> = laravel::cache::get(RESTART_CACHE_KEY).await.unwrap();
     assert_eq!(before, None);
 
     app.command("kafka:restart-consumers")
@@ -366,10 +392,34 @@ async fn the_restart_command_stores_the_signal_in_the_cache() {
         .assert_successful()
         .assert_error_output_contains("Kafka consumers restart signal sent.");
 
-    let after = app
-        .scope(async || CacheRestartSignalStore.last_restart().await.unwrap())
-        .await;
-    assert!(after > 0);
+    assert!(CacheRestartSignalStore.last_restart().await.unwrap() > 0);
+}
+
+#[laravel::test(app = common::create)]
+async fn fakes_dispatch_the_package_events() {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_message(order(1));
+
+    kafka::publish()
+        .on_topic("orders")
+        .with_body_key("id", 1)
+        .send()
+        .await
+        .unwrap();
+    kafka::consumer(["orders"])
+        .with_handler(|_message: ConsumerMessage| async {})
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    events
+        .assert_dispatched_times::<PublishingMessage>(1)
+        .assert_dispatched_times::<MessagePublished>(1)
+        .assert_dispatched_times::<StartedConsumingMessage>(1)
+        .assert_dispatched_where::<MessageConsumed>(|event| event.message.body()["id"] == 1);
 }
 
 struct Cluster {
@@ -384,24 +434,23 @@ impl Cluster {
     }
 
     fn topic(&self) -> String {
-        let topic = format!(
-            "topic-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let topic = format!("topic-{}", uuid::Uuid::new_v4());
         self.cluster.create_topic(&topic, 1, 1).unwrap();
         topic
     }
 
-    fn env(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("KAFKA_BROKERS", self.cluster.bootstrap_servers()),
-            ("KAFKA_OFFSET_RESET", "earliest".to_owned()),
-            ("KAFKA_COMPRESSION_TYPE", "none".to_owned()),
-            ("KAFKA_CONSUMER_DEFAULT_TIMEOUT", "500".to_owned()),
-        ]
+    fn application(&self) -> Application {
+        common::configure()
+            .with_envs([
+                ("KAFKA_BROKERS", self.cluster.bootstrap_servers()),
+                ("KAFKA_OFFSET_RESET", "earliest".to_owned()),
+                ("KAFKA_COMPRESSION_TYPE", "none".to_owned()),
+                ("KAFKA_CONSUMER_DEFAULT_TIMEOUT", "500".to_owned()),
+            ])
+            .with_services(|services| {
+                services.instance_as(Arc::new(MarkingDeserializer) as Arc<dyn MessageDeserializer>);
+            })
+            .create()
     }
 }
 
@@ -419,65 +468,56 @@ impl MessageDeserializer for MarkingDeserializer {
     }
 }
 
-#[tokio::test]
+#[laravel::test]
 async fn the_application_replaces_the_services_kafka_uses() {
     let cluster = Cluster::new();
     let topic = cluster.topic();
-    let env = cluster.env();
     let headers = Arc::new(Mutex::new(Vec::new()));
 
-    let app = Application::configure()
-        .replace_env(Env::from_iter(env))
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .with_services(|services| {
-            services.instance_as(Arc::new(MarkingDeserializer) as Arc<dyn MessageDeserializer>);
-        })
-        .create();
-
     let seen = headers.clone();
-    app.scope(async || {
-        Kafka::publish()
-            .on_topic(&topic)
-            .with_message(Message::new().with_body_key("id", 1))
-            .send()
-            .await
-            .unwrap();
+    cluster
+        .application()
+        .scope(async || {
+            kafka::publish()
+                .on_topic(&topic)
+                .with_message(Message::new().with_body_key("id", 1))
+                .send()
+                .await
+                .unwrap();
 
-        Kafka::consumer([topic.as_str()])
-            .with_consumer_group_id("services")
-            .with_max_messages(1)
-            .with_max_time(20)
-            .with_handler(move |message: ConsumerMessage| {
-                let seen = seen.clone();
-                async move {
-                    seen.lock()
-                        .unwrap()
-                        .push(message.header("deserialized-by").map(str::to_owned));
-                }
-            })
-            .build()
-            .unwrap()
-            .consume()
-            .await
-            .unwrap();
-    })
-    .await;
+            kafka::consumer([topic.as_str()])
+                .with_consumer_group_id("services")
+                .with_max_messages(1)
+                .with_max_time(20)
+                .with_handler(move |message: ConsumerMessage| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push(message.header("deserialized-by").map(str::to_owned));
+                    }
+                })
+                .build()
+                .unwrap()
+                .consume()
+                .await
+                .unwrap();
+        })
+        .await;
 
     assert_eq!(*headers.lock().unwrap(), vec![Some("application".to_owned())]);
 }
 
-#[tokio::test]
+#[laravel::test]
 async fn the_consume_command_stops_on_a_shutdown_signal() {
     let cluster = Cluster::new();
     let topic = cluster.topic();
-    let app = application(cluster.env());
+    let app = cluster.application();
 
     let result = tokio::time::timeout(
         Duration::from_secs(30),
         app.command(&format!(
-            "kafka:consume --topics={topic} --consumer=orders --groupId=signals"
+            "kafka:consume --consumer=store_order --topics={topic} --groupId=signals"
         ))
         .sends_signal(Signal::Interrupt)
         .into_future(),
@@ -488,15 +528,15 @@ async fn the_consume_command_stops_on_a_shutdown_signal() {
     result.assert_successful();
 }
 
-#[tokio::test]
+#[laravel::test]
 async fn consumers_stop_when_the_restart_signal_changes() {
     let cluster = Cluster::new();
     let topic = cluster.topic();
-    let app = application(cluster.env());
 
-    let stopped = app
+    let stopped = cluster
+        .application()
         .scope(async || {
-            let consumer = Kafka::consumer([topic.as_str()])
+            let consumer = kafka::consumer([topic.as_str()])
                 .with_consumer_group_id("restarts")
                 .with_handler(|_message: ConsumerMessage| async {})
                 .without_signal_handling()
@@ -505,7 +545,7 @@ async fn consumers_stop_when_the_restart_signal_changes() {
 
             let signal = async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                Kafka::factory()
+                kafka::factory()
                     .restart_signal_store()
                     .signal_restart(i64::MAX)
                     .await
@@ -525,35 +565,61 @@ async fn consumers_stop_when_the_restart_signal_changes() {
     assert!(stopped);
 }
 
-#[tokio::test]
-async fn fakes_dispatch_the_package_events() {
-    use laravel_kafka::events::{MessageConsumed, MessagePublished, PublishingMessage, StartedConsumingMessage};
+static RECEIPTS: AtomicUsize = AtomicUsize::new(0);
 
-    let app = application([]);
+#[consumer(topics = ["receipts"], queued, queue = "kafka", retries = 2, backoff = 5.seconds())]
+pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
+    if message.body()["fail"] == true {
+        return Err(HandlerError::msg("The receipt could not be sent").into());
+    }
 
-    app.scope(async || {
-        let events = laravel::event::fake();
-        Kafka::fake().should_receive_message(order(1));
+    RECEIPTS.fetch_add(1, Ordering::SeqCst);
 
-        Kafka::publish()
-            .on_topic("orders")
-            .with_body_key("id", 1)
-            .send()
-            .await
-            .unwrap();
-        Kafka::consumer(["orders"])
-            .with_handler(|_message: ConsumerMessage| async {})
-            .build()
-            .unwrap()
-            .consume()
-            .await
-            .unwrap();
+    Ok(())
+}
 
-        events
-            .assert_dispatched_times::<PublishingMessage>(1)
-            .assert_dispatched_times::<MessagePublished>(1)
-            .assert_dispatched_times::<StartedConsumingMessage>(1)
-            .assert_dispatched_where::<MessageConsumed>(|event| event.message.body()["id"] == 1);
+#[laravel::test(app = common::create)]
+async fn queued_consumers_push_each_message_to_the_queue(app: Application) {
+    let queue = laravel::queue::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([
+        ConsumerMessage::new("receipts").with_body(json!({ "id": 1 })),
+        ConsumerMessage::new("receipts").with_body(json!({ "id": 2 })),
+    ]);
+
+    app.command("kafka:consume --consumer=send_receipt")
+        .await
+        .assert_successful();
+
+    queue
+        .assert_pushed_times::<HandleMessage>(2)
+        .assert_pushed_where::<HandleMessage>(|job| {
+            job.consumer == "send_receipt" && job.message.body()["id"] == 2 && job.queue() == "kafka"
+        });
+}
+
+#[laravel::test(app = common::create)]
+async fn queue_workers_run_the_consumer(app: Application) {
+    let sent = RECEIPTS.load(Ordering::SeqCst);
+
+    app.job(HandleMessage {
+        consumer: "send_receipt".into(),
+        message: ConsumerMessage::new("receipts").with_body(json!({ "id": 1 })),
     })
-    .await;
+    .await
+    .assert_succeeded();
+
+    assert_eq!(RECEIPTS.load(Ordering::SeqCst), sent + 1);
+}
+
+#[laravel::test(app = common::create)]
+async fn queued_messages_are_retried_then_fail(app: Application) {
+    let failing = || HandleMessage {
+        consumer: "send_receipt".into(),
+        message: ConsumerMessage::new("receipts").with_body(json!({ "fail": true })),
+    };
+
+    app.job(failing()).attempt(1).await.assert_released_after(5.seconds());
+    app.job(failing()).attempt(2).await.assert_released_after(5.seconds());
+    app.job(failing()).attempt(3).await.assert_failed();
 }
