@@ -43,7 +43,7 @@ pub struct ConsumerOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Dlq {
-    /// The topic of the consumed message with a `-dlq` suffix.
+    /// The first subscribed topic with a `-dlq` suffix.
     Default,
     Topic(String),
 }
