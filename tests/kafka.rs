@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel_kafka::events::{
-    MessageConsumed, MessagePublished, MessageSentToDlq, PublishingMessage, StartedConsumingMessage,
+    ConsumerStopped, MessageConsumed, MessagePublished, MessageSentToDlq, OffsetsCommitted, PartitionsAssigned,
+    PartitionsRevoked, PublishingMessage, StartedConsumingMessage,
 };
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
 use laravel_kafka::restart::{MemoryRestartSignalStore, RestartSignalStore};
 use laravel_kafka::{
     CommitOffsets, ConnectionConfig, Consumer, ConsumerBuilder, ConsumerMessage, Error, Factory, HandlerError,
-    KafkaConfig, Message, Offset, TopicPartition,
+    KafkaConfig, Message, Offset, StopReason, TopicPartition,
 };
 use serde_json::json;
 
@@ -130,8 +131,8 @@ async fn messages_are_published_and_consumed() {
     let consumer = cluster
         .consumer([topic.as_str()])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -168,8 +169,8 @@ async fn the_consumer_stops_after_the_max_messages_limit() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .with_max_messages(3)
-        .with_max_time(20)
+        .stop_after_messages(3)
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -198,8 +199,8 @@ async fn the_consumer_stops_once_every_partition_is_drained() {
     let consumer = cluster
         .consumer([topic.as_str()])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
             let counter = counter.clone();
             async move {
@@ -230,8 +231,8 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
         .consumer([topic.as_str()])
         .with_dlq()
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(|_message: ConsumerMessage, _consumer: Consumer| async {
             Err(HandlerError::msg("The order is invalid")
                 .with_code(422)
@@ -245,7 +246,16 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
 
     events
         .assert_dispatched_times::<MessageSentToDlq>(1)
-        .assert_dispatched_where::<MessageSentToDlq>(|event| event.message_identifier.is_some());
+        .assert_dispatched_where::<MessageSentToDlq>(|event| {
+            !event.message_identifier().is_empty()
+                && event.topic == dlq
+                && event.message.topic_name() == topic
+                && event.message.offset() == 0
+                && event.key.as_deref() == Some(b"key-0".as_slice())
+                && event.headers.get("kafka_throwable_code").map(String::as_str) == Some("422")
+                && event.headers.get("order_id").map(String::as_str) == Some("1")
+                && event.error.code() == 422
+        });
 
     let received = recorder();
     let handled = received.clone();
@@ -253,8 +263,8 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
     cluster
         .consumer([dlq.as_str()])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -291,9 +301,9 @@ async fn failed_messages_are_retried() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .retry_failed_messages(2, 10)
-        .with_max_messages(1)
-        .with_max_time(20)
+        .retry_failed_messages(2, std::time::Duration::from_millis(10))
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
         .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
             let counter = counter.clone();
             async move {
@@ -333,9 +343,10 @@ async fn retries_stop_when_the_error_does_not_match_the_condition() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .retry_failed_messages_when(5, 0, |error| !error.is::<PermanentError>())
-        .with_max_messages(1)
-        .with_max_time(20)
+        .retry_failed_messages_when(5, Duration::ZERO, |error| !error.is::<PermanentError>())
+        .skip_failed_messages()
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
         .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
             let counter = counter.clone();
             async move {
@@ -359,8 +370,7 @@ async fn the_consumer_stops_on_failure_without_committing_the_failed_message() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .stop_on_failure(true)
-        .with_max_time(20)
+        .stop_after_seconds(20)
         .with_handler(|message: ConsumerMessage, _consumer: Consumer| async move {
             match message.body()["id"].as_i64() {
                 Some(1) => Err(HandlerError::msg("Unable to process the message").into()),
@@ -394,8 +404,8 @@ async fn the_consumer_stops_on_failure_without_committing_the_failed_message() {
     cluster
         .consumer([topic.as_str()])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -421,8 +431,8 @@ async fn messages_can_be_committed_manually() {
     let consumer = cluster
         .consumer([topic.as_str()])
         .with_manual_commit()
-        .with_max_messages(2)
-        .with_max_time(20)
+        .stop_after_messages(2)
+        .stop_after_seconds(20)
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
             consumer.commit(&message).await?;
             Ok(())
@@ -439,8 +449,8 @@ async fn messages_can_be_committed_manually() {
         .consumer([topic.as_str()])
         .with_manual_commit()
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -485,8 +495,8 @@ async fn partitions_can_be_assigned_with_offsets() {
         .create_consumer()
         .assign_partitions([TopicPartition::new(topic.as_str(), 1).with_offset(Offset::Offset(2))])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -516,19 +526,20 @@ async fn the_offset_provider_chooses_where_assigned_partitions_start() {
 
     cluster
         .consumer([topic.as_str()])
-        .assign_partitions_with_offsets(|partitions| {
+        .resolve_offsets_using(|partitions| {
             partitions
                 .into_iter()
                 .map(|partition| partition.with_offset(Offset::Offset(3)))
                 .collect()
         })
-        .with_partition_assignment_callback(move |partitions| {
+        .on_partitions_assigned(move |partitions, consumer| {
             assert_eq!(partitions[0].offset(), Offset::Offset(3));
+            assert_eq!(consumer.topics().len(), 1);
             assigned.fetch_add(1, Ordering::SeqCst);
         })
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -559,8 +570,8 @@ async fn events_are_dispatched_to_the_application() {
 
         cluster
             .consumer([topic.as_str()])
-            .with_max_messages(1)
-            .with_max_time(20)
+            .stop_after_messages(1)
+            .stop_after_seconds(20)
             .with_handler(|_message: ConsumerMessage| async {})
             .build()
             .unwrap()
@@ -589,8 +600,8 @@ async fn events_are_not_dispatched_outside_an_application() {
 
     cluster
         .consumer([topic.as_str()])
-        .with_max_messages(1)
-        .with_max_time(20)
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
         .with_handler(|_message: ConsumerMessage| async {})
         .build()
         .unwrap()
@@ -631,8 +642,8 @@ async fn published_messages_are_queued_until_flushed() {
     cluster
         .consumer([topic.as_str()])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .stop_when_empty()
+        .stop_after_seconds(20)
         .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
             let counter = counter.clone();
             async move {
@@ -683,10 +694,9 @@ async fn the_lag_of_a_consumer_group_is_measured() {
     let group = format!("lag-{}", uuid());
     cluster
         .consumer([topic.as_str()])
-        .with_consumer_group_id(group.clone())
-        .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(20)
+        .with_group_id(group.clone())
+        .stop_after_messages(4)
+        .stop_after_seconds(20)
         .with_manual_commit()
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
             if message.body()["id"] == 0 {
@@ -756,8 +766,8 @@ async fn messages_are_published_in_transactions() {
     cluster
         .consumer([topic.as_str()])
         .with_option("isolation.level", "read_committed")
-        .with_max_messages(1)
-        .with_max_time(5)
+        .stop_after_messages(1)
+        .stop_after_seconds(5)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -784,12 +794,12 @@ async fn consumers_stop_when_a_restart_signal_is_sent() {
 
     #[laravel_kafka::async_trait]
     impl RestartSignalStore for SharedStore {
-        async fn last_restart(&self) -> laravel_kafka::Result<i64> {
-            self.0.last_restart().await
+        async fn last_restart(&self, consumer: Option<&str>) -> laravel_kafka::Result<i64> {
+            self.0.last_restart(consumer).await
         }
 
-        async fn signal_restart(&self, time: i64) -> laravel_kafka::Result<()> {
-            self.0.signal_restart(time).await
+        async fn signal_restart(&self, consumer: Option<&str>, time: i64) -> laravel_kafka::Result<()> {
+            self.0.signal_restart(consumer, time).await
         }
     }
 
@@ -800,14 +810,14 @@ async fn consumers_stop_when_a_restart_signal_is_sent() {
 
     let consumer = factory
         .consumer([topic.as_str()])
-        .with_max_time(30)
+        .stop_after_seconds(30)
         .with_handler(|_message: ConsumerMessage, _consumer: Consumer| async { Ok(()) })
         .build()
         .unwrap();
 
     let signal = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        store.signal_restart(42).await.unwrap();
+        store.signal_restart(None, 42).await.unwrap();
     });
 
     let started = std::time::Instant::now();
@@ -824,7 +834,7 @@ async fn consumers_can_be_stopped_from_another_task() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .with_max_time(30)
+        .stop_after_seconds(30)
         .with_handler(|_message: ConsumerMessage, _consumer: Consumer| async { Ok(()) })
         .build()
         .unwrap();
@@ -839,4 +849,162 @@ async fn consumers_can_be_stopped_from_another_task() {
     consumer.consume().await.unwrap();
 
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn named_consumers_stop_when_their_restart_signal_is_sent() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let store = Arc::new(MemoryRestartSignalStore::default());
+
+    struct SharedStore(Arc<MemoryRestartSignalStore>);
+
+    #[laravel_kafka::async_trait]
+    impl RestartSignalStore for SharedStore {
+        async fn last_restart(&self, consumer: Option<&str>) -> laravel_kafka::Result<i64> {
+            self.0.last_restart(consumer).await
+        }
+
+        async fn signal_restart(&self, consumer: Option<&str>, time: i64) -> laravel_kafka::Result<()> {
+            self.0.signal_restart(consumer, time).await
+        }
+    }
+
+    let factory = cluster
+        .factory
+        .clone()
+        .with_restart_signal_store(SharedStore(store.clone()));
+
+    let consumer = factory
+        .consumer([topic.as_str()])
+        .with_name("orders")
+        .stop_after_seconds(4)
+        .with_handler(|_message: ConsumerMessage| async {})
+        .build()
+        .unwrap();
+
+    let app = application();
+    let events = app.scope(async || laravel::event::fake()).await;
+
+    let signal = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A signal for another consumer doesn't stop this one.
+        store.signal_restart(Some("payments"), 41).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        store.signal_restart(Some("orders"), 42).await.unwrap();
+    });
+
+    let started = std::time::Instant::now();
+    app.scope(async || consumer.consume().await).await.unwrap();
+    signal.await.unwrap();
+
+    assert!(
+        started.elapsed() >= Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    events.assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::Restart);
+}
+
+#[tokio::test]
+async fn partitions_can_be_paused_and_resumed() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let received = recorder();
+    let handled = received.clone();
+    let paused_at = Arc::new(Mutex::new(None));
+    let resumed_at = paused_at.clone();
+
+    let consumer = cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(3)
+        .stop_after_seconds(20)
+        .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
+            let handled = handled.clone();
+            let paused_at = paused_at.clone();
+            async move {
+                handled.lock().unwrap().push(message.clone());
+
+                if message.body()["id"] == 0 {
+                    consumer.pause(None)?;
+                    *paused_at.lock().unwrap() = Some(std::time::Instant::now());
+
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        consumer.resume(None).unwrap();
+                    });
+                }
+
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    assert!(
+        consumer.pause(None).is_err(),
+        "partitions can only be paused while consuming"
+    );
+
+    consumer.consume().await.unwrap();
+
+    assert_eq!(ids(&received), vec![0, 1, 2]);
+    let paused_at = resumed_at.lock().unwrap().expect("the partitions were paused");
+    assert!(paused_at.elapsed() >= Duration::from_millis(1400));
+}
+
+#[tokio::test]
+async fn partition_and_commit_events_are_dispatched() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(2);
+    cluster.publish(&topic, 2).await;
+
+    let assigned = Arc::new(Mutex::new(Vec::new()));
+    let recorded = assigned.clone();
+
+    let consumer = cluster
+        .consumer([topic.as_str()])
+        .with_name("partition-events")
+        .with_option("auto.commit.interval.ms", 100)
+        .stop_after_messages(2)
+        .stop_after_seconds(20)
+        .on_partitions_assigned(move |partitions, consumer| {
+            recorded.lock().unwrap().push((partitions.len(), consumer.name()));
+        })
+        .with_handler(|_message: ConsumerMessage| async {})
+        .build()
+        .unwrap();
+
+    let app = application();
+    let events = app.scope(async || laravel::event::fake()).await;
+
+    app.scope(async || {
+        consumer.consume().await.unwrap();
+        // The events raised by librdkafka are dispatched on the runtime, so let them run.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await;
+
+    assert_eq!(*assigned.lock().unwrap(), vec![(2, "partition-events".to_owned())]);
+    events
+        .assert_dispatched_where::<PartitionsAssigned>(|event| {
+            event.partitions.len() == 2 && event.consumer.name() == "partition-events"
+        })
+        .assert_dispatched::<PartitionsRevoked>()
+        .assert_dispatched_where::<OffsetsCommitted>(|event| {
+            event
+                .partitions
+                .iter()
+                .map(|partition| match partition.offset() {
+                    Offset::Offset(offset) => offset,
+                    _ => 0,
+                })
+                .sum::<i64>()
+                == 2
+        })
+        .assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::MessageLimit);
+    assert!(consumer.assigned_partitions().is_empty());
 }
