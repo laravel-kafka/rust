@@ -315,10 +315,9 @@ impl Consumer {
             }),
         };
 
-        if result.is_ok()
-            && let Some(callback) = &self.inner.hooks.on_stop
-        {
-            callback();
+        // A consumer connected to Kafka runs the callback itself, before it closes.
+        if result.is_ok() && !matches!(self.inner.backend, Backend::Kafka) {
+            self.run_stop_callback();
         }
 
         let reason = match &result {
@@ -619,6 +618,9 @@ impl Consumer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_or_insert(reason);
 
+            // The callback runs while the consumer is still open, so it can commit offsets.
+            self.run_stop_callback();
+
             Ok(())
         }
         .await;
@@ -628,6 +630,12 @@ impl Consumer {
         drop(state);
 
         result
+    }
+
+    fn run_stop_callback(&self) {
+        if let Some(callback) = &self.inner.hooks.on_stop {
+            callback();
+        }
     }
 
     /// Run the middlewares and the handler, in a fresh application context when the consumer

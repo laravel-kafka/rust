@@ -396,7 +396,8 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Run a callback when the consumer stops consuming.
+    /// Run a callback when the consumer stops consuming normally, before it closes and leaves its
+    /// consumer group.
     pub fn on_stop_consuming<F>(mut self, callback: F) -> Self
     where
         F: Fn() + Send + Sync + 'static,
