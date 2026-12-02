@@ -30,15 +30,15 @@ pub enum Error {
     },
     /// `with_dlq` was called before subscribing to any topic.
     DlqWithoutTopics,
-    /// The consumer stopped because a message failed and `stop_on_failure` is enabled.
+    /// The consumer stopped because a message failed, there is no dead letter queue, and the
+    /// message is not skipped. Its offset is not stored, so it is consumed again once a consumer
+    /// resumes from its partition.
     StoppedOnFailure {
         topic: String,
         partition: i32,
         offset: i64,
         source: HandlerError,
     },
-    /// A handler failed while consuming fake messages.
-    Handler(HandlerError),
     /// The transaction failed, but it can be retried.
     TransactionShouldBeRetried(KafkaError),
     /// The transaction failed and must be aborted.
@@ -57,8 +57,6 @@ pub enum Error {
     MessageIdNotSet,
     /// An I/O error, raised by the restart signal store.
     Io(std::io::Error),
-    /// A queued handler could not be dispatched.
-    Queue(String),
     /// An error returned by Laravel, such as a cache error raised by the restart signal store.
     Laravel(String),
 }
@@ -104,7 +102,6 @@ impl fmt::Display for Error {
                 f,
                 "Stopped consuming after the message at offset [{offset}] of topic [{topic}] partition [{partition}] failed. Its offset was not committed."
             ),
-            Error::Handler(error) => write!(f, "{error}"),
             Error::TransactionShouldBeRetried(error) => {
                 write!(f, "This transaction failed, but can be retried. Reason: {error}")
             }
@@ -120,7 +117,6 @@ impl fmt::Display for Error {
             Error::InvalidArgument(message) => write!(f, "{message}"),
             Error::MessageIdNotSet => write!(f, "The message identifier is not set."),
             Error::Io(error) => write!(f, "{error}"),
-            Error::Queue(message) => write!(f, "Unable to queue the message: {message}"),
             Error::Laravel(message) => write!(f, "{message}"),
         }
     }
@@ -133,7 +129,7 @@ impl StdError for Error {
             | Error::TransactionShouldBeRetried(error)
             | Error::TransactionShouldBeAborted(error)
             | Error::TransactionFatal(error) => Some(error),
-            Error::StoppedOnFailure { source, .. } | Error::Handler(source) => Some(source.as_std_error()),
+            Error::StoppedOnFailure { source, .. } => Some(source.as_std_error()),
             Error::Io(error) => Some(error),
             _ => None,
         }
@@ -325,10 +321,6 @@ impl HandlerError {
     /// The original error.
     pub fn as_std_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
         &*self.0.inner
-    }
-
-    pub(crate) fn same_as(&self, other: &HandlerError) -> bool {
-        Arc::ptr_eq(&self.0.inner, &other.0.inner)
     }
 }
 

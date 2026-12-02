@@ -7,34 +7,37 @@ mod handler;
 pub(crate) mod registry;
 
 use std::ffi::CString;
+use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use rdkafka::consumer::Consumer as _;
-use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::OwnedMessage;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use tokio::sync::Notify;
 
 pub use builder::ConsumerBuilder;
 pub use committer::{CommitOffsets, Committer, CommitterFactory, DefaultCommitterFactory, KafkaConsumer};
-pub use config::ConsumerConfig;
-pub use handler::{
-    DefaultRetryStrategy, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueAdapter,
-    QueueOptions, QueuedMessage, RetryStrategy, RetryableHandler, TokioQueue,
-};
+pub use config::{Backoff, ConsumerConfig};
+pub use handler::{Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueOptions};
 pub use registry::{ConsumerOptions, ConsumerRegistry, RegisteredConsumer};
 
 use crate::config::client_config;
-use crate::context::{ConfigCallbacks, KafkaContext};
+use crate::connection::Connection;
+use crate::context::{ConfigCallbacks, ConsumerEvents, KafkaContext};
 use crate::error::{Error, HandlerError, Result};
-use crate::events::{MessageConsumed, MessageSentToDlq, StartedConsumingMessage};
+use crate::events::{
+    ConsumerStarting, ConsumerStopped, KafkaErrorOccurred, MessageConsumed, MessageFailed, MessageSentToDlq,
+    MessageSkipped, OffsetCommitFailed, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, RetryingMessage,
+    StartedConsumingMessage, StatisticsReported,
+};
 use crate::factory::Services;
 use crate::message::{ConsumerMessage, Headers, TopicPartition, owned_headers};
 use crate::serializers::MessageDeserializer;
-use crate::support::{AtomicTimestamp, MessageCounter, NativeSleeper, Retryable, Timer};
+use crate::support::{AtomicTimestamp, MessageCounter, NativeSleeper, Retryable, Timer, report_failure};
 use handler::Pipeline;
 
 /// Errors received from Kafka that do not stop the consumer.
@@ -46,16 +49,67 @@ const IGNORABLE_CONSUMER_ERRORS: &[RDKafkaErrorCode] = &[
     RDKafkaErrorCode::UnknownTopicOrPartition,
 ];
 
-/// Errors which make the consumer try to consume again.
+/// Errors which make the consumer fetch again. Only fetching is retried, never handling, so a
+/// timeout while handling a message doesn't skip it.
 const TIMEOUT_ERRORS: &[RDKafkaErrorCode] = &[RDKafkaErrorCode::RequestTimedOut];
 
+/// How many times fetching a message is retried when Kafka times out.
+const FETCH_RETRIES: u32 = 6;
+
 type ConsumerCallback = Arc<dyn Fn(&Consumer) + Send + Sync>;
+type PartitionsCallback = Arc<dyn Fn(&[TopicPartition], &Consumer) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(crate) struct ConsumerHooks {
     pub(crate) before: Vec<ConsumerCallback>,
     pub(crate) after: Vec<ConsumerCallback>,
     pub(crate) on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) partitions_assigned: Option<PartitionsCallback>,
+    pub(crate) partitions_revoked: Option<PartitionsCallback>,
+}
+
+/// Why a consumer stopped consuming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StopReason {
+    /// The consumer was asked to stop, with [`Consumer::stop_consuming`].
+    Requested,
+    /// The process received a termination signal.
+    Signal,
+    /// Consumers were asked to restart, with the `kafka:restart-consumers` command.
+    Restart,
+    /// There were no messages left in the assigned partitions, with
+    /// [`ConsumerBuilder::stop_when_empty`].
+    Empty,
+    /// The consumer handled the number of messages given to
+    /// [`ConsumerBuilder::stop_after_messages`].
+    MessageLimit,
+    /// The consumer ran for the number of seconds given to
+    /// [`ConsumerBuilder::stop_after_seconds`].
+    TimeLimit,
+    /// An error was returned while consuming, for instance by a failed message.
+    Failed,
+}
+
+impl StopReason {
+    /// The name of the reason, like the PHP package: `requested`, `signal`, `restart`, `empty`,
+    /// `message-limit`, `time-limit` or `failed`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StopReason::Requested => "requested",
+            StopReason::Signal => "signal",
+            StopReason::Restart => "restart",
+            StopReason::Empty => "empty",
+            StopReason::MessageLimit => "message-limit",
+            StopReason::TimeLimit => "time-limit",
+            StopReason::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 pub(crate) enum Backend {
@@ -77,12 +131,14 @@ struct Inner {
     deserializer: Arc<dyn MessageDeserializer>,
     committer_factory: Arc<dyn CommitterFactory>,
     services: Option<Arc<Services>>,
+    connection: Option<Connection>,
     hooks: ConsumerHooks,
     handle_signals: bool,
     application: Option<laravel::Application>,
     backend: Backend,
     counter: Arc<MessageCounter>,
     stop_requested: AtomicBool,
+    stop_reason: Mutex<Option<StopReason>>,
     stop_notify: Notify,
     last_restart: AtomicTimestamp,
     state: RwLock<Option<Arc<RunState>>>,
@@ -91,10 +147,21 @@ struct Inner {
 /// A Kafka consumer. Build one with [`crate::consumer()`].
 ///
 /// Consumers are cheap to clone, and every clone controls the same consumer. Handlers receive
-/// a clone, which they can use to commit offsets or to stop consuming.
+/// a clone, which they can use to commit offsets, pause partitions or stop consuming.
 #[derive(Clone)]
 pub struct Consumer {
     inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Consumer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Consumer")
+            .field("name", &self.name())
+            .field("connection", &self.connection_name())
+            .field("group_id", &self.group_id())
+            .field("topics", &self.topics())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Consumer {
@@ -106,6 +173,7 @@ impl Consumer {
         deserializer: Arc<dyn MessageDeserializer>,
         committer_factory: Option<Arc<dyn CommitterFactory>>,
         services: Arc<Services>,
+        connection: Connection,
         hooks: ConsumerHooks,
         handle_signals: bool,
         application: Option<laravel::Application>,
@@ -121,12 +189,14 @@ impl Consumer {
                 deserializer,
                 committer_factory: committer_factory.unwrap_or_else(|| Arc::new(DefaultCommitterFactory)),
                 services: Some(services),
+                connection: Some(connection),
                 hooks,
                 handle_signals,
                 application,
                 backend,
                 counter,
                 stop_requested: AtomicBool::new(false),
+                stop_reason: Mutex::new(None),
                 stop_notify: Notify::new(),
                 last_restart: AtomicTimestamp::default(),
                 state: RwLock::new(None),
@@ -134,8 +204,8 @@ impl Consumer {
         }
     }
 
-    /// A consumer that is not connected to Kafka, given to queued handlers.
-    /// Committing and stopping do nothing.
+    /// A consumer that is not connected to Kafka, given to queued consumers.
+    /// Committing, pausing and stopping do nothing.
     pub fn detached() -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -144,16 +214,19 @@ impl Consumer {
                 pipeline: Arc::new(Pipeline {
                     handler: Arc::new(handler::NoopHandler),
                     middlewares: Vec::new(),
+                    on_failure: Vec::new(),
                 }),
                 deserializer: Arc::new(crate::serializers::JsonDeserializer),
                 committer_factory: Arc::new(DefaultCommitterFactory),
                 services: None,
+                connection: None,
                 hooks: ConsumerHooks::default(),
                 handle_signals: false,
                 application: None,
                 backend: Backend::Detached,
                 counter: Arc::new(MessageCounter::new(-1)),
                 stop_requested: AtomicBool::new(false),
+                stop_reason: Mutex::new(None),
                 stop_notify: Notify::new(),
                 last_restart: AtomicTimestamp::default(),
                 state: RwLock::new(None),
@@ -166,6 +239,26 @@ impl Consumer {
         &self.inner.config
     }
 
+    /// The name of this consumer, which identifies it in events and when restarting it.
+    pub fn name(&self) -> String {
+        self.inner.config.name()
+    }
+
+    /// The name of the connection this consumer consumes from.
+    pub fn connection_name(&self) -> &str {
+        self.inner.config.connection_name()
+    }
+
+    /// The consumer group of this consumer.
+    pub fn group_id(&self) -> Option<&str> {
+        self.inner.config.group_id()
+    }
+
+    /// The topics this consumer subscribes to.
+    pub fn topics(&self) -> &[String] {
+        self.inner.config.topics()
+    }
+
     fn services(&self) -> Arc<Services> {
         self.inner
             .services
@@ -173,12 +266,10 @@ impl Consumer {
             .unwrap_or_else(|| crate::factory().services().clone())
     }
 
-    pub(crate) fn queue_adapter(&self) -> Arc<dyn QueueAdapter> {
-        self.services().queue.clone()
-    }
-
-    /// Consume messages until the consumer is stopped, the max messages or max time limit is
-    /// reached, or a message fails and `stop_on_failure` is enabled.
+    /// Consume messages until the consumer is stopped, the message or time limit is reached,
+    /// it is asked to restart, or a message fails without a dead letter queue and is not
+    /// skipped. The consumer is closed whenever this returns, which commits the stored
+    /// offsets, when auto commit is enabled, and leaves the consumer group right away.
     pub async fn consume(&self) -> Result<()> {
         self.consume_with(self.inner.handle_signals).await
     }
@@ -200,7 +291,7 @@ impl Consumer {
     pub async fn consume_until(&self, signal: impl Future<Output = ()>) -> Result<()> {
         let stop = async {
             signal.await;
-            self.stop_consuming();
+            self.request_stop(StopReason::Signal);
             std::future::pending::<()>().await;
         };
 
@@ -211,18 +302,52 @@ impl Consumer {
     }
 
     async fn consume_with(&self, handle_signals: bool) -> Result<()> {
-        match &self.inner.backend {
+        self.cancel_stop_consume();
+
+        crate::events::dispatch(ConsumerStarting { consumer: self.clone() }).await;
+
+        let result = match &self.inner.backend {
             Backend::Kafka => self.consume_from_kafka(handle_signals).await,
             Backend::Fake(messages) => self.consume_fake(messages).await,
             Backend::Detached => Err(Error::Consumer {
                 message: "A detached consumer can not consume messages.".into(),
                 code: None,
             }),
+        };
+
+        if result.is_ok()
+            && let Some(callback) = &self.inner.hooks.on_stop
+        {
+            callback();
         }
+
+        let reason = match &result {
+            Ok(()) => self.stop_reason().unwrap_or(StopReason::Requested),
+            Err(_) => StopReason::Failed,
+        };
+
+        crate::events::dispatch(ConsumerStopped {
+            consumer: self.clone(),
+            reason,
+            error: result.as_ref().err().map(ToString::to_string),
+        })
+        .await;
+
+        result
     }
 
     /// Ask the consumer to stop. It stops after the message being handled.
     pub fn stop_consuming(&self) {
+        self.request_stop(StopReason::Requested);
+    }
+
+    /// Stop consuming once the current message is processed. The first reason to stop is kept.
+    fn request_stop(&self, reason: StopReason) {
+        self.inner
+            .stop_reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(reason);
         self.inner.stop_requested.store(true, Ordering::SeqCst);
         self.inner.stop_notify.notify_waiters();
     }
@@ -230,10 +355,15 @@ impl Consumer {
     /// Cancel a stop requested with [`Consumer::stop_consuming`].
     pub fn cancel_stop_consume(&self) {
         self.inner.stop_requested.store(false, Ordering::SeqCst);
+        *self.inner.stop_reason.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn stop_requested(&self) -> bool {
         self.inner.stop_requested.load(Ordering::SeqCst)
+    }
+
+    fn stop_reason(&self) -> Option<StopReason> {
+        *self.inner.stop_reason.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The number of messages consumed by this consumer.
@@ -241,7 +371,8 @@ impl Consumer {
         self.inner.counter.messages_counted()
     }
 
-    /// Commit offsets synchronously. Use with [`ConsumerBuilder::with_manual_commit`].
+    /// Commit offsets synchronously. Messages published while handling the message are flushed
+    /// first. Use with [`ConsumerBuilder::with_manual_commit`].
     ///
     /// ```no_run
     /// # use laravel_kafka::{Consumer, ConsumerMessage, CommitOffsets};
@@ -260,6 +391,9 @@ impl Consumer {
         self.commit_with(offsets.into(), true).await
     }
 
+    /// Messages published by the handler are flushed before committing, and a commit without
+    /// any offset to commit is not an error. Other errors are returned to the handler without
+    /// being logged here: one it does not handle fails the message, which is logged and reported.
     async fn commit_with(&self, offsets: CommitOffsets, asynchronously: bool) -> Result<()> {
         let Some(state) = self.state() else {
             return match self.inner.backend {
@@ -271,6 +405,8 @@ impl Consumer {
             };
         };
 
+        self.flush_producers().await;
+
         let result = if asynchronously {
             state.committer.commit_async(&offsets).await
         } else {
@@ -278,17 +414,51 @@ impl Consumer {
         };
 
         match result {
-            Err(error) if !error.has_code(RDKafkaErrorCode::NoOffset) => {
-                self.services()
-                    .logger
-                    .error(offsets.message(), Some(&error), "COMMIT_ERROR");
-                Err(error)
-            }
+            Err(error) if !error.has_code(RDKafkaErrorCode::NoOffset) => Err(error),
             _ => Ok(()),
         }
     }
 
-    /// The partitions currently assigned to this consumer.
+    /// Stop fetching messages from the given partitions, or from every assigned partition when
+    /// `None`, until they are resumed. Partitions are resumed when they are revoked, and a
+    /// partition assigned again on a rebalance is not paused.
+    pub fn pause(&self, partitions: Option<&[TopicPartition]>) -> Result<()> {
+        self.with_partitions(partitions, |consumer, list| consumer.pause(list))
+    }
+
+    /// Resume fetching messages from the given paused partitions, or from every assigned
+    /// partition when `None`.
+    pub fn resume(&self, partitions: Option<&[TopicPartition]>) -> Result<()> {
+        self.with_partitions(partitions, |consumer, list| consumer.resume(list))
+    }
+
+    fn with_partitions(
+        &self,
+        partitions: Option<&[TopicPartition]>,
+        action: impl FnOnce(&KafkaConsumer, &rdkafka::TopicPartitionList) -> KafkaResult<()>,
+    ) -> Result<()> {
+        // Faked and detached consumers have no partitions to pause or resume.
+        if !matches!(self.inner.backend, Backend::Kafka) {
+            return Ok(());
+        }
+
+        let Some(state) = self.state() else {
+            return Err(Error::InvalidArgument(
+                "Partitions can only be paused or resumed while the consumer is consuming.".into(),
+            ));
+        };
+
+        let list = match partitions {
+            Some(partitions) => TopicPartition::to_list(partitions)?,
+            None => state.consumer.assignment()?,
+        };
+
+        action(&state.consumer, &list)?;
+
+        Ok(())
+    }
+
+    /// The partitions currently assigned to this consumer. Empty once `consume` returns.
     pub fn assigned_partitions(&self) -> Vec<TopicPartition> {
         self.state()
             .and_then(|state| state.consumer.assignment().ok())
@@ -313,32 +483,55 @@ impl Consumer {
         *self.inner.state.write().expect("the consumer state lock is poisoned") = state;
     }
 
+    fn run_before_callbacks(&self) {
+        for callback in &self.inner.hooks.before {
+            callback(self);
+        }
+    }
+
+    fn run_after_callbacks(&self) {
+        for callback in &self.inner.hooks.after {
+            callback(self);
+        }
+    }
+
+    /// Consume the messages given to the fake, in order. Once there are no messages left, the
+    /// faked consumer stops as if it had no messages left in its partitions.
     async fn consume_fake(&self, messages: &[ConsumerMessage]) -> Result<()> {
         for message in messages {
             if self.inner.counter.max_messages_limit_reached() || self.stop_requested() {
                 break;
             }
 
+            self.run_before_callbacks();
+            self.inner.counter.add();
+
             crate::events::dispatch(StartedConsumingMessage {
                 message: message.clone(),
+                consumer: self.clone(),
             })
             .await;
-            self.run_pipeline(message.clone()).await.map_err(Error::Handler)?;
-            self.inner.counter.add();
-            crate::events::dispatch(MessageConsumed {
-                message: message.clone(),
-            })
-            .await;
+
+            self.process_message(message.clone(), None).await?;
+
+            self.run_after_callbacks();
         }
 
-        self.run_stop_consuming_callback();
+        let reason = if self.inner.counter.max_messages_limit_reached() {
+            StopReason::MessageLimit
+        } else {
+            StopReason::Empty
+        };
+        self.inner
+            .stop_reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(reason);
 
         Ok(())
     }
 
     async fn consume_from_kafka(&self, handle_signals: bool) -> Result<()> {
-        self.cancel_stop_consume();
-
         let services = self.services();
         let config = &self.inner.config;
         let stop_timer = match config.max_time {
@@ -351,8 +544,13 @@ impl Consumer {
 
         let _signals = SignalListener::start(self, handle_signals);
 
+        let events = Arc::new(ConsumerSignals {
+            consumer: Arc::downgrade(&self.inner),
+            runtime: tokio::runtime::Handle::current(),
+            context: laravel::context::Context::current(),
+        });
         let consumer: KafkaConsumer = client_config(&config.consumer_options())
-            .create_with_context(KafkaContext::new(self.inner.callbacks.clone()))?;
+            .create_with_context(KafkaContext::for_consumer(self.inner.callbacks.clone(), events))?;
         let consumer = Arc::new(consumer);
 
         // The producer is only needed to forward failed messages to the dead letter queue, and
@@ -366,10 +564,7 @@ impl Consumer {
             false => None,
         };
 
-        let committer = self
-            .inner
-            .committer_factory
-            .make(consumer.clone(), config, self.inner.counter.clone());
+        let committer = self.inner.committer_factory.make(consumer.clone(), config);
 
         // Partition assignments have precedence over topic subscriptions.
         if config.should_assign_topic_partitions() {
@@ -387,24 +582,23 @@ impl Consumer {
         self.set_state(Some(state.clone()));
 
         let result: Result<()> = async {
-            let retryable = Retryable::new(&NativeSleeper, 6, Some(TIMEOUT_ERRORS));
+            let retryable = Retryable::new(&NativeSleeper, FETCH_RETRIES, Some(TIMEOUT_ERRORS));
 
             loop {
-                for callback in &self.inner.hooks.before {
-                    callback(self);
+                self.run_before_callbacks();
+
+                if let Some(message) = retryable.retry(|| self.receive(&state)).await? {
+                    self.inner.counter.add();
+                    self.execute_message(&services, &state, &message).await?;
                 }
 
-                retryable.retry(|| self.do_consume(&services, &state)).await?;
-
-                for callback in &self.inner.hooks.after {
-                    callback(self);
-                }
+                self.run_after_callbacks();
 
                 if restart_timer.is_timed_out() {
                     restart_timer = Timer::start(config.restart_interval);
 
                     if self.inner.last_restart.get() != self.last_restart(&services).await {
-                        self.stop_consuming();
+                        self.request_stop(StopReason::Restart);
                     }
                 }
 
@@ -414,6 +608,17 @@ impl Consumer {
                 }
             }
 
+            let reason = if self.inner.counter.max_messages_limit_reached() {
+                StopReason::MessageLimit
+            } else {
+                StopReason::TimeLimit
+            };
+            self.inner
+                .stop_reason
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(reason);
+
             Ok(())
         }
         .await;
@@ -422,11 +627,7 @@ impl Consumer {
         self.set_state(None);
         drop(state);
 
-        result?;
-
-        self.run_stop_consuming_callback();
-
-        Ok(())
+        result
     }
 
     /// Run the middlewares and the handler, in a fresh application context when the consumer
@@ -435,21 +636,16 @@ impl Consumer {
         match &self.inner.application {
             Some(application) => {
                 application
-                    .scope(async || self.inner.pipeline.handle(message, self.clone()).await)
+                    .scope(async || self.inner.pipeline.run(message, self.clone()).await)
                     .await
             }
-            None => self.inner.pipeline.handle(message, self.clone()).await,
+            None => self.inner.pipeline.run(message, self.clone()).await,
         }
     }
 
-    fn run_stop_consuming_callback(&self) {
-        if let Some(callback) = &self.inner.hooks.on_stop {
-            callback();
-        }
-    }
-
+    /// The last time this consumer, or every consumer, was asked to restart.
     async fn last_restart(&self, services: &Services) -> i64 {
-        match services.restart.last_restart().await {
+        match services.restart.last_restart_of(&self.name()).await {
             Ok(time) => time,
             Err(error) => {
                 tracing::warn!(target: "laravel_kafka", %error, "Unable to read the consumer restart signal");
@@ -458,13 +654,15 @@ impl Consumer {
         }
     }
 
-    async fn do_consume(&self, services: &Services, state: &RunState) -> Result<()> {
+    /// Fetch the next message. `None` when no message was received, or the consumer was asked
+    /// to stop while waiting.
+    async fn receive(&self, state: &RunState) -> Result<Option<OwnedMessage>> {
         let notified = self.inner.stop_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
         if self.stop_requested() {
-            return Ok(());
+            return Ok(None);
         }
 
         let timeout = Duration::from_millis(self.inner.config.timeout_ms);
@@ -475,26 +673,23 @@ impl Consumer {
                 Ok(Err(error)) => Err(error),
                 Err(_) => Err(KafkaError::MessageConsumption(RDKafkaErrorCode::OperationTimedOut)),
             },
-            _ = &mut notified => return Ok(()),
+            _ = &mut notified => return Ok(None),
         };
 
         match received {
-            Ok(message) => {
-                self.inner.counter.add();
-                self.execute_message(services, state, &message).await
-            }
-            Err(error) => self.handle_consumer_error(services, state, error),
+            Ok(message) => Ok(Some(message)),
+            Err(error) => self.handle_consumer_error(state, error).map(|()| None),
         }
     }
 
-    fn handle_consumer_error(&self, services: &Services, state: &RunState, error: KafkaError) -> Result<()> {
+    fn handle_consumer_error(&self, state: &RunState, error: KafkaError) -> Result<()> {
         let code = match &error {
             KafkaError::PartitionEOF(_) => Some(RDKafkaErrorCode::PartitionEOF),
             error => error.rdkafka_error_code(),
         };
 
-        if self.inner.config.stop_after_last_message {
-            let should_stop = match code {
+        if self.inner.config.stop_when_empty {
+            let empty = match code {
                 Some(RDKafkaErrorCode::PartitionEOF) => all_assigned_partitions_reached_eof(&state.consumer),
                 // Joining a consumer group may take longer than the consumer timeout, so a timeout
                 // before partitions are assigned does not mean there are no messages left.
@@ -502,8 +697,8 @@ impl Consumer {
                 _ => false,
             };
 
-            if should_stop {
-                self.stop_consuming();
+            if empty {
+                self.request_stop(StopReason::Empty);
             }
         }
 
@@ -514,7 +709,7 @@ impl Consumer {
             return Ok(());
         }
 
-        services.logger.error(None, Some(&error), "CONSUMER");
+        self.services().logger.error(None, Some(&error), "CONSUMER");
 
         Err(Error::Consumer {
             message: error.to_string(),
@@ -523,160 +718,225 @@ impl Consumer {
     }
 
     async fn execute_message(&self, services: &Services, state: &RunState, kafka_message: &OwnedMessage) -> Result<()> {
-        let config = &self.inner.config;
         let message = ConsumerMessage::from_kafka(kafka_message, &services.config.message_id_key);
 
         // Listeners are told that a message was received, before it is deserialized and handled.
         crate::events::dispatch(StartedConsumingMessage {
             message: message.clone(),
+            consumer: self.clone(),
         })
         .await;
 
-        let outcome = self.handle_message(services, message.clone()).await;
-
-        let success = match outcome {
-            Ok(()) => true,
+        match self.inner.deserializer.deserialize(message.clone()).await {
+            Ok(deserialized) => self.process_message(deserialized, Some(state)).await?,
+            // A message that can't be deserialized fails without reaching the handler.
             Err(error) => {
-                services.logger.error(Some(&message), Some(&error), "ERROR");
-
-                let success = self.handle_failure(services, state, &message, &error).await?;
-
-                // Without a dead letter queue, the offset of the failed message is left uncommitted,
-                // so it is consumed again once a consumer resumes from this partition. Dropping the
-                // consumer commits the offsets stored so far and leaves the group right away.
-                if !success && config.should_stop_on_failure(&error) {
-                    return Err(Error::StoppedOnFailure {
-                        topic: message.topic_name().to_owned(),
-                        partition: message.partition(),
-                        offset: message.offset(),
-                        source: error,
-                    });
-                }
-
-                success
-            }
-        };
-
-        if success && config.should_store_offsets_after_processing() {
-            match state
-                .consumer
-                .store_offset(message.topic_name(), message.partition(), message.offset())
-            {
-                // The partition was revoked while the message was processed. Its new owner
-                // resumes from the last committed offset, so there is nothing to store.
-                Err(error) if error.rdkafka_error_code() == Some(RDKafkaErrorCode::State) => {}
-                Err(error) => return Err(error.into()),
-                Ok(()) => {}
+                self.handle_failed_message(message.clone(), HandlerError::new(error), Some(state))
+                    .await?
             }
         }
 
-        if config.is_auto_commit()
-            && let Err(error) = state.committer.commit_message(&message, success).await
-            && !error.has_code(RDKafkaErrorCode::NoOffset)
-        {
-            services.logger.error(Some(&message), Some(&error), "AUTO_COMMIT");
-            return Err(error);
-        }
-
-        Ok(())
+        self.flush_producers().await;
+        self.store_offset_if_required(state, &message)
     }
 
-    /// Deserialize and handle the message, retrying the handler when it fails and retries are
-    /// configured. Retries stop early when the consumer is asked to stop, or when the error
-    /// does not match the retry condition.
-    async fn handle_message(
-        &self,
-        services: &Services,
-        message: ConsumerMessage,
-    ) -> std::result::Result<(), HandlerError> {
+    /// Handle the message, calling the handler again while it fails and has retries left,
+    /// waiting for the backoff between attempts, with a copy of the message holding the attempt
+    /// number. Retries stop early when the consumer is asked to stop consuming, or when the
+    /// error does not match the retry condition. A message that still fails is sent to the dead
+    /// letter queue, skipped, or stops the consumer.
+    async fn process_message(&self, message: ConsumerMessage, state: Option<&RunState>) -> Result<()> {
         let config = &self.inner.config;
-        let message = self.inner.deserializer.deserialize(message).await?;
-        let attempts = config.failed_message_retries() + 1;
         let mut attempt = 1;
 
         loop {
-            match self.run_pipeline(message.clone()).await {
-                Ok(()) => break,
-                Err(error) => {
-                    if attempt >= attempts || self.stop_requested() || !config.should_retry_failed_message(&error) {
-                        return Err(error);
-                    }
+            let handled = message.clone().with_attempts(attempt);
 
-                    services.logger.error(Some(&message), Some(&error), "RETRY");
+            let error = match self.run_pipeline(handled.clone()).await {
+                Ok(()) => {
+                    crate::events::dispatch(MessageConsumed {
+                        message: handled,
+                        consumer: self.clone(),
+                    })
+                    .await;
 
-                    if !config.failed_message_retry_backoff().is_zero() {
-                        tokio::time::sleep(config.failed_message_retry_backoff()).await;
-                    }
-
-                    attempt += 1;
+                    return Ok(());
                 }
+                Err(error) => error,
+            };
+
+            if attempt > config.failed_message_retries
+                || self.stop_requested()
+                || !config.should_retry_failed_message(&error)
+            {
+                // The failed message is the one the handler last received.
+                return self.handle_failed_message(handled, error, state).await;
             }
+
+            self.services().logger.error(Some(&handled), Some(&error), "RETRY");
+
+            crate::events::dispatch(RetryingMessage {
+                message: handled,
+                error,
+                consumer: self.clone(),
+            })
+            .await;
+
+            let backoff = config.failed_message_retry_backoff.before_retry(attempt);
+
+            if !backoff.is_zero() {
+                tokio::time::sleep(backoff).await;
+            }
+
+            attempt += 1;
+        }
+    }
+
+    /// The failure callbacks can't change what happens to the failed message, so their errors
+    /// are reported instead of stopping the consumer. Without a dead letter queue, the consumer
+    /// stops and the offset of the failed message is not stored, so it is consumed again once a
+    /// consumer resumes from its partition. Skipping the message must be explicitly enabled.
+    async fn handle_failed_message(
+        &self,
+        message: ConsumerMessage,
+        error: HandlerError,
+        state: Option<&RunState>,
+    ) -> Result<()> {
+        self.services().logger.error(Some(&message), Some(&error), "ERROR");
+        report_failure(error.clone());
+
+        crate::events::dispatch(MessageFailed {
+            message: message.clone(),
+            error: error.clone(),
+            consumer: self.clone(),
+        })
+        .await;
+
+        self.inner.pipeline.failed(&message, &error).await;
+
+        if self.inner.config.should_send_to_dlq() {
+            return self.send_to_dead_letter_queue(message, error, state).await;
         }
 
-        crate::events::dispatch(MessageConsumed { message }).await;
+        if self.inner.config.should_skip_failed_message(&error) {
+            crate::events::dispatch(MessageSkipped {
+                message,
+                error,
+                consumer: self.clone(),
+            })
+            .await;
+
+            return Ok(());
+        }
+
+        Err(Error::StoppedOnFailure {
+            topic: message.topic_name().to_owned(),
+            partition: message.partition(),
+            offset: message.offset(),
+            source: error,
+        })
+    }
+
+    /// Send a failed message to the dead letter queue, with its original payload, key and
+    /// headers. It waits for the delivery, so the offset of the message is only stored once the
+    /// dead letter queue has it. Faked consumers don't publish, they only dispatch the event.
+    async fn send_to_dead_letter_queue(
+        &self,
+        message: ConsumerMessage,
+        error: HandlerError,
+        state: Option<&RunState>,
+    ) -> Result<()> {
+        let topic = self.inner.config.dlq().unwrap_or_default().to_owned();
+        let headers = dlq_headers(&message, &error);
+        let key = message
+            .raw_key()
+            .map(<[u8]>::to_vec)
+            .or_else(|| message.key().map(key_bytes));
+        let payload = message.payload().map(<[u8]>::to_vec).or_else(|| match message.body() {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(body) => Some(body.clone().into_bytes()),
+            body => Some(body.to_string().into_bytes()),
+        });
+
+        if let Some(producer) = state.and_then(|state| state.producer.as_ref()) {
+            let mut record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(&topic).headers(owned_headers(&headers));
+
+            if let Some(payload) = payload.as_deref() {
+                record = record.payload(payload);
+            }
+
+            if let Some(key) = key.as_deref() {
+                record = record.key(key);
+            }
+
+            producer
+                .send(record, self.inner.config.dlq_timeout)
+                .await
+                .map_err(|(error, _)| Error::CouldNotPublishMessage {
+                    message: error.to_string(),
+                    code: error.rdkafka_error_code(),
+                })?;
+        }
+
+        let message_identifier = message
+            .header(&self.services().config.message_id_key)
+            .unwrap_or_default()
+            .to_owned();
+
+        crate::events::dispatch(MessageSentToDlq {
+            message,
+            error,
+            topic,
+            payload,
+            key,
+            headers,
+            consumer: self.clone(),
+            message_identifier,
+        })
+        .await;
 
         Ok(())
     }
 
-    /// Give the handler a chance to handle the failure, and send the message to the dead
-    /// letter queue when it fails again. Returns whether the message was handled.
-    async fn handle_failure(
-        &self,
-        services: &Services,
-        state: &RunState,
-        message: &ConsumerMessage,
-        error: &HandlerError,
-    ) -> Result<bool> {
-        let handler = &self.inner.pipeline.handler;
-
-        let failure = match handler.failed(message, error).await {
-            Ok(()) => return Ok(true),
-            Err(failure) => failure,
-        };
-
-        if !failure.same_as(error) {
-            services
-                .logger
-                .error(Some(message), Some(&failure), "HANDLER_EXCEPTION");
+    /// Messages published while handling a message are only queued. Flushing them before the
+    /// offset is stored, or committed by the handler, makes sure they are delivered before the
+    /// consumed message is committed. A failure is reported instead of stopping the consumer.
+    async fn flush_producers(&self) {
+        if let Err(error) = crate::factory().flush().await {
+            crate::support::report(&error);
         }
 
-        let (Some(dlq), Some(producer)) = (self.inner.config.dlq(), state.producer.as_ref()) else {
-            return Ok(false);
-        };
+        if let Some(connection) = &self.inner.connection
+            && let Err(error) = connection.flush().await
+        {
+            crate::support::report(&error);
+        }
+    }
 
-        let key = handler.producer_key(message);
-        let headers = dlq_headers(message, &failure);
-
-        let mut record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(dlq).headers(owned_headers(&headers));
-
-        if let Some(payload) = message.payload() {
-            record = record.payload(payload);
+    /// Store the offset of a processed message. librdkafka commits the stored offsets in the
+    /// background, every `auto.commit.interval.ms`, and when the consumer is closed.
+    fn store_offset_if_required(&self, state: &RunState, message: &ConsumerMessage) -> Result<()> {
+        if !self.inner.config.should_store_offsets_after_processing() {
+            return Ok(());
         }
 
-        if let Some(key) = key.as_deref() {
-            record = record.key(key);
+        match state
+            .consumer
+            .store_offset(message.topic_name(), message.partition(), message.offset())
+        {
+            // The partition was revoked while the message was processed. Its new owner
+            // resumes from the last committed offset, so there is nothing to store.
+            Err(error) if error.rdkafka_error_code() == Some(RDKafkaErrorCode::State) => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(()) => Ok(()),
         }
+    }
+}
 
-        producer
-            .send(record, Duration::from_secs(12))
-            .await
-            .map_err(|(error, _)| Error::Kafka(error))?;
-
-        crate::events::dispatch(MessageSentToDlq {
-            payload: message.payload().map(<[u8]>::to_vec),
-            key,
-            headers: message.headers().clone(),
-            error: Some(failure),
-            message_identifier: message
-                .message_identifier(&services.config.message_id_key)
-                .ok()
-                .map(str::to_owned),
-        })
-        .await;
-
-        state.committer.commit_dlq(message).await?;
-
-        Ok(true)
+fn key_bytes(key: &serde_json::Value) -> Vec<u8> {
+    match key {
+        serde_json::Value::String(key) => key.clone().into_bytes(),
+        key => key.to_string().into_bytes(),
     }
 }
 
@@ -691,6 +951,104 @@ fn dlq_headers(message: &ConsumerMessage, error: &HandlerError) -> Headers {
     }
 
     headers
+}
+
+/// Calls the partition callbacks of a consumer and dispatches its events when librdkafka
+/// reports a rebalance, a commit, statistics or an error. librdkafka calls it outside the task
+/// consuming, so the events are dispatched on the runtime, in the context the consumer started
+/// consuming in.
+struct ConsumerSignals {
+    consumer: Weak<Inner>,
+    runtime: tokio::runtime::Handle,
+    context: Option<laravel::context::Context>,
+}
+
+impl ConsumerSignals {
+    fn consumer(&self) -> Option<Consumer> {
+        self.consumer.upgrade().map(|inner| Consumer { inner })
+    }
+
+    fn dispatch<E: crate::events::Event + Clone>(&self, event: E) {
+        if let Some(context) = &self.context {
+            crate::events::dispatch_from_callback(&self.runtime, context, event);
+        }
+    }
+}
+
+impl ConsumerEvents for ConsumerSignals {
+    fn partitions_assigned(&self, partitions: &[TopicPartition], default_assignment: bool) {
+        let Some(consumer) = self.consumer() else {
+            return;
+        };
+
+        if default_assignment && let Some(callback) = &consumer.inner.hooks.partitions_assigned {
+            callback(partitions, &consumer);
+        }
+
+        self.dispatch(PartitionsAssigned {
+            consumer,
+            partitions: partitions.to_vec(),
+        });
+    }
+
+    fn partitions_revoking(&self, partitions: &[TopicPartition]) {
+        if let Some(consumer) = self.consumer()
+            && let Some(callback) = &consumer.inner.hooks.partitions_revoked
+        {
+            callback(partitions, &consumer);
+        }
+    }
+
+    fn partitions_revoked(&self, partitions: &[TopicPartition]) {
+        if let Some(consumer) = self.consumer() {
+            self.dispatch(PartitionsRevoked {
+                consumer,
+                partitions: partitions.to_vec(),
+            });
+        }
+    }
+
+    fn offsets_committed(&self, result: &KafkaResult<()>, partitions: &[TopicPartition]) {
+        let Some(consumer) = self.consumer() else {
+            return;
+        };
+
+        match result {
+            Ok(()) => self.dispatch(OffsetsCommitted {
+                consumer,
+                partitions: partitions.to_vec(),
+            }),
+            // There is nothing to commit when no message was processed since the last commit.
+            Err(error) if error.rdkafka_error_code() == Some(RDKafkaErrorCode::NoOffset) => {}
+            Err(error) => self.dispatch(OffsetCommitFailed {
+                consumer,
+                partitions: partitions.to_vec(),
+                error_code: error.rdkafka_error_code().map(|code| code as i32),
+                error: error.to_string(),
+            }),
+        }
+    }
+
+    fn statistics(&self, statistics: &rdkafka::Statistics) {
+        if let Some(consumer) = self.consumer() {
+            self.dispatch(StatisticsReported {
+                statistics: statistics.clone(),
+                connection: consumer.connection_name().to_owned(),
+                consumer: Some(consumer),
+            });
+        }
+    }
+
+    fn error(&self, error: &KafkaError, reason: &str) {
+        if let Some(consumer) = self.consumer() {
+            self.dispatch(KafkaErrorOccurred {
+                error_code: error.rdkafka_error_code().map(|code| code as i32),
+                reason: reason.to_owned(),
+                connection: consumer.connection_name().to_owned(),
+                consumer: Some(consumer),
+            });
+        }
+    }
 }
 
 fn has_assigned_partitions(consumer: &KafkaConsumer) -> bool {
@@ -759,7 +1117,7 @@ impl SignalListener {
 
         Self(Some(tokio::spawn(async move {
             wait_for_termination().await;
-            consumer.stop_consuming();
+            consumer.request_stop(StopReason::Signal);
         })))
     }
 }

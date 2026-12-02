@@ -206,6 +206,16 @@ pub(crate) fn report(error: &dyn std::fmt::Display) {
     }
 }
 
+/// Report a handler error through the application's error handler, keeping its type, or log it
+/// outside an application.
+pub(crate) fn report_failure(error: crate::error::HandlerError) {
+    if laravel::context::Context::current().is_some() {
+        laravel::report(laravel::Error::from(error));
+    } else {
+        tracing::error!(target: "laravel_kafka", "{error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

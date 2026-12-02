@@ -35,40 +35,32 @@ impl Logger for TracingLogger {
     }
 }
 
-/// Reports consumer errors through the application's error handler, the way failed jobs are
-/// reported, and logs retries as warnings. Outside a Laravel application, it logs like
-/// [`TracingLogger`]. This is the default logger of
+/// Logs consumer errors with the [`tracing`] crate, like [`TracingLogger`], and retries as
+/// warnings. Failed messages are also reported through the application's error handler by the
+/// consumer itself, the way failed jobs are reported. This is the default logger of
 /// [`KafkaServiceProvider`](crate::KafkaServiceProvider).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReportingLogger;
 
 impl Logger for ReportingLogger {
     fn error(&self, message: Option<&ConsumerMessage>, error: Option<&dyn Display>, prefix: &str) {
-        if laravel::context::Context::current().is_none() {
+        if prefix != "RETRY" {
             return TracingLogger.error(message, error, prefix);
         }
 
-        let error = error
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "unknown error".to_owned());
-        let location = message
-            .map(|message| {
-                format!(
-                    " (topic {}, partition {}, offset {})",
-                    message.topic_name(),
-                    message.partition(),
-                    message.offset()
-                )
-            })
-            .unwrap_or_default();
+        let error = error.map(ToString::to_string);
 
-        if prefix == "RETRY" {
-            tracing::warn!(target: "laravel_kafka", "Retrying a failed Kafka message{location}: {error}");
-            return;
+        match message {
+            Some(message) => tracing::warn!(
+                target: "laravel_kafka",
+                topic = message.topic_name(),
+                partition = message.partition(),
+                offset = message.offset(),
+                attempt = message.attempts(),
+                error,
+                "Retrying a failed Kafka message"
+            ),
+            None => tracing::warn!(target: "laravel_kafka", error, "Retrying a failed Kafka message"),
         }
-
-        laravel::report(laravel::Error::msg(format!(
-            "[{prefix}] Kafka message failed{location}: {error}"
-        )));
     }
 }
