@@ -3,15 +3,7 @@ title: Kafka fake
 weight: 1
 ---
 
-When testing your application, you may wish to "mock" certain aspects of the app, so they are not actually executed during a given test. This package provides a fake for Kafka producers and consumers out of the box, so your tests don't need a Kafka cluster.
-
-Call `kafka::fake()` to fake Kafka. Published messages are then recorded instead of being sent, and consumers handle the messages you give them instead of connecting to the brokers (see [mocking your kafka consumer](/testing/mocking-your-kafka-consumer)). Like the framework's own fakes, `kafka::fake()` returns a guard: the `KafkaFake` handle keeps the fake active until it's dropped. Bind it to a variable, such as `let kafka = kafka::fake();`, rather than discarding it with `let _ = ...`, which would end the fake right away.
-
-The handle performs the assertions. Each assertion returns the handle, so you can chain them, and panics with a descriptive message when it fails.
-
-### Faking Kafka in an application test
-
-Write your tests as the framework does, with `#[laravel::test]` and the `laravel::testing::prelude`. A test that takes an `Application` runs inside a fresh application of its own, and `kafka::fake()` fakes Kafka for that application:
+When testing your application, you usually don't want to publish or consume real Kafka messages. Calling `kafka::fake()` fakes Kafka, so no message leaves your application, and you can make assertions about the messages it published:
 
 ```rust no_run
 use laravel::testing::prelude::*;
@@ -27,20 +19,38 @@ fn create() -> Application {
 }
 
 #[laravel::test(app = create)]
-async fn orders_are_published(_app: Application) -> laravel::Result<()> {
+async fn orders_are_published(app: Application) {
     let kafka = kafka::fake();
 
-    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await?;
+    app.post("/orders").await.assert_redirect();
 
-    kafka
-        .assert_published_on("orders")
-        .assert_published_times(1);
-
-    Ok(())
+    kafka.assert_published_on_where("orders", |message| message.body()["product"] == "book");
 }
 
 fn main() {}
 ```
+
+Like the framework's own fakes, `kafka::fake()` returns a guard: the `KafkaFake` handle keeps the fake active until it's dropped. Bind it to a variable, such as `let kafka = kafka::fake();`, rather than discarding it with `let _ = ...`, which would end the fake right away. The handle performs the assertions. Each assertion returns the handle, so you can chain them, and panics with a descriptive message when it fails.
+
+The fake replaces every connection, so messages published with `publish`, `publish_sync`, through `kafka::connection("name")` or through the producer of a connection are all recorded, as soon as they are sent. Connections that are not configured can be used without a configuration. Consumers handle the messages you give the fake instead of connecting to the brokers (see [mocking your kafka consumer](/testing/mocking-your-kafka-consumer)), and the middlewares and configuration callbacks registered on the `KafkaServiceProvider` are kept, so faked consumers go through them like real ones.
+
+The following assertions are available:
+
+| Assertion | Asserts that |
+|---|---|
+| [`assert_published`](/testing/assert-published) | a message was published |
+| [`assert_published_on`](/testing/assert-published-on) | a message was published on a topic |
+| [`assert_published_times`](/testing/assert-published-times) | a number of messages were published |
+| [`assert_published_on_times`](/testing/assert-published-on-times) | a number of messages were published on a topic |
+| [`assert_not_published_where`](/testing/assert-not-published) | a message was not published |
+| [`assert_nothing_published_on`](/testing/assert-not-published) | no message was published on a topic |
+| [`assert_nothing_published`](/testing/assert-nothing-published) | no message was published |
+
+Most of them have a `_message` variant, which takes the expected message, and a `_where` variant, which takes a callback receiving each published message and returning whether it matches. When comparing messages, their body, key and headers are compared, and their [ids](/producing-messages/configuring-message-payload#message-ids) are ignored, since every message gets its own. If you need the messages themselves, `published_messages()` returns them in the order they were published.
+
+### Faking Kafka in an application test
+
+Write your tests as the framework does, with `#[laravel::test]` and the `laravel::testing::prelude`. A test that takes an `Application` runs inside a fresh application of its own, and `kafka::fake()` fakes Kafka for that application.
 
 In an application, `#[laravel::test]` already builds the application with `app::testing::create`, which registers the provider through `src/app.rs`, so you can leave out `app = create`. The examples of these pages build a small application of their own so they are complete.
 
@@ -62,7 +72,7 @@ struct PublishOrder {
 #[laravel::console::command]
 impl PublishOrder {
     async fn handle(self) -> laravel::Result<()> {
-        kafka::publish().on_topic("orders").with_body_key("id", self.id).send().await?;
+        kafka::publish_sync("orders").with_body(json!({ "id": self.id })).send().await?;
 
         Ok(())
     }
@@ -113,7 +123,7 @@ fn with_other_brokers() -> Application {
 
 #[laravel::test(app = with_other_brokers)]
 async fn the_brokers_come_from_the_environment() {
-    assert_eq!(kafka::config().brokers, "kafka-1:9092");
+    assert_eq!(kafka::default_connection().config().brokers, "kafka-1:9092");
 }
 
 fn main() {}
@@ -134,15 +144,15 @@ async fn nested_fakes_restore_the_outer_one() {
 
     {
         let inner = kafka::fake();
-        kafka::publish().on_topic("orders").send().await.unwrap();
+        kafka::publish("orders").send().await.unwrap();
         inner.assert_published_on("orders");
     }
 
-    kafka::publish().on_topic("payments").send().await.unwrap();
+    kafka::publish("payments").send().await.unwrap();
 
     outer
         .assert_published_on("payments")
-        .assert_not_published_on("orders");
+        .assert_nothing_published_on("orders");
 }
 ```
 
@@ -154,12 +164,13 @@ Code that doesn't run inside a Laravel application can be tested with a plain `#
 
 ```rust no_run
 use laravel_kafka as kafka;
+use serde_json::json;
 
 #[tokio::test]
 async fn it_publishes_the_order() {
     let kafka = kafka::fake();
 
-    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await.unwrap();
+    kafka::publish("orders").with_body(json!({ "id": 1 })).send().await.unwrap();
 
     kafka.assert_published();
 }
@@ -188,7 +199,7 @@ async fn publishing_dispatches_the_event(_app: Application) {
     let events = laravel::event::fake();
     let kafka = kafka::fake();
 
-    kafka::publish().on_topic("orders").with_body_key("id", 1).send().await.unwrap();
+    kafka::publish("orders").with_body(json!({ "id": 1 })).send().await.unwrap();
 
     kafka.assert_published_on("orders");
     events.assert_dispatched_where::<MessagePublished>(|event| event.message.body()["id"] == 1);
@@ -199,4 +210,4 @@ fn main() {}
 
 ### What the fake does not do
 
-The fake replaces the connection to Kafka, so serializers, delivery reports and librdkafka options are not used, and the flush callback receives the recorded messages. To test those, run your test against a Kafka cluster, such as the one in the [example docker-compose file](/example-docker-compose).
+The fake replaces the connection to Kafka, so serializers, librdkafka options and configuration callbacks are not used, and the delivery events (`MessageDelivered` and `MessageDeliveryFailed`) are not dispatched. Transactions run their closure without a Kafka transaction, but the connection still needs a `transactional.id` in its configuration. To test those, run your test against a Kafka cluster, such as the one in the [example docker-compose file](/example-docker-compose).

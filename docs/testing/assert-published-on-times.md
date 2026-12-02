@@ -7,16 +7,16 @@ To assert that messages were published on a given topic a given number of times,
 
 ```rust no_run
 use laravel_kafka as kafka;
+use serde_json::json;
 
 #[tokio::test]
 async fn publishes_twice_on_the_topic() {
     let kafka = kafka::fake();
 
     for _ in 0..2 {
-        kafka::publish()
-            .on_topic("some-kafka-topic")
+        kafka::publish("some-kafka-topic")
             .with_headers([("key", "value")])
-            .with_body_key("key", "value")
+            .with_body(json!({ "key": "value" }))
             .send()
             .await
             .unwrap();
@@ -30,15 +30,15 @@ To count only the messages of the topic that pass a callback, use `assert_publis
 
 ```rust no_run
 use laravel_kafka as kafka;
+use serde_json::json;
 
 #[tokio::test]
 async fn publishes_one_large_order() {
     let kafka = kafka::fake();
 
     for total in [10, 500] {
-        kafka::publish()
-            .on_topic("orders")
-            .with_body_key("total", total)
+        kafka::publish("orders")
+            .with_body(json!({ "total": total }))
             .send()
             .await
             .unwrap();
@@ -50,4 +50,4 @@ async fn publishes_one_large_order() {
 }
 ```
 
-Asserting zero messages works too, and reads better as [`assert_not_published_on`](/testing/assert-published-on): it passes when nothing was published on the topic, even if other topics received messages.
+Asserting zero messages works too, and reads better as [`assert_nothing_published_on`](/testing/assert-not-published): it passes when nothing was published on the topic, even if other topics received messages.

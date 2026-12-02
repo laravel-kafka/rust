@@ -7,15 +7,15 @@ When you want to assert that a message was published into Kafka, use the `assert
 
 ```rust no_run
 use laravel_kafka as kafka;
+use serde_json::json;
 
 #[tokio::test]
 async fn my_awesome_app() {
     let kafka = kafka::fake();
 
-    kafka::publish()
-        .on_topic("topic")
+    kafka::publish("topic")
         .with_headers([("key", "value")])
-        .with_body_key("foo", "bar")
+        .with_body(json!({ "foo": "bar" }))
         .send()
         .await
         .unwrap();
@@ -24,47 +24,44 @@ async fn my_awesome_app() {
 }
 ```
 
-The PHP method takes an optional message or callback. Rust has no optional arguments, so each variant has a method of its own. To assert that a given message was published, build the expected `Message` and use `assert_published_message`. Messages are compared by body, key and headers, like the PHP package does, so the topic and partition are not compared:
+The PHP method takes an optional message or callback. Rust has no optional arguments, so each variant has a method of its own. To assert that a given message was published, build the expected `Message` and use `assert_published_message`. Messages are compared by body, key and headers, like the PHP package does, so the topic and partition are not compared, and the [message id](/producing-messages/configuring-message-payload#message-ids) is ignored:
 
 ```rust no_run
 use laravel_kafka::{self as kafka, Message};
+use serde_json::json;
 
 #[tokio::test]
 async fn my_awesome_app() {
     let kafka = kafka::fake();
 
-    let producer = kafka::publish()
-        .on_topic("topic")
+    kafka::publish("topic")
         .with_headers([("key", "value")])
-        .with_body_key("foo", "bar");
+        .with_body(json!({ "foo": "bar" }))
+        .send()
+        .await
+        .unwrap();
 
-    let message = producer.message().clone();
-
-    producer.send().await.unwrap();
-
-    kafka
-        .assert_published_message(&message)
-        .assert_published_message(
-            &Message::new()
-                .with_header("key", "value")
-                .with_body_key("foo", "bar"),
-        );
+    kafka.assert_published_message(
+        &Message::new()
+            .with_header("key", "value")
+            .with_body(json!({ "foo": "bar" })),
+    );
 }
 ```
 
-To perform your own checks on the published messages, use `assert_published_where`, with a callback that receives each published message and returns whether it is the one you expect:
+To check the published messages yourself, use `assert_published_where`, with a callback that receives each published message and returns whether it matches:
 
 ```rust no_run
 use laravel_kafka as kafka;
+use serde_json::json;
 
 #[tokio::test]
 async fn my_awesome_app() {
     let kafka = kafka::fake();
 
-    kafka::publish()
-        .on_topic("topic")
-        .with_kafka_key("order-1")
-        .with_body_key("foo", "bar")
+    kafka::publish("topic")
+        .with_key("order-1")
+        .with_body(json!({ "foo": "bar" }))
         .send()
         .await
         .unwrap();
@@ -74,6 +71,8 @@ async fn my_awesome_app() {
     });
 }
 ```
+
+There is no method taking both an expected message and a callback. To match both, compare the message in the callback.
 
 If you need the messages themselves, `published_messages()` returns them in the order they were published.
 
