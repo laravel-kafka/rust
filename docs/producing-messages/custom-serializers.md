@@ -45,17 +45,16 @@ impl MessageSerializer for EnvelopeSerializer {
 
 A `payload` of `None` publishes a message without a payload (a tombstone), and a `key` of `None` publishes it without a key.
 
-### Using a serializer for one producer
+### Using a serializer for one message
 
-Tell your producer which serializer it should use with the `using_serializer` method:
+Tell the pending message which serializer it should use with the `using_serializer` method:
 
 ```rust no_run
 use laravel_kafka as kafka;
 use laravel_kafka::serializers::RawSerializer;
 
 async fn example() -> laravel_kafka::Result<()> {
-    kafka::publish()
-        .on_topic("topic")
+    kafka::publish("topic")
         .using_serializer(RawSerializer)
         .with_body("a plain text payload")
         .send()
@@ -65,11 +64,22 @@ async fn example() -> laravel_kafka::Result<()> {
 }
 ```
 
-If you already have the serializer behind an `Arc<dyn MessageSerializer>`, use `using_shared_serializer` instead.
+### Using a serializer for one connection
+
+To serialize every message published through a connection with the same serializer, set it on the connection with `with_serializer`. It takes precedence over the serializer bound in the container:
+
+```rust no_run
+use laravel_kafka::serializers::RawSerializer;
+use laravel_kafka::{ConnectionConfig, KafkaConfig};
+
+fn add_logs_connection(kafka: &mut KafkaConfig) {
+    kafka.add_connection("logs", ConnectionConfig::new("logs-kafka:9092").with_serializer(RawSerializer));
+}
+```
 
 ### Replacing the default serializer
 
-Inside a Laravel application, the serializer is a container service bound as `Arc<dyn MessageSerializer>`. Bind your own in `with_services`, and every producer of the application uses it:
+Inside a Laravel application, the serializer is a container service bound as `Arc<dyn MessageSerializer>`. Bind your own in `with_services`, and every connection without a serializer of its own uses it:
 
 ```rust no_run
 use std::process::ExitCode;
@@ -108,6 +118,7 @@ use std::sync::Arc;
 
 use laravel_kafka as kafka;
 use laravel_kafka::serializers::avro::{AvroSchemaRegistry, AvroSerializer, CachedSchemaRegistry, KafkaAvroSchema};
+use serde_json::json;
 
 async fn example() -> laravel_kafka::Result<()> {
     let cached_registry = CachedSchemaRegistry::new("http://kafka-schema-registry:8081");
@@ -119,11 +130,10 @@ async fn example() -> laravel_kafka::Result<()> {
 
     let serializer = AvroSerializer::new(Arc::new(registry));
 
-    kafka::publish()
-        .on_topic("test-topic")
+    kafka::publish("test-topic")
         .using_serializer(serializer)
-        .with_kafka_key("order-1")
-        .with_body_key("id", 1)
+        .with_key("order-1")
+        .with_body(json!({ "id": 1 }))
         .send()
         .await?;
 
@@ -147,4 +157,4 @@ fn example() -> Result<KafkaAvroSchema, apache_avro::Error> {
 }
 ```
 
-To use the Avro serializer for every producer of an application, bind it as the application serializer, as shown above.
+To use the Avro serializer for every message of an application, bind it as the application serializer, as shown above, or set it on a connection with `with_serializer`.
