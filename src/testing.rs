@@ -17,7 +17,7 @@
 //! async fn orders_are_published(app: Application) {
 //!     let kafka = kafka::fake();
 //!
-//!     kafka::publish().on_topic("orders").with_body_key("id", 1).send().await.unwrap();
+//!     kafka::publish("orders").with_body(serde_json::json!({"id": 1})).send().await.unwrap();
 //!
 //!     kafka
 //!         .assert_published_on("orders")
@@ -161,10 +161,9 @@ impl KafkaFake {
     fn expect_times(&self, topic: Option<&str>, times: usize, filter: impl Fn(&Message) -> bool) -> &Self {
         let count = self.published(topic, filter);
 
-        assert_eq!(
-            count,
-            times,
-            "Kafka published {count} matching messages{} instead of {times}.",
+        assert!(
+            count == times,
+            "Kafka published {count} messages{} instead of {times}.",
             on(topic)
         );
 
@@ -177,7 +176,8 @@ impl KafkaFake {
         self.expect_some(None, |_| true)
     }
 
-    /// Assert that the given message was published. Messages are compared by body, key and headers.
+    /// Assert that the given message was published. Messages are compared by body, key and
+    /// headers, without their id.
     #[track_caller]
     pub fn assert_published_message(&self, expected: &Message) -> &Self {
         self.expect_some(None, |message| same_message(message, expected))
@@ -242,10 +242,35 @@ impl KafkaFake {
         self.expect_times(Some(topic), times, callback)
     }
 
+    /// Assert that no message passing the truth test was published.
+    #[track_caller]
+    pub fn assert_not_published_where(&self, callback: impl Fn(&Message) -> bool) -> &Self {
+        assert!(
+            self.published(None, callback) == 0,
+            "The unexpected message was published."
+        );
+
+        self
+    }
+
+    /// Assert that the given message was not published. Messages are compared by body, key and
+    /// headers, without their id.
+    #[track_caller]
+    pub fn assert_not_published_message(&self, expected: &Message) -> &Self {
+        self.assert_not_published_where(|message| same_message(message, expected))
+    }
+
     /// Assert that no message was published on the given topic.
     #[track_caller]
-    pub fn assert_not_published_on(&self, topic: &str) -> &Self {
-        self.expect_times(Some(topic), 0, |_| true)
+    pub fn assert_nothing_published_on(&self, topic: &str) -> &Self {
+        let count = self.published(Some(topic), |_| true);
+
+        assert!(
+            count == 0,
+            "Kafka published {count} messages on the [{topic}] topic unexpectedly."
+        );
+
+        self
     }
 
     /// Assert that no messages were published.
@@ -261,9 +286,22 @@ impl KafkaFake {
 }
 
 fn on(topic: Option<&str>) -> String {
-    topic.map(|topic| format!(" on [{topic}]")).unwrap_or_default()
+    topic
+        .map(|topic| format!(" on the [{topic}] topic"))
+        .unwrap_or_default()
 }
 
+/// Messages are compared without their id, which is generated for every message.
 fn same_message(message: &Message, expected: &Message) -> bool {
-    message.to_array() == expected.to_array()
+    without_id(message) == without_id(expected)
+}
+
+fn without_id(message: &Message) -> serde_json::Value {
+    let mut array = message.to_array();
+
+    if let Some(headers) = array.get_mut("headers").and_then(serde_json::Value::as_object_mut) {
+        headers.remove(message.message_id_key());
+    }
+
+    array
 }

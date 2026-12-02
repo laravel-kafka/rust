@@ -10,11 +10,10 @@ use serde_json::json;
 async fn published_messages_are_recorded() {
     let fake = kafka::fake();
 
-    kafka::publish()
-        .on_topic("orders")
-        .with_kafka_key("order-1")
+    kafka::publish("orders")
+        .with_key("order-1")
         .with_header("x-source", "checkout")
-        .with_body_key("id", 1)
+        .with_body(json!({"id": 1}))
         .send()
         .await
         .unwrap();
@@ -24,6 +23,9 @@ async fn published_messages_are_recorded() {
     fake.assert_published_on("orders");
     fake.assert_published_on_times("orders", 1);
     fake.assert_published_on_times("payments", 0);
+    fake.assert_nothing_published_on("payments");
+    fake.assert_not_published_where(|message| message.body()["id"] == 2);
+    fake.assert_not_published_message(&Message::new().with_key("order-2"));
     fake.assert_published_where(|message| message.key_str() == Some("order-1"));
     fake.assert_published_on_where("orders", |message| message.body()["id"] == 1);
     fake.assert_published_message(
@@ -41,27 +43,27 @@ async fn published_messages_are_recorded() {
 async fn nothing_is_published_until_a_message_is_sent() {
     let fake = kafka::fake();
 
-    let _builder = kafka::publish().on_topic("orders").with_body_key("id", 1);
+    let _pending = kafka::publish("orders").with_body(json!({"id": 1}));
 
     fake.assert_nothing_published();
 }
 
 #[tokio::test]
-#[should_panic(expected = "The expected message was not published on [payments].")]
+#[should_panic(expected = "The expected message was not published on the [payments] topic.")]
 async fn assert_published_on_fails_for_other_topics() {
     let fake = kafka::fake();
 
-    kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish("orders").send().await.unwrap();
 
     fake.assert_published_on("payments");
 }
 
 #[tokio::test]
-#[should_panic(expected = "Kafka published 1 matching messages instead of 2.")]
+#[should_panic(expected = "Kafka published 1 messages instead of 2.")]
 async fn assert_published_times_fails_with_the_php_message() {
     let fake = kafka::fake();
 
-    kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish("orders").send().await.unwrap();
 
     fake.assert_published_times(2);
 }
@@ -71,49 +73,85 @@ async fn assert_published_times_fails_with_the_php_message() {
 async fn assert_nothing_published_fails_when_messages_were_published() {
     let fake = kafka::fake();
 
-    kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish("orders").send().await.unwrap();
 
     fake.assert_nothing_published();
 }
 
 #[tokio::test]
-async fn producers_built_while_faked_publish_several_messages() {
+async fn the_producer_of_a_connection_is_faked() {
     let fake = kafka::fake();
-    let flushed = Arc::new(AtomicUsize::new(0));
-
-    let counter = flushed.clone();
-    let producer = kafka::publish()
-        .with_flush_callback(move |messages| {
-            counter.fetch_add(messages.len(), Ordering::SeqCst);
-        })
-        .build()
-        .await
-        .unwrap();
+    let producer = kafka::default_connection().producer().unwrap();
 
     for id in 0..3 {
         producer
-            .produce(Message::create("orders").with_body_key("id", id))
+            .produce(Message::create("orders").with_body(json!({"id": id})), None)
             .await
             .unwrap();
     }
+    producer.flush().await.unwrap();
 
     fake.assert_published_on_times("orders", 3);
-    assert_eq!(flushed.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
-async fn async_producers_are_faked() {
+async fn every_connection_is_faked() {
     let fake = kafka::fake();
 
-    kafka::async_publish()
-        .on_topic("orders")
-        .with_body_key("id", 1)
+    kafka::publish_sync("orders").send().await.unwrap();
+    kafka::connection("analytics")
+        .publish("page-views")
         .send()
         .await
         .unwrap();
     kafka::flush().await.unwrap();
 
-    fake.assert_published_on("orders");
+    fake.assert_published_on("orders").assert_published_on("page-views");
+}
+
+#[tokio::test]
+#[should_panic(expected = "The unexpected message was published.")]
+async fn assert_not_published_fails_when_a_matching_message_was_published() {
+    let fake = kafka::fake();
+
+    kafka::publish("orders").with_key("order-1").send().await.unwrap();
+
+    fake.assert_not_published_where(|message| message.key_str() == Some("order-1"));
+}
+
+#[tokio::test]
+async fn messages_are_compared_without_their_id() {
+    let fake = kafka::fake();
+    let message = Message::create("orders").with_body(json!({"id": 1}));
+
+    kafka::publish("orders")
+        .with_body(json!({"id": 1}))
+        .send()
+        .await
+        .unwrap();
+
+    fake.assert_published_message(&message);
+}
+
+#[tokio::test]
+async fn changes_are_applied_to_the_given_message() {
+    let fake = kafka::fake();
+    let message = Message::new().with_key("given").with_body(json!({"id": 1}));
+    let id = message.message_id().unwrap().to_owned();
+
+    kafka::publish("orders")
+        .with_header("x-source", "checkout")
+        .with_message(message)
+        .with_key("changed")
+        .send()
+        .await
+        .unwrap();
+
+    fake.assert_published_on_where("orders", |published| {
+        published.key_str() == Some("changed")
+            && published.header("x-source") == Some("checkout")
+            && published.message_id() == Some(id.as_str())
+    });
 }
 
 #[tokio::test]
@@ -322,10 +360,9 @@ async fn queued_handlers_run_in_the_background() {
 async fn builders_are_conditionable() {
     let fake = kafka::fake();
 
-    kafka::publish()
-        .on_topic("orders")
-        .when(true, |builder| builder.with_body_key("applied", true))
-        .unless(true, |builder| builder.with_body_key("skipped", true))
+    kafka::publish("orders")
+        .when(true, |pending| pending.with_body(json!({"applied": true})))
+        .unless(true, |pending| pending.with_body(json!({"skipped": true})))
         .send()
         .await
         .unwrap();
@@ -346,7 +383,7 @@ fn the_dlq_requires_a_subscribed_topic() {
 #[tokio::test]
 async fn the_fake_ends_when_its_handle_is_dropped() {
     let fake = kafka::fake();
-    kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish("orders").send().await.unwrap();
     fake.assert_published_on_times("orders", 1);
     drop(fake);
 
@@ -354,11 +391,11 @@ async fn the_fake_ends_when_its_handle_is_dropped() {
     fake.assert_nothing_published();
 
     let nested = kafka::fake();
-    kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish("orders").send().await.unwrap();
     nested.assert_published_times(1);
     drop(nested);
 
     // The enclosing fake is active again once the nested one is dropped.
-    kafka::publish().on_topic("orders").send().await.unwrap();
+    kafka::publish("orders").send().await.unwrap();
     fake.assert_published_times(1);
 }
