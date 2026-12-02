@@ -15,7 +15,7 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:${KAFKA_PORT:-9092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
@@ -44,6 +44,6 @@ Start it with:
 docker compose up -d
 ```
 
-The broker listens on `localhost:9092`, which is the default value of `KAFKA_BROKERS`, and creates topics the first time they are used. The schema registry, used by the [Avro serializers](/producing-messages/custom-serializers), listens on `http://localhost:8081`. Containers on the same network reach the broker at `kafka:29092`.
+The broker listens on `localhost:9092`, which is the default value of `KAFKA_BROKERS`, or on the port set in `KAFKA_PORT`, and creates topics the first time they are used. The schema registry, used by the [Avro serializers](/producing-messages/custom-serializers), listens on `http://localhost:8081`. Containers on the same network reach the broker at `kafka:29092`.
 
 If you want a full Confluent Platform stack, with Control Center, ksqlDB and Kafka Connect, use the `docker-compose.yml` file of the [PHP package documentation](https://github.com/mateusjunges/laravel-kafka/blob/master/docs/example-docker-compose.md) instead. The package connects to it the same way.
