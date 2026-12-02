@@ -25,10 +25,20 @@ impl Orders {
 
 /// The application, with Kafka's provider discovering the consumers of the test crate.
 pub fn configure() -> ApplicationBuilder {
+    configure_with(provider())
+}
+
+/// Kafka's provider, discovering the consumers of the test crate.
+pub fn provider() -> KafkaServiceProvider {
+    KafkaServiceProvider::new().discover(env!("CARGO_CRATE_NAME"))
+}
+
+/// The application, with the given Kafka provider.
+pub fn configure_with(provider: KafkaServiceProvider) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new().discover(env!("CARGO_CRATE_NAME")));
+            providers.add(provider);
         })
         .with_services(|services| {
             services.instance(Orders::default());

@@ -22,12 +22,12 @@ use laravel_kafka::rdkafka::producer::DefaultProducerContext;
 use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore};
 use laravel_kafka::serializers::MessageDeserializer;
 use laravel_kafka::{
-    self as kafka, CacheRestartSignalStore, Conditionable, ConnectionConfig, Consumer, ConsumerMessage,
-    ConsumerOptions, ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider, Message, StopReason,
-    consumer,
+    self as kafka, CacheRestartSignalStore, Conditionable, ConnectionConfig, Consumer, ConsumerBuilder,
+    ConsumerMessage, ConsumerOptions, ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider,
+    Message, Middleware, Next, StopReason, consumer,
 };
 
-#[consumer(topics = ["orders"], group_id = "orders", retries = 2, backoff = 0.seconds())]
+#[consumer(topics = ["orders"], group = "orders", retries = 2, backoff = 0.seconds())]
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(&message);
     Ok(())
@@ -110,7 +110,7 @@ async fn consumers_are_discovered_with_their_options(app: Application) {
 
     let store_order = registry.get("store_order").expect("store_order is discovered");
     assert_eq!(store_order.options().subscribed_topics(), ["orders"]);
-    assert_eq!(store_order.options().consumer_group_id(), Some("orders"));
+    assert_eq!(store_order.options().consumer_group(), Some("orders"));
     assert!(store_order.path().ends_with("store_order"), "{}", store_order.path());
 
     let payments = registry.get("payments").expect("the payments consumer is discovered");
@@ -122,9 +122,7 @@ async fn the_consume_command_runs_a_discovered_consumer(app: Application) {
     let kafka = kafka::fake();
     kafka.should_receive_messages([order(1), order(2)]);
 
-    app.command("kafka:consume --consumer=store_order")
-        .await
-        .assert_successful();
+    app.command("kafka:consume store_order").await.assert_successful();
 
     assert_eq!(app.resolve::<Orders>().await.ids(), vec![1, 2]);
 }
@@ -157,7 +155,7 @@ async fn the_consumers_command_lists_the_consumers(app: Application) {
         .assert_successful()
         .assert_output_contains("store_order")
         .assert_output_contains("payments")
-        .assert_output_contains("(orders)");
+        .assert_output_contains("connection: default, group: orders, topics: orders");
 }
 
 async fn other_store_order(_message: ConsumerMessage) {}
@@ -197,9 +195,7 @@ async fn fakes_belong_to_the_application(app: Application) {
     kafka.assert_published_on_times("orders", 1);
 
     // Commands of the same application share the fake.
-    app.command("kafka:consume --consumer=store_order")
-        .await
-        .assert_successful();
+    app.command("kafka:consume store_order").await.assert_successful();
 
     // Another application has fakes of its own.
     let other = common::create();
@@ -376,21 +372,13 @@ async fn each_message_gets_a_fresh_context_with_the_application(app: Application
 }
 
 #[laravel::test(app = common::create)]
-async fn the_consume_command_requires_a_registered_consumer_and_topics(app: Application) {
-    app.command("kafka:consume --topics=orders")
-        .await
-        .assert_exit_code(1)
-        .assert_error_output_contains("The [--consumer] option is required.");
+async fn the_consume_command_requires_a_registered_consumer(app: Application) {
+    app.command("kafka:consume").await.assert_exit_code(2);
 
-    app.command("kafka:consume --topics=orders --consumer=refunds")
+    app.command("kafka:consume refunds")
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("The consumer [refunds] is not registered.");
-
-    app.command("kafka:consume --consumer=store_order --deserializer=avro")
-        .await
-        .assert_exit_code(1)
-        .assert_error_output_contains("The deserializer [avro] is not registered.");
 }
 
 #[laravel::test]
@@ -401,10 +389,10 @@ async fn the_consume_command_requires_topics_when_the_consumer_declares_none() {
         })
         .create();
 
-    app.command("kafka:consume --consumer=refunds")
+    app.command("kafka:consume refunds")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains("The [--topics] option is required.");
+        .assert_error_output_contains("The consumer [refunds] has no topics.");
 }
 
 #[laravel::test(app = common::create)]
@@ -464,7 +452,11 @@ impl Cluster {
     }
 
     fn application(&self) -> Application {
-        common::configure()
+        self.configure(common::provider()).create()
+    }
+
+    fn configure(&self, provider: KafkaServiceProvider) -> laravel::foundation::ApplicationBuilder {
+        common::configure_with(provider)
             .with_envs([
                 ("KAFKA_BROKERS", self.cluster.bootstrap_servers()),
                 ("KAFKA_OFFSET_RESET", "earliest".to_owned()),
@@ -474,7 +466,6 @@ impl Cluster {
             .with_services(|services| {
                 services.instance_as(Arc::new(MarkingDeserializer) as Arc<dyn MessageDeserializer>);
             })
-            .create()
     }
 }
 
@@ -535,15 +526,19 @@ async fn the_application_replaces_the_services_kafka_uses() {
 async fn the_consume_command_stops_on_a_shutdown_signal() {
     let cluster = Cluster::new();
     let topic = cluster.topic();
-    let app = cluster.application();
+    let app = cluster
+        .configure(common::provider().consumer(
+            "signals",
+            store_order,
+            ConsumerOptions::new().topics([topic]).group("signals"),
+        ))
+        .create();
 
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        app.command(&format!(
-            "kafka:consume --consumer=store_order --topics={topic} --groupId=signals"
-        ))
-        .sends_signal(Signal::Interrupt)
-        .into_future(),
+        app.command("kafka:consume signals")
+            .sends_signal(Signal::Interrupt)
+            .into_future(),
     )
     .await
     .expect("the consumer did not stop on the signal");
@@ -610,9 +605,7 @@ async fn queued_consumers_push_each_message_to_the_queue(app: Application) {
         ConsumerMessage::new("receipts").with_body(json!({ "id": 2 })),
     ]);
 
-    app.command("kafka:consume --consumer=send_receipt")
-        .await
-        .assert_successful();
+    app.command("kafka:consume send_receipt").await.assert_successful();
 
     queue
         .assert_pushed_times::<HandleMessage>(2)
@@ -798,4 +791,169 @@ async fn restart_signals_are_stored_for_every_consumer_or_by_name() {
         .await
         .unwrap();
     assert_eq!(named, Some(200));
+}
+
+static CONFIGURED_MIDDLEWARE: AtomicUsize = AtomicUsize::new(0);
+
+/// A consumer struct using every hook: `handle`, `failed` returning `()`, and `configure`.
+pub struct TrackOrders;
+
+#[consumer(
+    name = "tracked_orders",
+    topics = ["orders"],
+    connection = "analytics",
+    group = "tracking",
+    dlq = "orders-tracking-dlq",
+    skip_failed_messages
+)]
+impl TrackOrders {
+    async fn handle(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
+        orders.store(&message);
+        Ok(())
+    }
+
+    async fn failed(_message: &ConsumerMessage, _error: &HandlerError) {}
+
+    fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
+        builder
+            .with_manual_commit()
+            .with_middleware(|message: ConsumerMessage, next: Next| async move {
+                CONFIGURED_MIDDLEWARE.fetch_add(1, Ordering::SeqCst);
+                next.run(message).await
+            })
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn consumer_for_builds_a_registered_consumer_with_its_options(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2)]);
+    let calls = CONFIGURED_MIDDLEWARE.load(Ordering::SeqCst);
+
+    let consumer = kafka::consumer_for("tracked_orders").unwrap().build().unwrap();
+
+    assert_eq!(consumer.name(), "tracked_orders");
+    assert_eq!(consumer.connection_name(), "analytics");
+    assert_eq!(consumer.group_id(), Some("tracking"));
+    assert_eq!(consumer.topics(), ["orders"]);
+    assert_eq!(consumer.config().dlq(), Some("orders-tracking-dlq"));
+    assert!(!consumer.config().is_auto_commit(), "configure enabled manual commits");
+
+    consumer.consume().await.unwrap();
+
+    assert_eq!(app.resolve::<Orders>().await.ids(), vec![1, 2]);
+    assert_eq!(CONFIGURED_MIDDLEWARE.load(Ordering::SeqCst), calls + 2);
+}
+
+#[laravel::test(app = common::create)]
+async fn consumer_for_fails_for_a_consumer_that_is_not_registered() {
+    let error = kafka::consumer_for("refunds").err().expect("refunds is not registered");
+
+    assert_eq!(error.to_string(), "The consumer [refunds] is not registered.");
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_stops_after_the_given_number_of_messages(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2), order(3)]);
+
+    app.command("kafka:consume store_order --max-messages=2")
+        .await
+        .assert_successful();
+
+    assert_eq!(app.resolve::<Orders>().await.ids(), vec![1, 2]);
+}
+
+static GLOBAL_MIDDLEWARE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Records the topic of every message it lets through, before the consumer's own middlewares.
+struct RecordTopics;
+
+#[async_trait]
+impl Middleware for RecordTopics {
+    async fn handle(&self, message: ConsumerMessage, next: Next) -> laravel_kafka::HandlerResult {
+        GLOBAL_MIDDLEWARE
+            .lock()
+            .unwrap()
+            .push(format!("global:{}", message.topic_name()));
+
+        next.run(message).await
+    }
+}
+
+fn with_global_middleware() -> Application {
+    common::configure_with(
+        common::provider()
+            .consumer_middleware(RecordTopics)
+            .configure_consumers_using(|builder| builder.with_option("fetch.min.bytes", 1)),
+    )
+    .create()
+}
+
+#[laravel::test(app = with_global_middleware)]
+async fn global_middlewares_and_configuration_apply_to_every_consumer(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([ConsumerMessage::new("audits").with_body(json!({ "id": 1 }))]);
+
+    kafka::consumer(["audits"])
+        .with_middleware(|message: ConsumerMessage, next: Next| async move {
+            GLOBAL_MIDDLEWARE.lock().unwrap().push("own:audits".to_owned());
+            next.run(message).await
+        })
+        .with_handler(|_message: ConsumerMessage| async {})
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let consumer = kafka::consumer_for("store_order").unwrap().build().unwrap();
+    assert_eq!(
+        consumer
+            .config()
+            .consumer_options()
+            .get("fetch.min.bytes")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(7)]);
+    app.command("kafka:consume store_order").await.assert_successful();
+
+    let recorded = GLOBAL_MIDDLEWARE.lock().unwrap().clone();
+    assert_eq!(recorded, ["global:audits", "own:audits", "global:orders"]);
+}
+
+#[laravel::test(app = common::create)]
+async fn the_restart_command_restarts_the_named_consumers(app: Application) {
+    app.command("kafka:restart-consumers store_order payments")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Kafka consumers restart signal sent to: store_order, payments.");
+
+    assert!(CacheRestartSignalStore.last_restart(Some("store_order")).await.unwrap() > 0);
+    assert!(CacheRestartSignalStore.last_restart(Some("payments")).await.unwrap() > 0);
+    assert_eq!(CacheRestartSignalStore.last_restart(None).await.unwrap(), 0);
+}
+
+static RECEIPT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+#[consumer(topics = ["invoices"], queued, retries = 3, backoff = [1.seconds(), 5.seconds()])]
+pub async fn send_invoice(_message: ConsumerMessage) -> laravel::Result<()> {
+    RECEIPT_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    Err(HandlerError::msg("The invoice could not be sent").into())
+}
+
+#[laravel::test(app = common::create)]
+async fn queued_consumers_wait_the_backoff_of_each_retry(app: Application) {
+    let failing = || HandleMessage {
+        consumer: "send_invoice".into(),
+        message: ConsumerMessage::new("invoices").with_body(json!({ "id": 1 })),
+    };
+
+    app.job(failing()).attempt(1).await.assert_released_after(1.seconds());
+    app.job(failing()).attempt(2).await.assert_released_after(5.seconds());
+    app.job(failing()).attempt(3).await.assert_released_after(5.seconds());
+    app.job(failing()).attempt(4).await.assert_failed();
 }

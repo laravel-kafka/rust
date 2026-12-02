@@ -281,6 +281,7 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
     };
 
     let topic = unique("orders");
+    let group = unique("group");
     let app = laravel::Application::configure()
         .replace_env(laravel::config::Env::from_iter([
             ("KAFKA_BROKERS", brokers),
@@ -288,11 +289,15 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
             ("KAFKA_CONSUMER_DEFAULT_TIMEOUT", "1000".to_owned()),
         ]))
         .with_providers(|providers| {
-            providers.add(laravel_kafka::KafkaServiceProvider::new().consumer(
-                "orders",
-                store_order,
-                laravel_kafka::ConsumerOptions::new(),
-            ));
+            providers.add(
+                laravel_kafka::KafkaServiceProvider::new().consumer(
+                    "orders",
+                    store_order,
+                    laravel_kafka::ConsumerOptions::new()
+                        .topics([topic.clone()])
+                        .group(group),
+                ),
+            );
         })
         .with_services(|services| {
             services.instance(Orders::default());
@@ -310,12 +315,9 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
     })
     .await;
 
-    app.command(&format!(
-        "kafka:consume --topics={topic} --consumer=orders --groupId={} --maxMessage=2 --maxTime=60",
-        unique("group")
-    ))
-    .await
-    .assert_successful();
+    app.command("kafka:consume orders --max-messages=2 --max-time=60")
+        .await
+        .assert_successful();
 
     assert_eq!(*app.resolve::<Orders>().await.0.lock().unwrap(), vec![1, 2]);
 }

@@ -2,8 +2,8 @@
 //!
 //! ```shell
 //! cargo run --example app -- orders:publish 42
-//! cargo run --example app -- kafka:consume --consumer=store_order
-//! cargo run --example app -- kafka:restart-consumers
+//! cargo run --example app -- kafka:consume store_order
+//! cargo run --example app -- kafka:restart-consumers store_order
 //! ```
 
 use std::process::ExitCode;
@@ -21,7 +21,7 @@ impl Orders {
     }
 }
 
-#[consumer(topics = ["orders"], group_id = "orders", dlq)]
+#[consumer(topics = ["orders"], group = "orders", dlq, retries = 3, backoff = [1.seconds(), 5.seconds()])]
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     let id = message.body()["id"].as_u64().unwrap_or_default();
 
