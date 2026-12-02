@@ -3,10 +3,11 @@
 use std::sync::RwLock;
 
 use crate::config::KafkaConfig;
+use crate::connection::Connection;
 use crate::consumer::ConsumerBuilder;
 use crate::error::Result;
 use crate::factory::Factory;
-use crate::producer::ProducerBuilder;
+use crate::producer::PendingMessage;
 use crate::provider::Runtime;
 
 static GLOBAL: RwLock<Option<Factory>> = RwLock::new(None);
@@ -53,37 +54,80 @@ pub fn config() -> KafkaConfig {
     factory().config().clone()
 }
 
-/// Start building a message to publish on the default brokers.
+/// The header holding the message id: the one configured in the current application, or in
+/// the global factory, or the default one.
+pub(crate) fn message_id_key() -> String {
+    if let Some(Some(key)) =
+        Runtime::with_current(|_, config| config.get::<KafkaConfig>().map(|kafka| kafka.message_id_key.clone()))
+    {
+        return key;
+    }
+
+    if let Some(factory) = GLOBAL.read().expect("the factory lock is poisoned").as_ref() {
+        return factory.config().message_id_key.clone();
+    }
+
+    crate::config::DEFAULT_MESSAGE_ID_KEY.to_owned()
+}
+
+/// The connection with the given name.
 ///
 /// ```no_run
 /// use laravel_kafka as kafka;
 ///
 /// # async fn example() -> laravel_kafka::Result<()> {
-/// kafka::publish()
-///     .on_topic("orders")
-///     .with_kafka_key("order-1")
-///     .with_body_key("id", 1)
+/// kafka::connection("analytics").publish("page-views").with_body("/").send().await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Panics
+///
+/// Panics when the connection is not configured, unless Kafka is faked.
+#[track_caller]
+pub fn connection(name: &str) -> Connection {
+    factory().connection(name)
+}
+
+/// The default connection, named by `KAFKA_CONNECTION`.
+#[track_caller]
+pub fn default_connection() -> Connection {
+    factory().default_connection()
+}
+
+/// Start a message published on the given topic of the default connection.
+///
+/// The message is queued on the producer of the connection when sent, and delivered in the
+/// background. Queued messages are flushed by [`flush`], after each queued job, before a
+/// consumer stores or commits an offset, and when the application shuts down. Use
+/// [`publish_sync`] to wait for the delivery of each message.
+///
+/// ```no_run
+/// use laravel_kafka as kafka;
+/// use serde_json::json;
+///
+/// # async fn example() -> laravel_kafka::Result<()> {
+/// kafka::publish("orders")
+///     .with_key("order-1")
+///     .with_body(json!({"id": 1}))
 ///     .send()
 ///     .await?;
 /// # Ok(())
 /// # }
 /// ```
-pub fn publish() -> ProducerBuilder {
-    factory().publish()
+#[track_caller]
+pub fn publish(topic: impl Into<String>) -> PendingMessage {
+    factory().publish(topic)
 }
 
-/// Start building a message to publish on the given brokers.
-pub fn publish_on(brokers: impl Into<String>) -> ProducerBuilder {
-    factory().publish_on(brokers)
+/// Start a message published on the given topic of the default connection, flushed as soon as
+/// it is sent.
+#[track_caller]
+pub fn publish_sync(topic: impl Into<String>) -> PendingMessage {
+    factory().publish_sync(topic)
 }
 
-/// Start building a message to publish with the shared async producer, which batches
-/// messages and doesn't wait for their delivery. Call [`flush`] before the process exits.
-pub fn async_publish() -> ProducerBuilder {
-    factory().async_publish()
-}
-
-/// Start building a consumer for the given topics.
+/// Start building a consumer of the given topics, using the default connection.
 ///
 /// ```no_run
 /// use laravel_kafka::{self as kafka, ConsumerMessage};
@@ -102,6 +146,7 @@ pub fn async_publish() -> ProducerBuilder {
 /// # Ok(())
 /// # }
 /// ```
+#[track_caller]
 pub fn consumer<I, S>(topics: I) -> ConsumerBuilder
 where
     I: IntoIterator<Item = S>,
@@ -111,11 +156,12 @@ where
 }
 
 /// Start building a consumer without topics. Use `subscribe` or `assign_partitions` to add them.
+#[track_caller]
 pub fn create_consumer() -> ConsumerBuilder {
     factory().create_consumer()
 }
 
-/// Wait for the delivery of the messages sent with the async producer.
+/// Wait until every message published through every connection is delivered.
 pub async fn flush() -> Result<()> {
     factory().flush().await
 }

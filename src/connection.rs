@@ -1,0 +1,426 @@
+//! Connections to Kafka clusters.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rdkafka::consumer::{BaseConsumer, Consumer as _};
+use rdkafka::topic_partition_list::{Offset as RdOffset, TopicPartitionList};
+
+use crate::config::{ConnectionConfig, Options, client_config};
+use crate::consumer::ConsumerBuilder;
+use crate::context::{ConfigCallbacks, DeliveryReport, KafkaContext};
+use crate::error::{Error, Result};
+use crate::factory::Services;
+use crate::producer::{PendingMessage, Producer, ProducerBackend, run_blocking};
+use crate::testing;
+
+/// How long transactions wait for Kafka, like the PHP package.
+const TRANSACTION_TIMEOUT: Duration = Duration::from_millis(1000);
+
+struct Inner {
+    name: String,
+    config: ConnectionConfig,
+    services: Arc<Services>,
+    callbacks: Mutex<ConfigCallbacks>,
+    producer: Mutex<Option<Producer>>,
+}
+
+/// A connection to a Kafka cluster, configured by a [`ConnectionConfig`]. Get one with
+/// [`crate::connection()`], or [`crate::default_connection()`].
+///
+/// Every connection has a single producer, created on first use and shared by every message
+/// published through it. Connections are cheap to clone, and every clone shares the producer.
+///
+/// ```no_run
+/// use laravel_kafka as kafka;
+///
+/// # async fn run() -> laravel_kafka::Result<()> {
+/// kafka::connection("analytics")
+///     .publish("page-views")
+///     .with_body(serde_json::json!({"path": "/"}))
+///     .send()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Connection {
+    inner: Arc<Inner>,
+}
+
+/// How far behind a consumer group is on a partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionLag {
+    pub topic: String,
+    pub partition: i32,
+    /// The offset of the next message the group consumes, or `None` when the group never
+    /// committed an offset for the partition.
+    pub committed_offset: Option<i64>,
+    /// The offset of the first message available in the partition.
+    pub low_watermark: i64,
+    /// The offset the next message published to the partition gets.
+    pub high_watermark: i64,
+    /// How many messages the group has not consumed yet, or `None` when it never committed an
+    /// offset for the partition.
+    pub lag: Option<i64>,
+}
+
+impl Connection {
+    pub(crate) fn new(name: &str, config: ConnectionConfig, services: Arc<Services>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                name: name.to_owned(),
+                config,
+                services,
+                callbacks: Mutex::new(ConfigCallbacks::default()),
+                producer: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// The name of the connection.
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// The configuration of the connection.
+    pub fn config(&self) -> &ConnectionConfig {
+        &self.inner.config
+    }
+
+    pub(crate) fn services(&self) -> &Arc<Services> {
+        &self.inner.services
+    }
+
+    pub(crate) fn callbacks(&self) -> ConfigCallbacks {
+        self.inner
+            .callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Start a message that is queued on the producer of this connection when sent. Queued
+    /// messages are flushed by [`crate::flush()`], after each queued job, before a consumer stores
+    /// or commits an offset, and when the application shuts down.
+    pub fn publish(&self, topic: impl Into<String>) -> PendingMessage {
+        PendingMessage::new(self.clone(), Some(topic.into()), false)
+    }
+
+    /// Start a message that is flushed as soon as it is sent.
+    pub fn publish_sync(&self, topic: impl Into<String>) -> PendingMessage {
+        PendingMessage::new(self.clone(), Some(topic.into()), true)
+    }
+
+    /// Start building a consumer of the given topics, using this connection.
+    pub fn consumer<I, S>(&self, topics: I) -> ConsumerBuilder
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        ConsumerBuilder::new(self, topics, testing::current_fake())
+    }
+
+    /// The producer of this connection. While Kafka is faked, a producer recording the
+    /// messages in the fake.
+    pub fn producer(&self) -> Result<Producer> {
+        let settings = &self.inner.config.producer;
+        let serializer = settings
+            .serializer
+            .clone()
+            .unwrap_or_else(|| self.inner.services.serializer.clone());
+
+        if let Some(fake) = testing::current_fake() {
+            return Ok(Producer::new(
+                &self.inner.name,
+                ProducerBackend::Fake(fake),
+                serializer,
+                settings,
+                None,
+            ));
+        }
+
+        let mut producer = self.inner.producer.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(producer) = producer.as_ref() {
+            return Ok(producer.clone());
+        }
+
+        let callbacks = self.callbacks();
+        let kafka = client_config(&self.inner.config.producer_client_options())
+            .create_with_context(KafkaContext::new(callbacks.clone()))?;
+        let created = Producer::new(
+            &self.inner.name,
+            ProducerBackend::Kafka(kafka),
+            serializer,
+            settings,
+            callbacks.delivery_report,
+        );
+
+        *producer = Some(created.clone());
+
+        Ok(created)
+    }
+
+    /// Wait until every message queued on this connection is delivered.
+    pub async fn flush(&self) -> Result<()> {
+        let producer = self
+            .inner
+            .producer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+
+        match producer {
+            Some(producer) => producer.flush().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Run the callback in a transaction, so the messages it publishes through this connection
+    /// are delivered all together, or not at all.
+    ///
+    /// Retriable commit errors are retried, and when Kafka requires the transaction to be
+    /// aborted, it is aborted and the callback runs again, up to the given number of attempts.
+    /// When the callback fails, the transaction is aborted. The producer options of the
+    /// connection must set a `transactional.id`.
+    ///
+    /// ```no_run
+    /// use laravel_kafka as kafka;
+    ///
+    /// # async fn run() -> laravel_kafka::Result<()> {
+    /// kafka::connection("payments")
+    ///     .transaction(3, async |connection| {
+    ///         connection.publish("ledger").with_body("debit").send().await?;
+    ///         connection.publish("ledger").with_body("credit").send().await?;
+    ///
+    ///         Ok::<_, laravel_kafka::Error>(())
+    ///     })
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn transaction<T, E, F, Fut>(&self, attempts: u32, callback: F) -> std::result::Result<T, E>
+    where
+        F: Fn(Connection) -> Fut,
+        Fut: Future<Output = std::result::Result<T, E>>,
+        E: From<Error>,
+    {
+        let config = &self.inner.config;
+
+        if !config.options.contains_key("transactional.id") && !config.producer.options.contains_key("transactional.id")
+        {
+            return Err(Error::InvalidArgument(format!(
+                "Transactions require a [transactional.id] in the producer options of the [{}] Kafka connection.",
+                self.name()
+            ))
+            .into());
+        }
+
+        let producer = self.producer()?;
+        let attempts = attempts.max(1);
+
+        for attempt in 1.. {
+            producer.begin_transaction(TRANSACTION_TIMEOUT).await?;
+
+            let result = match callback(self.clone()).await {
+                Ok(result) => result,
+                Err(error) => {
+                    Self::abort(&producer).await;
+                    return Err(error);
+                }
+            };
+
+            let mut commit = producer.commit_transaction(TRANSACTION_TIMEOUT).await;
+
+            for _ in 1..attempts {
+                match commit {
+                    Err(Error::TransactionShouldBeRetried(_)) => {
+                        commit = producer.commit_transaction(TRANSACTION_TIMEOUT).await;
+                    }
+                    _ => break,
+                }
+            }
+
+            match commit {
+                Ok(()) => {
+                    // The commit delivered the messages, which settles the pending deliveries.
+                    producer.flush().await?;
+                    return Ok(result);
+                }
+                Err(error @ Error::TransactionFatal(_)) => return Err(error.into()),
+                Err(error @ Error::TransactionShouldBeAborted(_)) if attempt < attempts => {
+                    tracing::warn!(target: "laravel_kafka", connection = self.name(), %error, "Retrying an aborted Kafka transaction");
+                    Self::abort(&producer).await;
+                }
+                Err(error) => {
+                    Self::abort(&producer).await;
+                    return Err(error.into());
+                }
+            }
+        }
+
+        unreachable!("the transaction loop returns")
+    }
+
+    /// Abort the transaction, reporting a failure to do so instead of hiding the error that caused it.
+    async fn abort(producer: &Producer) {
+        if let Err(error) = producer.abort_transaction(TRANSACTION_TIMEOUT).await {
+            crate::support::report(&error);
+        }
+    }
+
+    /// How far behind a consumer group is on the given topics, for each of their partitions,
+    /// comparing the offsets committed by the group with the offsets the next messages
+    /// published to each partition get. The consumer group is not joined, so its consumers are
+    /// not rebalanced.
+    pub async fn lag<I, S>(
+        &self,
+        group_id: impl Into<String>,
+        topics: I,
+        timeout: Duration,
+    ) -> Result<Vec<PartitionLag>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut options: Options = self.inner.config.client_options();
+        options.extend(self.inner.config.consumer.options.clone());
+        options.insert("group.id".into(), group_id.into());
+        options.insert("enable.auto.commit".into(), "false".into());
+        options.retain(|key, _| !crate::config::PRODUCER_ONLY_CONFIG_OPTIONS.contains(&key.as_str()));
+
+        let topics: Vec<String> = topics.into_iter().map(Into::into).collect();
+
+        let lag = run_blocking(move || {
+            let consumer: BaseConsumer = client_config(&options).create()?;
+            let mut partitions = Vec::new();
+
+            for topic in &topics {
+                let metadata = consumer.fetch_metadata(Some(topic), timeout)?;
+
+                for topic_metadata in metadata.topics() {
+                    for partition in topic_metadata.partitions() {
+                        partitions.push((topic.clone(), partition.id()));
+                    }
+                }
+            }
+
+            partitions.sort();
+
+            if partitions.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut list = TopicPartitionList::new();
+            for (topic, partition) in &partitions {
+                list.add_partition(topic, *partition);
+            }
+
+            let committed = consumer.committed_offsets(list, timeout)?;
+            let mut lag = Vec::new();
+
+            for (topic, partition) in partitions {
+                let (low, high) = consumer.fetch_watermarks(&topic, partition, timeout)?;
+                let committed_offset =
+                    committed
+                        .find_partition(&topic, partition)
+                        .and_then(|element| match element.offset() {
+                            RdOffset::Offset(offset) if offset >= 0 => Some(offset),
+                            _ => None,
+                        });
+
+                lag.push(PartitionLag {
+                    topic,
+                    partition,
+                    committed_offset,
+                    low_watermark: low,
+                    high_watermark: high,
+                    lag: committed_offset.map(|committed| (high - committed).max(0)),
+                });
+            }
+
+            Ok(lag)
+        })
+        .await?;
+
+        Ok(lag)
+    }
+
+    /// Set a callback for the delivery report of each message published through this connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the producer of the connection is already created, because librdkafka can't
+    /// change its configuration afterwards. Register callbacks before publishing, such as in the
+    /// `boot` method of a service provider.
+    #[track_caller]
+    pub fn on_delivery_report<F>(&self, callback: F) -> &Self
+    where
+        F: Fn(&DeliveryReport) + Send + Sync + 'static,
+    {
+        self.set_callback(|callbacks| callbacks.delivery_report = Some(Arc::new(callback)))
+    }
+
+    /// Set a callback for the errors reported by librdkafka, for the producer and the consumers
+    /// of this connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the producer of the connection is already created.
+    #[track_caller]
+    pub fn on_error<F>(&self, callback: F) -> &Self
+    where
+        F: Fn(&rdkafka::error::KafkaError, &str) + Send + Sync + 'static,
+    {
+        self.set_callback(|callbacks| callbacks.error = Some(Arc::new(callback)))
+    }
+
+    /// Set a callback for the log messages of librdkafka, which replaces the default tracing logs.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the producer of the connection is already created.
+    #[track_caller]
+    pub fn on_log<F>(&self, callback: F) -> &Self
+    where
+        F: Fn(rdkafka::config::RDKafkaLogLevel, &str, &str) + Send + Sync + 'static,
+    {
+        self.set_callback(|callbacks| callbacks.log = Some(Arc::new(callback)))
+    }
+
+    /// Set a callback for the statistics emitted by librdkafka every `statistics.interval.ms`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the producer of the connection is already created.
+    #[track_caller]
+    pub fn on_statistics<F>(&self, callback: F) -> &Self
+    where
+        F: Fn(&rdkafka::Statistics) + Send + Sync + 'static,
+    {
+        self.set_callback(|callbacks| callbacks.stats = Some(Arc::new(callback)))
+    }
+
+    #[track_caller]
+    fn set_callback(&self, set: impl FnOnce(&mut ConfigCallbacks)) -> &Self {
+        if self
+            .inner
+            .producer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            panic!(
+                "Configuration callbacks must be registered on the [{}] Kafka connection before its producer is created, \
+                 when the first message is published. Register them in the boot method of a service provider.",
+                self.name()
+            );
+        }
+
+        set(&mut self.inner.callbacks.lock().unwrap_or_else(PoisonError::into_inner));
+
+        self
+    }
+}

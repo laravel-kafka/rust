@@ -1,14 +1,15 @@
 //! The factory behind the crate's functions, such as [`crate::publish()`], and the services it uses.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::Mutex;
+use indexmap::IndexMap;
 
-use crate::config::KafkaConfig;
+use crate::config::{ConnectionConfig, KafkaConfig};
+use crate::connection::Connection;
 use crate::consumer::{ConsumerBuilder, QueueAdapter, TokioQueue};
 use crate::error::Result;
 use crate::logger::{Logger, TracingLogger};
-use crate::producer::{Producer, ProducerBuilder};
+use crate::producer::PendingMessage;
 use crate::restart::{FileRestartSignalStore, RestartSignalStore};
 use crate::serializers::{JsonDeserializer, JsonSerializer, MessageDeserializer, MessageSerializer};
 use crate::testing;
@@ -52,25 +53,22 @@ impl Services {
 /// use laravel_kafka::{Factory, KafkaConfig};
 /// use laravel_kafka::serializers::RawSerializer;
 ///
-/// let factory = Factory::new(KafkaConfig {
-///     brokers: "kafka:9092".into(),
-///     ..KafkaConfig::default()
-/// })
-/// .with_serializer(RawSerializer);
+/// let mut config = KafkaConfig::default();
+/// config.connection_mut("default").brokers = "kafka:9092".into();
 ///
-/// laravel_kafka::swap(factory);
+/// laravel_kafka::swap(Factory::new(config).with_serializer(RawSerializer));
 /// ```
 #[derive(Clone)]
 pub struct Factory {
     services: Arc<Services>,
-    async_producer: Arc<Mutex<Option<Producer>>>,
+    connections: Arc<Mutex<IndexMap<String, Connection>>>,
 }
 
 impl Factory {
     pub fn new(config: KafkaConfig) -> Self {
         Self {
             services: Arc::new(Services::new(config)),
-            async_producer: Arc::new(Mutex::new(None)),
+            connections: Arc::default(),
         }
     }
 
@@ -81,6 +79,8 @@ impl Factory {
 
     fn map_services(mut self, callback: impl FnOnce(&mut Services)) -> Self {
         callback(Arc::make_mut(&mut self.services));
+        // Connections created before use the previous services, so they are created again.
+        self.connections = Arc::default();
         self
     }
 
@@ -147,64 +147,91 @@ impl Factory {
         self.services.restart.clone()
     }
 
-    /// Start building a message to publish on the default brokers.
-    pub fn publish(&self) -> ProducerBuilder {
-        self.publish_on(self.services.config.brokers.clone())
+    /// The name of the default connection.
+    pub fn default_connection_name(&self) -> &str {
+        &self.services.config.default
     }
 
-    /// Start building a message to publish on the given brokers.
-    pub fn publish_on(&self, brokers: impl Into<String>) -> ProducerBuilder {
-        ProducerBuilder::new(self.services.clone(), brokers.into(), None, testing::current_fake())
-    }
-
-    /// Start building a message to publish with the async producer.
+    /// The connection with the given name. Connections are created on first use, and then shared.
     ///
-    /// The async producer is created once per factory and reused, so messages are batched by
-    /// librdkafka. Sending a message does not wait for its delivery. Call [`Factory::flush`]
-    /// before your application exits, or let the producer flush when it is dropped.
-    pub fn async_publish(&self) -> ProducerBuilder {
-        ProducerBuilder::new(
-            self.services.clone(),
-            self.services.config.brokers.clone(),
-            Some(self.async_producer.clone()),
-            testing::current_fake(),
-        )
+    /// # Panics
+    ///
+    /// Panics when the connection is not configured, unless Kafka is faked: fakes accept
+    /// connections that are not configured, so tests don't need a Kafka configuration.
+    #[track_caller]
+    pub fn connection(&self, name: &str) -> Connection {
+        let mut connections = self.connections.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(connection) = connections.get(name) {
+            return connection.clone();
+        }
+
+        let config = match self.services.config.connection(name) {
+            Some(config) => config.clone(),
+            None if testing::current_fake().is_some() => ConnectionConfig::new("localhost:9092"),
+            None => panic!("The Kafka connection [{name}] is not configured."),
+        };
+
+        let connection = Connection::new(name, config, self.services.clone());
+        connections.insert(name.to_owned(), connection.clone());
+
+        connection
     }
 
-    /// An alias of [`Factory::async_publish`].
-    pub fn publish_async(&self) -> ProducerBuilder {
-        self.async_publish()
+    /// The default connection.
+    #[track_caller]
+    pub fn default_connection(&self) -> Connection {
+        self.connection(&self.services.config.default.clone())
     }
 
-    /// Start building a consumer for the given topics.
+    /// Start a message published on the given topic of the default connection, queued on its
+    /// producer when sent.
+    #[track_caller]
+    pub fn publish(&self, topic: impl Into<String>) -> PendingMessage {
+        self.default_connection().publish(topic)
+    }
+
+    /// Start a message published on the given topic of the default connection, flushed as soon
+    /// as it is sent.
+    #[track_caller]
+    pub fn publish_sync(&self, topic: impl Into<String>) -> PendingMessage {
+        self.default_connection().publish_sync(topic)
+    }
+
+    /// Start building a consumer of the given topics, using the default connection.
+    #[track_caller]
     pub fn consumer<I, S>(&self, topics: I) -> ConsumerBuilder
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        ConsumerBuilder::new(self.services.clone(), topics, testing::current_fake())
+        self.default_connection().consumer(topics)
     }
 
     /// Start building a consumer without topics. Use `subscribe` or `assign_partitions` to add them.
+    #[track_caller]
     pub fn create_consumer(&self) -> ConsumerBuilder {
         self.consumer(Vec::<String>::new())
     }
 
-    /// A new factory with the same configuration and services, and without an async producer.
-    pub fn fresh(&self) -> Self {
-        Self {
-            services: self.services.clone(),
-            async_producer: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    /// Wait for the delivery of the messages sent with the async producer.
+    /// Wait until every message published through the connections of this factory is delivered.
+    /// Every connection is flushed, and the first failure is returned.
     pub async fn flush(&self) -> Result<()> {
-        let producer = self.async_producer.lock().await.clone();
+        let connections: Vec<Connection> = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let mut failure = None;
 
-        match producer {
-            Some(producer) => producer.flush().await,
-            None => Ok(()),
+        for connection in connections {
+            if let Err(error) = connection.flush().await {
+                failure.get_or_insert(error);
+            }
         }
+
+        failure.map_or(Ok(()), Err)
     }
 }

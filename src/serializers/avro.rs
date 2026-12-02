@@ -15,11 +15,10 @@
 //! registry.add_key_schema_mapping_for_topic("orders", KafkaAvroSchema::new("orders-key").with_version(1));
 //! let registry = Arc::new(registry);
 //!
-//! kafka::publish()
-//!     .on_topic("orders")
+//! kafka::publish("orders")
 //!     .using_serializer(AvroSerializer::new(registry.clone()))
-//!     .with_kafka_key("order-1")
-//!     .with_body_key("id", 1)
+//!     .with_key("order-1")
+//!     .with_body(serde_json::json!({"id": 1}))
 //!     .send()
 //!     .await?;
 //!

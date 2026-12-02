@@ -14,10 +14,9 @@ use crate::error::{Error, Result};
 /// ```
 /// use laravel_kafka::{self as kafka, Conditionable};
 ///
-/// let debug = false;
-/// let builder = kafka::publish()
-///     .on_topic("orders")
-///     .when(debug, |builder| builder.with_debug_enabled(true));
+/// let urgent = false;
+/// let pending = kafka::publish("orders")
+///     .when(urgent, |pending| pending.with_header("x-priority", "high"));
 /// ```
 pub trait Conditionable: Sized {
     /// Apply the callback when the condition is true.
@@ -195,6 +194,15 @@ impl AtomicTimestamp {
 
     pub(crate) fn set(&self, value: i64) {
         self.0.store(value, Ordering::SeqCst);
+    }
+}
+
+/// Report an error through the application's error handler, or log it outside an application.
+pub(crate) fn report(error: &dyn std::fmt::Display) {
+    if laravel::context::Context::current().is_some() {
+        laravel::report(laravel::Error::msg(error.to_string()));
+    } else {
+        tracing::error!(target: "laravel_kafka", "{error}");
     }
 }
 

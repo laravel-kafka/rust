@@ -25,10 +25,9 @@
 //! use laravel_kafka as kafka;
 //!
 //! pub async fn publish_order(id: u64) -> laravel_kafka::Result<()> {
-//!     kafka::publish()
-//!         .on_topic("orders")
-//!         .with_kafka_key(id.to_string())
-//!         .with_body_key("id", id)
+//!     kafka::publish("orders")
+//!         .with_key(id.to_string())
+//!         .with_body(serde_json::json!({ "id": id }))
 //!         .send()
 //!         .await
 //! }
@@ -65,6 +64,7 @@
 extern crate self as laravel_kafka;
 
 pub mod config;
+mod connection;
 pub mod console;
 pub mod consumer;
 mod context;
@@ -85,7 +85,11 @@ pub mod testing;
 pub use async_trait::async_trait;
 pub use rdkafka;
 
-pub use config::{KafkaConfig, RebalanceStrategy, Sasl};
+pub use config::{
+    ConnectionConfig, ConsumerSettings, KafkaConfig, ProducerSettings, RebalanceStrategy, Sasl, SaslMechanism,
+    SecurityProtocol,
+};
+pub use connection::{Connection, PartitionLag};
 pub use consumer::{
     CommitOffsets, Committer, CommitterFactory, Consumer, ConsumerBuilder, ConsumerConfig, ConsumerOptions,
     ConsumerRegistry, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueAdapter, QueueOptions,
@@ -94,11 +98,12 @@ pub use consumer::{
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};
 pub use facade::{
-    async_publish, config, configure, consumer, create_consumer, factory, flush, publish, publish_on, swap,
+    config, configure, connection, consumer, create_consumer, default_connection, factory, flush, publish,
+    publish_sync, swap,
 };
 pub use factory::Factory;
 pub use message::{ConsumerMessage, Headers, Message, Offset, TopicPartition};
-pub use producer::{Producer, ProducerBuilder};
+pub use producer::{PendingMessage, Producer};
 pub use provider::{CacheRestartSignalStore, KafkaServiceProvider};
 pub use support::Conditionable;
 pub use testing::{KafkaFake, fake};
