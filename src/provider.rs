@@ -12,11 +12,11 @@ use laravel::time::ToSpan;
 
 use crate::config::KafkaConfig;
 use crate::console::{Consume, Consumers, RestartConsumers};
-use crate::consumer::{ConsumerOptions, ConsumerRegistry, Handler, HandlerFn, QueueAdapter, TokioQueue};
+use crate::consumer::{ConsumerOptions, ConsumerRegistry, Handler, HandlerFn};
 use crate::error::Result;
 use crate::factory::Factory;
 use crate::logger::{Logger, ReportingLogger};
-use crate::restart::{RESTART_CACHE_KEY, RestartSignalStore};
+use crate::restart::{RestartSignalStore, restart_cache_key};
 use crate::serializers::{JsonDeserializer, JsonSerializer, MessageDeserializer, MessageSerializer};
 use crate::testing::Fakes;
 
@@ -116,7 +116,6 @@ impl ServiceProvider for KafkaServiceProvider {
         app.singleton_as(|_| async { Ok(Arc::new(JsonDeserializer) as Arc<dyn MessageDeserializer>) });
         app.singleton_as(|_| async { Ok(Arc::new(ReportingLogger) as Arc<dyn Logger>) });
         app.singleton_as(|_| async { Ok(Arc::new(CacheRestartSignalStore) as Arc<dyn RestartSignalStore>) });
-        app.singleton_as(|_| async { Ok(Arc::new(TokioQueue) as Arc<dyn QueueAdapter>) });
 
         let mut consumers = self.consumers.clone();
         for crate_name in &self.crates {
@@ -131,8 +130,7 @@ impl ServiceProvider for KafkaServiceProvider {
                 .with_shared_serializer(app.resolve::<dyn MessageSerializer>().await?)
                 .with_shared_deserializer(app.resolve::<dyn MessageDeserializer>().await?)
                 .with_shared_logger(app.resolve::<dyn Logger>().await?)
-                .with_shared_restart_signal_store(app.resolve::<dyn RestartSignalStore>().await?)
-                .with_shared_queue_adapter(app.resolve::<dyn QueueAdapter>().await?))
+                .with_shared_restart_signal_store(app.resolve::<dyn RestartSignalStore>().await?))
         });
 
         app.commands()
@@ -227,12 +225,14 @@ const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 
 
 #[async_trait]
 impl RestartSignalStore for CacheRestartSignalStore {
-    async fn last_restart(&self) -> Result<i64> {
-        Ok(laravel::cache::get::<i64>(RESTART_CACHE_KEY).await?.unwrap_or(0))
+    async fn last_restart(&self, consumer: Option<&str>) -> Result<i64> {
+        Ok(laravel::cache::get::<i64>(&restart_cache_key(consumer))
+            .await?
+            .unwrap_or(0))
     }
 
-    async fn signal_restart(&self, time: i64) -> Result<()> {
-        laravel::cache::put(RESTART_CACHE_KEY, time, KEPT_FOR).await?;
+    async fn signal_restart(&self, consumer: Option<&str>, time: i64) -> Result<()> {
+        laravel::cache::put(&restart_cache_key(consumer), time, KEPT_FOR).await?;
 
         Ok(())
     }

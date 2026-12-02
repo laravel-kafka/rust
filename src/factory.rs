@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 
 use crate::config::{ConnectionConfig, KafkaConfig};
 use crate::connection::Connection;
-use crate::consumer::{ConsumerBuilder, QueueAdapter, TokioQueue};
+use crate::consumer::ConsumerBuilder;
 use crate::error::Result;
 use crate::logger::{Logger, TracingLogger};
 use crate::producer::PendingMessage;
@@ -23,7 +23,6 @@ pub(crate) struct Services {
     pub(crate) deserializer: Arc<dyn MessageDeserializer>,
     pub(crate) logger: Arc<dyn Logger>,
     pub(crate) restart: Arc<dyn RestartSignalStore>,
-    pub(crate) queue: Arc<dyn QueueAdapter>,
 }
 
 impl Services {
@@ -36,7 +35,6 @@ impl Services {
             deserializer: Arc::new(JsonDeserializer),
             logger: Arc::new(TracingLogger),
             restart,
-            queue: Arc::new(TokioQueue),
         }
     }
 }
@@ -122,16 +120,6 @@ impl Factory {
     /// Replace the store of the consumer restart signal with a shared store.
     pub fn with_shared_restart_signal_store(self, store: Arc<dyn RestartSignalStore>) -> Self {
         self.map_services(|services| services.restart = store)
-    }
-
-    /// Replace the adapter used to dispatch queued handlers.
-    pub fn with_queue_adapter(self, queue: impl QueueAdapter) -> Self {
-        self.with_shared_queue_adapter(Arc::new(queue))
-    }
-
-    /// Replace the adapter used to dispatch queued handlers with a shared adapter.
-    pub fn with_shared_queue_adapter(self, queue: Arc<dyn QueueAdapter>) -> Self {
-        self.map_services(|services| services.queue = queue)
     }
 
     pub fn config(&self) -> &KafkaConfig {

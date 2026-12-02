@@ -1,23 +1,21 @@
-//! Message handlers, middlewares and queued handlers.
+//! Message handlers and middlewares.
 
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 
 use crate::consumer::Consumer;
-use crate::error::{Error, HandlerError, HandlerResult, Result};
+use crate::error::{HandlerError, HandlerResult};
 use crate::message::ConsumerMessage;
-use crate::support::{NativeSleeper, Sleeper};
 
-/// A message handler, the equivalent of the consumer classes of the PHP package.
+/// A message handler, the equivalent of the `Handler` contract of the PHP package.
 ///
-/// Closures can be used as handlers with [`crate::ConsumerBuilder::with_handler`]. Implement
-/// this trait to customize what happens when a message fails, the key used for the dead
-/// letter queue, or to queue the handler.
+/// Functions and closures can be used as handlers with
+/// [`crate::ConsumerBuilder::with_handler`]. Implement this trait to be notified of the
+/// messages that fail.
 ///
 /// ```
 /// use laravel_kafka::{Consumer, ConsumerMessage, Handler, HandlerError, HandlerResult};
@@ -38,23 +36,13 @@ pub trait Handler: Send + Sync + 'static {
     /// Handle the message.
     async fn handle(&self, message: ConsumerMessage, consumer: Consumer) -> HandlerResult;
 
-    /// Called when the handler fails. Returning an error sends the message to the dead
-    /// letter queue, when one is configured. Returning `Ok` marks the message as handled.
+    /// Called when a message is handled as failed, once its retries are used, before it is
+    /// sent to the dead letter queue, skipped, or stops the consumer. It can't change what
+    /// happens to the message: an error it returns is reported, and the message is handled as
+    /// failed anyway.
     async fn failed(&self, message: &ConsumerMessage, error: &HandlerError) -> HandlerResult {
-        let _ = message;
-        Err(error.clone())
-    }
-
-    /// The key used when the message is sent to the dead letter queue.
-    fn producer_key(&self, message: &ConsumerMessage) -> Option<Vec<u8>> {
-        message.raw_key().map(<[u8]>::to_vec)
-    }
-
-    /// Return queue options to handle messages on a queue, like handlers implementing
-    /// `ShouldQueue` in the PHP package. Queued handlers are dispatched with the
-    /// [`QueueAdapter`] of the factory.
-    fn should_queue(&self) -> Option<QueueOptions> {
-        None
+        let _ = (message, error);
+        Ok(())
     }
 }
 
@@ -288,29 +276,16 @@ impl Next {
     }
 }
 
-/// The handler and its middlewares.
+pub(crate) type FailureCallback = Arc<dyn Fn(&ConsumerMessage, &HandlerError) + Send + Sync>;
+
+/// The handler, its middlewares, and the callbacks notified of failed messages.
 pub(crate) struct Pipeline {
     pub(crate) handler: Arc<dyn Handler>,
     pub(crate) middlewares: Vec<Arc<dyn Middleware>>,
+    pub(crate) on_failure: Vec<FailureCallback>,
 }
 
 impl Pipeline {
-    /// Handle the message, or dispatch it to the queue when the handler should be queued.
-    pub(crate) async fn handle(self: &Arc<Self>, message: ConsumerMessage, consumer: Consumer) -> HandlerResult {
-        if let Some(options) = self.handler.should_queue() {
-            let queue = consumer.queue_adapter();
-            let job = QueuedMessage {
-                pipeline: self.clone(),
-                message,
-                options,
-            };
-
-            return queue.dispatch(job).await.map_err(HandlerError::from);
-        }
-
-        self.run(message, consumer).await
-    }
-
     pub(crate) async fn run(self: &Arc<Self>, message: ConsumerMessage, consumer: Consumer) -> HandlerResult {
         Next {
             pipeline: self.clone(),
@@ -320,9 +295,21 @@ impl Pipeline {
         .run(message)
         .await
     }
+
+    /// Notify the handler and the failure callbacks that a message failed. They can't change
+    /// what happens to the message, so their failures are reported instead of returned.
+    pub(crate) async fn failed(&self, message: &ConsumerMessage, error: &HandlerError) {
+        if let Err(failure) = self.handler.failed(message, error).await {
+            crate::support::report_failure(failure);
+        }
+
+        for callback in &self.on_failure {
+            callback(message, error);
+        }
+    }
 }
 
-/// The connection and queue a queued handler is dispatched to.
+/// The queue connection and queue name of a queued consumer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueOptions {
     pub connection: Option<String>,
@@ -342,151 +329,5 @@ impl QueueOptions {
     pub fn on_queue(mut self, queue: impl Into<String>) -> Self {
         self.queue = Some(queue.into());
         self
-    }
-}
-
-/// A message to be handled by a queued handler.
-pub struct QueuedMessage {
-    pipeline: Arc<Pipeline>,
-    message: ConsumerMessage,
-    options: QueueOptions,
-}
-
-impl QueuedMessage {
-    pub fn message(&self) -> &ConsumerMessage {
-        &self.message
-    }
-
-    pub fn options(&self) -> &QueueOptions {
-        &self.options
-    }
-
-    /// Run the middlewares and the handler. Like the PHP package, queued handlers do not
-    /// run inside the consumer, so they receive a detached consumer.
-    pub async fn handle(self) -> HandlerResult {
-        self.pipeline.run(self.message, Consumer::detached()).await
-    }
-}
-
-/// Dispatches queued handlers. Implement it to push messages to the queue of your framework.
-#[async_trait]
-pub trait QueueAdapter: Send + Sync + 'static {
-    async fn dispatch(&self, job: QueuedMessage) -> Result<()>;
-}
-
-/// Handles queued messages in the background. This is the default adapter.
-///
-/// Inside a Laravel application, the message is handled with [`laravel::task::background`],
-/// so the handler keeps the application context and the application's shutdown waits for it.
-/// Outside an application, it is handled on a tokio task.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TokioQueue;
-
-#[async_trait]
-impl QueueAdapter for TokioQueue {
-    async fn dispatch(&self, job: QueuedMessage) -> Result<()> {
-        let work = async move {
-            let topic = job.message.topic_name().to_owned();
-            let offset = job.message.offset();
-
-            job.handle().await.inspect_err(|error| {
-                tracing::error!(target: "laravel_kafka", topic, offset, %error, "A queued handler failed");
-            })
-        };
-
-        if laravel::context::Context::current().is_some() {
-            return laravel::task::background(async move {
-                work.await.map_err(|error| laravel::Error::msg(error.message()))
-            })
-            .map_err(|error| Error::Queue(format!("{error:#}")));
-        }
-
-        tokio::spawn(work);
-
-        Ok(())
-    }
-}
-
-/// Decides how a [`RetryableHandler`] retries a failed message.
-pub trait RetryStrategy: Send + Sync + 'static {
-    fn maximum_retries(&self) -> u32;
-
-    fn initial_delay(&self) -> Duration;
-
-    fn use_exponential_backoff(&self) -> bool;
-}
-
-/// Retries six times, starting with a one second delay that doubles after each attempt.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DefaultRetryStrategy;
-
-impl RetryStrategy for DefaultRetryStrategy {
-    fn maximum_retries(&self) -> u32 {
-        6
-    }
-
-    fn initial_delay(&self) -> Duration {
-        Duration::from_secs(1)
-    }
-
-    fn use_exponential_backoff(&self) -> bool {
-        true
-    }
-}
-
-/// Wraps a handler, retrying it when it fails.
-pub struct RetryableHandler<H> {
-    handler: H,
-    strategy: Box<dyn RetryStrategy>,
-    sleeper: Box<dyn Sleeper>,
-}
-
-impl<H: Handler> RetryableHandler<H> {
-    pub fn new(handler: H, strategy: impl RetryStrategy) -> Self {
-        Self {
-            handler,
-            strategy: Box::new(strategy),
-            sleeper: Box::new(NativeSleeper),
-        }
-    }
-
-    pub fn with_sleeper(mut self, sleeper: impl Sleeper) -> Self {
-        self.sleeper = Box::new(sleeper);
-        self
-    }
-}
-
-#[async_trait]
-impl<H: Handler> Handler for RetryableHandler<H> {
-    async fn handle(&self, message: ConsumerMessage, consumer: Consumer) -> HandlerResult {
-        let mut delay = self.strategy.initial_delay();
-        let mut retries = 0;
-
-        loop {
-            match self.handler.handle(message.clone(), consumer.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(_) if retries < self.strategy.maximum_retries() => {
-                    self.sleeper.sleep(delay).await;
-                    retries += 1;
-
-                    if self.strategy.use_exponential_backoff() {
-                        delay *= 2;
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    async fn failed(&self, message: &ConsumerMessage, error: &HandlerError) -> HandlerResult {
-        self.handler.failed(message, error).await
-    }
-
-    fn producer_key(&self, message: &ConsumerMessage) -> Option<Vec<u8>> {
-        self.handler.producer_key(message)
-    }
-
-    fn should_queue(&self) -> Option<QueueOptions> {
-        self.handler.should_queue()
     }
 }
