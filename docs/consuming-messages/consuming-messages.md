@@ -3,25 +3,7 @@ title: Consuming messages
 weight: 8
 ---
 
-Consumers declared with `#[consumer]` are built and consumed for you by the [`kafka:consume` command](/consuming-messages/class-structure). This page covers consumers built in code. Once the consumer builder is configured, call `build` to create the consumer. It returns an error if the configuration is invalid, for instance an empty topic name, or a dead letter queue without topics:
-
-```rust no_run
-use laravel_kafka::{self as kafka, ConsumerMessage};
-
-async fn handle(message: ConsumerMessage) {
-    // Handle the message.
-}
-
-fn example() -> laravel_kafka::Result<()> {
-    let consumer = kafka::consumer(["orders"]).with_handler(handle).build()?;
-
-    Ok(())
-}
-```
-
-### Consuming the kafka messages
-
-After building the consumer, call the `consume` method to consume the messages. It is async, and returns once the consumer stops:
+After configuring the consumer, call the `build` method to create it, and then the async `consume` method to start consuming messages:
 
 ```rust no_run
 use laravel_kafka::{self as kafka, ConsumerMessage};
@@ -31,13 +13,21 @@ async fn handle(message: ConsumerMessage) {
 }
 
 async fn example() -> laravel_kafka::Result<()> {
-    let consumer = kafka::consumer(["orders"]).with_handler(handle).build()?;
+    let consumer = kafka::consumer(["topic"]).with_handler(handle).build()?;
 
     consumer.consume().await
 }
 ```
 
-The consumer handles one message at a time. It stops, and `consume` returns `Ok(())`, when it receives `SIGTERM`, `SIGINT` or `SIGQUIT` (Ctrl+C on Windows), when the max messages or max time limit is reached (see [configuring consumer options](/consuming-messages/configuring-consumer-options)), when the [restart signal](/advanced-usage/graceful-shutdown) changes, or when it is asked to stop. In every case, it finishes the message it is handling first. It returns an error when Kafka returns an error the consumer can't recover from, when a commit fails, or when a message fails and the consumer [stops on failure](/consuming-messages/handling-failed-messages#stopping-the-consumer-on-failure).
+`build` returns an error when the configuration is invalid, for instance an empty topic name, a dead letter queue without any topic to name it after, or a rebalance callback combined with the partition callbacks it replaces.
+
+The consumer handles one message at a time. `consume` runs until the consumer is stopped, either by a [signal](/advanced-usage/graceful-shutdown), by the [handler](/advanced-usage/stopping-a-consumer), by one of the limits set with `stop_after_messages`, `stop_after_seconds` or `stop_when_empty`, by the [restart signal](/advanced-usage/running-consumers-in-production), or when a message [fails](/consuming-messages/handling-failed-messages) and there is no dead letter queue. In every case, it finishes the message it is handling first. It returns `Ok(())` when the consumer stopped normally, and an error when a message failed, or when Kafka returned an error the consumer can't recover from. Either way, the consumer is closed when `consume` returns, which commits the stored offsets in auto commit mode and leaves the consumer group right away.
+
+Inside a Laravel application, a `ConsumerStarting` event is dispatched when the consumer starts, and a `ConsumerStopped` event when it stops. Its `reason` field is a `StopReason`, telling why the consumer stopped: `Requested`, `Signal`, `Restart`, `Empty`, `MessageLimit`, `TimeLimit` or `Failed`. See [events](/advanced-usage/events) for the other events.
+
+Consumers declared with `#[consumer]` are run with the `laravel kafka:consume` command instead, see [consumer functions and structs](/consuming-messages/class-structure).
+
+### Stopping the consumer from anywhere
 
 The `Consumer` is cheap to clone, and every clone controls the same consumer. Call `stop_consuming` on any clone to stop it, from a handler or from another task:
 
@@ -78,46 +68,4 @@ async fn example(stop: oneshot::Receiver<()>) -> laravel_kafka::Result<()> {
 }
 ```
 
-Inside a console command, give the consumer the console's shutdown signal instead, so Ctrl+C and `SIGTERM` stop it through the console's signal traps. See [consumer commands](/consuming-messages/class-structure#writing-your-own-consumer-command).
-
-### Consumer events
-
-Inside a Laravel application, the consumer dispatches events through the application's event dispatcher. They live in the `laravel_kafka::events` module:
-
-| Event | Dispatched |
-|---|---|
-| `StartedConsumingMessage` | When a message is received, before it is deserialized and handled. |
-| `MessageConsumed` | After a message is handled successfully. |
-| `MessageSentToDlq` | After a failed message is sent to the dead letter queue. |
-
-Listen for them like any other event:
-
-```rust no_run
-use std::process::ExitCode;
-
-use laravel::Application;
-use laravel::event::Event;
-use laravel_kafka::KafkaServiceProvider;
-use laravel_kafka::events::MessageConsumed;
-
-async fn record_consumed_message(event: Event<MessageConsumed>) {
-    tracing::info!(
-        topic = event.message.topic_name(),
-        offset = event.message.offset(),
-        "Consumed a message"
-    );
-}
-
-fn main() -> ExitCode {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .with_events(|events, _| {
-            events.listen(record_consumed_message);
-        })
-        .run()
-}
-```
-
-A failing listener is logged, and does not fail the message. Events are not dispatched outside a Laravel application. The [Kafka fake](/testing/fake) dispatches them too, so tests can check them with `laravel::event::fake()`.
+Inside a console command, give the consumer the console's shutdown signal instead, so Ctrl+C and `SIGTERM` stop it through the console's signal traps. See [writing your own consumer command](/consuming-messages/class-structure#writing-your-own-consumer-command).

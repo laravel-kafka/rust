@@ -3,9 +3,9 @@ title: Subscribing to kafka topics
 weight: 2
 ---
 
-Consumers declared with `#[consumer]` subscribe to the topics of their `topics` option, as in `#[consumer(topics = ["topic-1", "topic-2"])]`. The `--topics` option of the `kafka:consume` command replaces them, with a list separated by commas, and is required when the consumer declares no topics.
+Consumers declared with `#[consumer]` subscribe to the topics of their `topics` option, as in `#[consumer(topics = ["topic-1", "topic-2"])]`.
 
-With a consumer builder created in code, you can subscribe to more topics using the `subscribe` method. It accepts anything that iterates over topic names, such as an array, a `Vec<String>` or a slice:
+With a consumer builder, you can subscribe to a kafka topic using the `subscribe` method. It accepts anything that iterates over topic names, such as an array, a `Vec<String>` or a slice:
 
 ```rust no_run
 use laravel_kafka as kafka;

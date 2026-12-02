@@ -5,7 +5,7 @@ weight: 3
 
 Kafka clients allow you to implement your own partition assignment strategies for consumers.
 
-If you have a topic with multiple consumers and want to assign a consumer to a specific partition of a topic, use the `assign_partitions` method of the `ConsumerBuilder`:
+If you have a topic with multiple consumers and want to assign a consumer to a specific partition of a topic, use the `assign_partitions` method of the consumer builder:
 
 ```rust no_run
 use laravel_kafka::{self as kafka, TopicPartition};
@@ -47,10 +47,10 @@ fn example() {
 
 ## Dynamic partition discovery
 
-If you don't know the partition numbers in advance, which is common when using consumer groups, subscribe to the topics and let Kafka assign the partitions. The partition assignment callback tells you which partitions the consumer received:
+If you don't know the partition numbers in advance, which is common when using consumer groups, subscribe to the topics and let Kafka assign the partitions. The `on_partitions_assigned` callback tells you which partitions the consumer received:
 
 ```rust no_run
-use laravel_kafka::{self as kafka, ConsumerMessage, TopicPartition};
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, TopicPartition};
 
 async fn handle(message: ConsumerMessage) {
     // Handle the message.
@@ -58,8 +58,8 @@ async fn handle(message: ConsumerMessage) {
 
 async fn example() -> laravel_kafka::Result<()> {
     kafka::consumer(["your-topic-name"])
-        .with_consumer_group_id("your-group")
-        .with_partition_assignment_callback(|partitions: &[TopicPartition]| {
+        .with_group_id("your-group")
+        .on_partitions_assigned(|partitions: &[TopicPartition], _consumer: &Consumer| {
             println!("Assigned {} partitions", partitions.len());
 
             for partition in partitions {

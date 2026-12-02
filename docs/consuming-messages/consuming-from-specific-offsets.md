@@ -34,7 +34,7 @@ A `TopicPartition` created without `with_offset` has the `Offset::Invalid` offse
 
 ## Dynamic offset assignment
 
-If you need to set offsets based on the partitions Kafka assigns to the consumer (useful when you don't know the partition numbers in advance), use the `assign_partitions_with_offsets` method. The closure receives the assigned partitions, and returns them with the offsets to start from:
+If you need to set offsets based on the partitions Kafka assigns to the consumer (useful when you don't know the partition numbers in advance), use the `resolve_offsets_using` method. The closure receives the assigned partitions on every rebalance, and returns them with the offsets to start from:
 
 ```rust no_run
 use laravel_kafka::{self as kafka, ConsumerMessage, Offset, TopicPartition};
@@ -45,8 +45,8 @@ async fn handle(message: ConsumerMessage) {
 
 async fn example() -> laravel_kafka::Result<()> {
     kafka::consumer(["your-topic-name"])
-        .with_consumer_group_id("your-group")
-        .assign_partitions_with_offsets(|partitions: Vec<TopicPartition>| {
+        .with_group_id("your-group")
+        .resolve_offsets_using(|partitions: Vec<TopicPartition>| {
             partitions
                 .into_iter()
                 .map(|partition| match partition.partition() {

@@ -8,9 +8,9 @@ Consumers decode messages with a `MessageDeserializer`. The default one, `JsonDe
 To create a custom deserializer, implement the `MessageDeserializer` trait, which has a single async `deserialize` method. It receives the message with its raw payload and key, available through `payload` and `raw_key`, and returns it with the decoded body and key, set with `decoded`. Use the `async_trait` attribute re-exported by the package:
 
 ```rust no_run
+use laravel_kafka::ConsumerMessage;
 use laravel_kafka::error::{Error, Result};
 use laravel_kafka::serializers::MessageDeserializer;
-use laravel_kafka::ConsumerMessage;
 use serde_json::Value;
 
 /// Decodes messages wrapped in an envelope, such as `{"version": 2, "data": {...}}`.
@@ -36,9 +36,9 @@ impl MessageDeserializer for EnvelopeDeserializer {
 }
 ```
 
-An error returned by the deserializer fails the message, as a failing handler does (see [handling failed messages](/consuming-messages/handling-failed-messages)).
+An error returned by the deserializer fails the message without calling the handler, and the message is not retried (see [handling failed messages](/consuming-messages/handling-failed-messages)).
 
-To set the deserializer of a consumer built in code, use the `using_deserializer` method:
+To set the deserializer you want to use, use the `using_deserializer` method:
 
 ```rust no_run
 use laravel_kafka as kafka;
@@ -49,11 +49,33 @@ fn example() {
 }
 ```
 
+A consumer struct sets it from its [`configure` function](/consuming-messages/class-structure#configuring-the-consumer-builder) instead.
+
 The deserializer must use the same algorithm as the serializer used to produce the messages. See [custom serializers](/producing-messages/custom-serializers).
 
-### Replacing the default deserializer in an application
+### Choosing the deserializer of a connection or an application
 
-Inside a Laravel application, `KafkaServiceProvider` binds the deserializer in the container as an `Arc<dyn MessageDeserializer>`. To replace the default for every consumer of the application, bind your own with `with_services`:
+The deserializer of a [connection](/advanced-usage/connections) applies to every consumer of that connection. Set it with `with_deserializer` on the `ConnectionConfig`:
+
+```rust no_run
+use laravel::Application;
+use laravel_kafka::serializers::RawDeserializer;
+use laravel_kafka::{ConnectionConfig, KafkaConfig, KafkaServiceProvider};
+
+fn configure() {
+    Application::configure()
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new());
+        })
+        .with_config(|config, _env| {
+            config
+                .section_mut::<KafkaConfig>()
+                .add_connection("logs", ConnectionConfig::new("logs-kafka:9092").with_deserializer(RawDeserializer));
+        });
+}
+```
+
+Connections without a deserializer of their own use the one `KafkaServiceProvider` binds in the container, as an `Arc<dyn MessageDeserializer>`. To replace it for every consumer of the application, bind your own with `with_services`:
 
 ```rust no_run
 use std::process::ExitCode;
@@ -70,25 +92,6 @@ fn main() -> ExitCode {
         })
         .with_services(|services| {
             services.instance_as(Arc::new(RawDeserializer) as Arc<dyn MessageDeserializer>);
-        })
-        .run()
-}
-```
-
-The `kafka:consume` command uses this deserializer too. To choose a deserializer when running a consumer instead, register it by name on the provider, and pass the name with `--deserializer`:
-
-```rust no_run
-use std::process::ExitCode;
-
-use laravel::Application;
-use laravel_kafka::KafkaServiceProvider;
-use laravel_kafka::serializers::RawDeserializer;
-
-fn main() -> ExitCode {
-    // cargo run -- kafka:consume --consumer=store_log --deserializer=raw
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new().deserializer("raw", RawDeserializer));
         })
         .run()
 }
@@ -112,7 +115,7 @@ use std::sync::Arc;
 use laravel_kafka as kafka;
 use laravel_kafka::serializers::avro::{AvroDeserializer, AvroSchemaRegistry, CachedSchemaRegistry, KafkaAvroSchema};
 
-async fn example() -> laravel_kafka::Result<()> {
+fn example() -> laravel_kafka::Result<()> {
     let mut registry = AvroSchemaRegistry::new(CachedSchemaRegistry::new("http://kafka-schema-registry:9081"));
 
     registry.add_body_schema_mapping_for_topic("test-topic", KafkaAvroSchema::new("bodySchema").with_version(9));
