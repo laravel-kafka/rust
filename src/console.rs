@@ -2,10 +2,10 @@
 //!
 //! [`KafkaServiceProvider`](crate::KafkaServiceProvider) registers the commands, and discovers
 //! the [`#[consumer]`](macro@crate::consumer) functions of the application, which
-//! `kafka:consume --consumer=<name>` runs:
+//! `kafka:consume <name>` runs:
 //!
 //! ```shell
-//! cargo run -- kafka:consume --consumer=store_order
+//! laravel kafka:consume store_order
 //! ```
 
 use laravel::Application;
@@ -16,120 +16,53 @@ use crate::consumer::ConsumerRegistry;
 use crate::factory::Factory;
 use crate::support::{Conditionable, current_time};
 
-fn optional(value: Option<String>) -> Option<String> {
-    value.filter(|value| value != "?" && !value.is_empty())
-}
-
-/// Consume messages with a registered Kafka consumer.
+/// Consume Kafka messages using a registered consumer.
 ///
-/// The options keep the names of the PHP command, such as `--groupId`, and accept their
-/// kebab case spelling too, such as `--group-id`. Each option replaces the setting the
-/// consumer declares. Like a queue worker, the command runs the application's ticks while it
-/// consumes, and handles each message in a fresh application context.
+/// Like a queue worker, the command runs the application's ticks while it consumes, handles
+/// each message in a fresh application context, and stops cleanly on Ctrl+C and `SIGTERM`.
 #[derive(Clone, Debug, clap::Parser)]
 #[command(name = "kafka:consume")]
 pub struct Consume {
-    /// The consumer which will consume messages in the specified topic
+    /// The name of the consumer, such as the name of its `#[consumer]` function
+    pub consumer: String,
+
+    /// Stop after handling the given number of messages
     #[arg(long)]
-    pub consumer: Option<String>,
+    pub max_messages: Option<u64>,
 
-    /// The topics to listen for messages (topic1,topic2,...,topicN)
+    /// Stop after the given number of seconds
     #[arg(long)]
-    pub topics: Option<String>,
+    pub max_time: Option<u64>,
 
-    /// The deserializer to use when consuming messages
+    /// Stop once there are no messages left in the assigned partitions
     #[arg(long)]
-    pub deserializer: Option<String>,
-
-    /// The consumer group id
-    #[arg(long = "groupId", alias = "group-id")]
-    pub group_id: Option<String>,
-
-    /// The Dead Letter Queue
-    #[arg(long)]
-    pub dlq: Option<String>,
-
-    /// The max number of messages that should be handled
-    #[arg(long = "maxMessage", alias = "max-message")]
-    pub max_message: Option<i64>,
-
-    /// The max number of seconds that a consumer should run
-    #[arg(long = "maxTime", alias = "max-time", default_value_t = 0)]
-    pub max_time: u64,
-
-    /// The security protocol
-    #[arg(long = "securityProtocol", alias = "security-protocol")]
-    pub security_protocol: Option<String>,
+    pub stop_when_empty: bool,
 }
 
 #[laravel::console::command(with_ticks)]
 impl Consume {
-    async fn handle(
-        self,
-        console: &mut Console,
-        app: &Application,
-        factory: Inject<Factory>,
-        registry: Inject<ConsumerRegistry>,
-    ) -> laravel::Result<u8> {
-        let Some(consumer_name) = optional(self.consumer.clone()) else {
-            console.error("The [--consumer] option is required.");
+    async fn handle(self, console: &mut Console, app: &Application, factory: Inject<Factory>) -> laravel::Result<u8> {
+        let Some(consumer) = factory.consumers().get(&self.consumer) else {
+            console.error(format!("The consumer [{}] is not registered.", self.consumer));
             return Ok(1);
         };
 
-        let Some(consumer) = registry.get(&consumer_name) else {
-            console.error(format!("The consumer [{consumer_name}] is not registered."));
-            return Ok(1);
-        };
-
-        let options = consumer.options();
-
-        let topics: Vec<String> = match optional(self.topics.clone()) {
-            Some(topics) => topics
-                .split(',')
-                .map(str::trim)
-                .filter(|topic| !topic.is_empty())
-                .map(String::from)
-                .collect(),
-            None => options.subscribed_topics().to_vec(),
-        };
-
-        if topics.is_empty() {
-            console.error("The [--topics] option is required.");
+        if consumer.options().subscribed_topics().is_empty() && !consumer.options().is_configured() {
+            console.error(format!("The consumer [{}] has no topics.", self.consumer));
             return Ok(1);
         }
 
-        let mut builder = options
-            .apply(factory.consumer(topics))
-            .when(self.max_time > 0, |builder| builder.stop_after_seconds(self.max_time))
+        let builder = consumer
+            .to_builder(&factory)
+            .when(self.max_messages.is_some_and(|max| max > 0), |builder| {
+                builder.stop_after_messages(self.max_messages.unwrap_or_default())
+            })
+            .when(self.max_time.is_some_and(|max| max > 0), |builder| {
+                builder.stop_after_seconds(self.max_time.unwrap_or_default())
+            })
+            .when(self.stop_when_empty, |builder| builder.stop_when_empty())
             .with_application(app)
-            .without_signal_handling()
-            .using_shared_handler(consumer.runner());
-
-        if let Some(max) = self.max_message.filter(|max| *max >= 1) {
-            builder = builder.stop_after_messages(max as u64);
-        }
-
-        if let Some(group_id) = optional(self.group_id.clone()) {
-            builder = builder.with_group_id(group_id);
-        }
-
-        if let Some(protocol) = optional(self.security_protocol.clone()).filter(|protocol| protocol.chars().count() > 1)
-        {
-            builder = builder.with_option("security.protocol", protocol);
-        }
-
-        if let Some(dlq) = optional(self.dlq.clone()).filter(|dlq| dlq.chars().count() > 1) {
-            builder = builder.with_dlq_topic(dlq);
-        }
-
-        if let Some(name) = optional(self.deserializer.clone()) {
-            let Some(deserializer) = registry.get_deserializer(&name) else {
-                console.error(format!("The deserializer [{name}] is not registered."));
-                return Ok(1);
-            };
-
-            builder = builder.using_shared_deserializer(deserializer);
-        }
+            .without_signal_handling();
 
         let shutdown = console.trap_shutdown()?;
 
@@ -149,7 +82,7 @@ pub struct Consumers {}
 
 #[laravel::console::command]
 impl Consumers {
-    async fn handle(self, console: &mut Console, registry: Inject<ConsumerRegistry>) {
+    async fn handle(self, console: &mut Console, registry: Inject<ConsumerRegistry>, factory: Inject<Factory>) {
         let mut consumers = registry.consumers().peekable();
 
         if consumers.peek().is_none() {
@@ -158,32 +91,63 @@ impl Consumers {
         }
 
         for consumer in consumers {
-            let topics = consumer.options().subscribed_topics().join(",");
-            let topics = if topics.is_empty() {
-                "no topics".to_owned()
-            } else {
-                topics
+            let options = consumer.options();
+            let topics = match options.subscribed_topics().join(",") {
+                topics if topics.is_empty() => "no topics".to_owned(),
+                topics => topics,
             };
+            let connection = options
+                .connection_name()
+                .unwrap_or_else(|| factory.default_connection_name());
+            let group = options.consumer_group().map_or_else(
+                || {
+                    factory
+                        .config()
+                        .connection(connection)
+                        .map_or_else(String::new, |config| config.consumer.group_id.clone())
+                },
+                str::to_owned,
+            );
 
-            console.line(format!("{}  {}  ({topics})", consumer.name(), consumer.path()));
+            console.line(format!(
+                "{}  {}  (connection: {connection}, group: {group}, topics: {topics})",
+                consumer.name(),
+                consumer.path()
+            ));
         }
     }
 }
 
-/// Restart all Kafka consumers.
+/// Restart Kafka consumers, every one of them or the named ones.
+///
+/// Consumers stop once they finish the message they are handling, so a process manager can
+/// start them again with the new code.
 #[derive(Clone, Debug, clap::Parser)]
 #[command(name = "kafka:restart-consumers")]
-pub struct RestartConsumers {}
+pub struct RestartConsumers {
+    /// The names of the consumers to restart. Every consumer is restarted when none is given
+    pub consumers: Vec<String>,
+}
 
 #[laravel::console::command]
 impl RestartConsumers {
     async fn handle(self, console: &mut Console, factory: Inject<Factory>) -> laravel::Result<()> {
-        factory
-            .restart_signal_store()
-            .signal_restart(None, current_time())
-            .await?;
+        let store = factory.restart_signal_store();
 
-        console.success("Kafka consumers restart signal sent.");
+        if self.consumers.is_empty() {
+            store.signal_restart(None, current_time()).await?;
+            console.success("Kafka consumers restart signal sent.");
+            return Ok(());
+        }
+
+        for consumer in &self.consumers {
+            store.signal_restart(Some(consumer), current_time()).await?;
+        }
+
+        console.success(format!(
+            "Kafka consumers restart signal sent to: {}.",
+            self.consumers.join(", ")
+        ));
 
         Ok(())
     }
@@ -195,32 +159,40 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn it_parses_the_php_option_names() {
+    fn it_parses_the_consumer_and_its_limits() {
         let command = Consume::try_parse_from([
             "kafka:consume",
-            "--topics=orders,payments",
-            "--consumer=App\\Kafka\\Handler",
-            "--groupId=group",
-            "--maxMessage=10",
-            "--maxTime=30",
-            "--dlq=?",
+            "store_order",
+            "--max-messages=10",
+            "--max-time=30",
+            "--stop-when-empty",
         ])
         .unwrap();
 
-        assert_eq!(command.topics.as_deref(), Some("orders,payments"));
-        assert_eq!(command.group_id.as_deref(), Some("group"));
-        assert_eq!(command.max_message, Some(10));
-        assert_eq!(command.max_time, 30);
-        assert_eq!(optional(command.dlq), None);
+        assert_eq!(command.consumer, "store_order");
+        assert_eq!(command.max_messages, Some(10));
+        assert_eq!(command.max_time, Some(30));
+        assert!(command.stop_when_empty);
     }
 
     #[test]
-    fn it_parses_the_kebab_case_option_names() {
-        let command =
-            Consume::try_parse_from(["kafka:consume", "--group-id=group", "--max-message=5", "--max-time=1"]).unwrap();
+    fn the_consumer_is_required() {
+        assert!(Consume::try_parse_from(["kafka:consume"]).is_err());
+    }
 
-        assert_eq!(command.group_id.as_deref(), Some("group"));
-        assert_eq!(command.max_message, Some(5));
-        assert_eq!(command.max_time, 1);
+    #[test]
+    fn consumers_to_restart_are_optional() {
+        assert!(
+            RestartConsumers::try_parse_from(["kafka:restart-consumers"])
+                .unwrap()
+                .consumers
+                .is_empty()
+        );
+        assert_eq!(
+            RestartConsumers::try_parse_from(["kafka:restart-consumers", "orders", "payments"])
+                .unwrap()
+                .consumers,
+            ["orders", "payments"]
+        );
     }
 }

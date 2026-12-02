@@ -12,7 +12,9 @@ use laravel::time::ToSpan;
 
 use crate::config::KafkaConfig;
 use crate::console::{Consume, Consumers, RestartConsumers};
-use crate::consumer::{ConsumerOptions, ConsumerRegistry, Handler, HandlerFn};
+use crate::consumer::{
+    ConfigureConsumer, ConsumerBuilder, ConsumerOptions, ConsumerRegistry, Handler, HandlerFn, Middleware,
+};
 use crate::error::Result;
 use crate::factory::Factory;
 use crate::logger::{Logger, ReportingLogger};
@@ -56,6 +58,8 @@ use crate::testing::Fakes;
 pub struct KafkaServiceProvider {
     consumers: ConsumerRegistry,
     crates: Vec<String>,
+    middleware: Vec<Arc<dyn Middleware>>,
+    configure: Vec<ConfigureConsumer>,
 }
 
 impl Default for KafkaServiceProvider {
@@ -63,6 +67,8 @@ impl Default for KafkaServiceProvider {
         Self {
             consumers: ConsumerRegistry::default(),
             crates: vec!["app".to_owned()],
+            middleware: Vec::new(),
+            configure: Vec::new(),
         }
     }
 }
@@ -80,8 +86,8 @@ impl KafkaServiceProvider {
         self
     }
 
-    /// Register a handler function the `kafka:consume` command runs with `--consumer=<name>`,
-    /// for a handler without `#[consumer]`, such as one defined in another crate.
+    /// Register a handler function the `kafka:consume <name>` command runs, for a handler
+    /// without `#[consumer]`, such as one defined in another crate.
     pub fn consumer<Args: 'static>(
         mut self,
         name: impl Into<String>,
@@ -92,15 +98,27 @@ impl KafkaServiceProvider {
         self
     }
 
-    /// Register a [`Handler`] the `kafka:consume` command runs with `--consumer=<name>`.
+    /// Register a [`Handler`] the `kafka:consume <name>` command runs.
     pub fn handler(mut self, name: impl Into<String>, handler: impl Handler, options: ConsumerOptions) -> Self {
         self.consumers.add_handler(name, handler, options);
         self
     }
 
-    /// Register a deserializer the `kafka:consume` command uses with `--deserializer=<name>`.
-    pub fn deserializer(mut self, name: impl Into<String>, deserializer: impl MessageDeserializer) -> Self {
-        self.consumers.deserializer(name, deserializer);
+    /// Add a middleware every consumer goes through, on any connection, before the consumer's
+    /// own middlewares. It applies to named consumers and to consumers built with
+    /// [`crate::consumer()`], and stays while Kafka is faked.
+    pub fn consumer_middleware(mut self, middleware: impl Middleware) -> Self {
+        self.middleware.push(Arc::new(middleware));
+        self
+    }
+
+    /// Add a callback configuring every consumer when its builder is created, on any connection,
+    /// such as one setting librdkafka options shared by every consumer.
+    pub fn configure_consumers_using<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(ConsumerBuilder) -> ConsumerBuilder + Send + Sync + 'static,
+    {
+        self.configure.push(Arc::new(callback));
         self
     }
 }
@@ -121,16 +139,34 @@ impl ServiceProvider for KafkaServiceProvider {
         for crate_name in &self.crates {
             consumers.discover(crate_name);
         }
-        app.instance(consumers);
+        app.instance(consumers.clone());
 
-        app.singleton(async |app: Container| {
-            let config = app.config().section::<KafkaConfig>().clone();
+        let middleware = self.middleware.clone();
+        let configure = self.configure.clone();
 
-            Ok(Factory::new(config)
-                .with_shared_serializer(app.resolve::<dyn MessageSerializer>().await?)
-                .with_shared_deserializer(app.resolve::<dyn MessageDeserializer>().await?)
-                .with_shared_logger(app.resolve::<dyn Logger>().await?)
-                .with_shared_restart_signal_store(app.resolve::<dyn RestartSignalStore>().await?))
+        app.singleton(move |app: Container| {
+            let consumers = consumers.clone();
+            let middleware = middleware.clone();
+            let configure = configure.clone();
+
+            async move {
+                let config = app.config().section::<KafkaConfig>().clone();
+
+                let factory = Factory::new(config)
+                    .with_shared_serializer(app.resolve::<dyn MessageSerializer>().await?)
+                    .with_shared_deserializer(app.resolve::<dyn MessageDeserializer>().await?)
+                    .with_shared_logger(app.resolve::<dyn Logger>().await?)
+                    .with_shared_restart_signal_store(app.resolve::<dyn RestartSignalStore>().await?)
+                    .with_consumers(consumers);
+
+                let factory = middleware.into_iter().fold(factory, |factory, middleware| {
+                    factory.with_shared_consumer_middleware(middleware)
+                });
+
+                Ok(configure.into_iter().fold(factory, |factory, configure| {
+                    factory.with_shared_consumer_configuration(configure)
+                }))
+            }
         });
 
         app.commands()
