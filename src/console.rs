@@ -12,7 +12,6 @@ use laravel::Application;
 use laravel::console::{Console, clap};
 use laravel::container::Inject;
 
-use crate::config::Sasl;
 use crate::consumer::ConsumerRegistry;
 use crate::factory::Factory;
 use crate::support::current_time;
@@ -103,21 +102,8 @@ impl Consume {
             return Ok(1);
         }
 
-        let config = factory.config();
-
-        let security_protocol = optional(self.security_protocol.clone())
-            .filter(|protocol| protocol.chars().count() > 1)
-            .unwrap_or_else(|| config.security_protocol.clone());
-
         let mut builder = options
-            .apply(
-                factory
-                    .consumer(topics)
-                    .with_brokers(config.brokers.clone())
-                    .with_consumer_group_id(config.consumer_group_id.clone())
-                    .with_auto_commit(config.auto_commit),
-            )
-            .with_security_protocol(security_protocol.clone())
+            .apply(factory.consumer(topics))
             .with_max_messages(self.max_message.filter(|max| *max >= 1).unwrap_or(-1))
             .with_max_time(self.max_time)
             .with_application(app)
@@ -132,10 +118,9 @@ impl Consume {
             builder = builder.with_commit_batch_size(size);
         }
 
-        if let (Some(username), Some(password)) = (config.sasl.username.clone(), config.sasl.password.clone()) {
-            builder = builder.with_sasl(
-                Sasl::new(username, password, config.sasl.mechanisms.clone()).with_security_protocol(security_protocol),
-            );
+        if let Some(protocol) = optional(self.security_protocol.clone()).filter(|protocol| protocol.chars().count() > 1)
+        {
+            builder = builder.with_option("security.protocol", protocol);
         }
 
         if let Some(dlq) = optional(self.dlq.clone()).filter(|dlq| dlq.chars().count() > 1) {

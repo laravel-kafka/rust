@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{RebalanceStrategy, Sasl};
+use crate::connection::Connection;
 use crate::consumer::committer::CommitterFactory;
 use crate::consumer::config::{ConsumerConfig, StopOnFailure};
 use crate::consumer::handler::{
@@ -56,13 +57,24 @@ config_callbacks!(ConsumerBuilder);
 impl Conditionable for ConsumerBuilder {}
 
 impl ConsumerBuilder {
-    pub(crate) fn new<I, S>(services: Arc<Services>, topics: I, fake: Option<KafkaFake>) -> Self
+    pub(crate) fn new<I, S>(connection: &Connection, topics: I, fake: Option<KafkaFake>) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let config = ConsumerConfig::new(&services.config);
-        let deserializer = services.deserializer.clone();
+        let services = connection.services().clone();
+        let config = ConsumerConfig::new(connection.name(), connection.config());
+        let deserializer = connection
+            .config()
+            .consumer
+            .deserializer
+            .clone()
+            .unwrap_or_else(|| services.deserializer.clone());
+
+        // The librdkafka callbacks of the connection apply to its consumers too, except the
+        // delivery reports, which only producers send.
+        let mut callbacks = connection.callbacks();
+        callbacks.delivery_report = None;
 
         Self {
             services,
@@ -72,7 +84,7 @@ impl ConsumerBuilder {
             deserializer,
             committer_factory: None,
             hooks: ConsumerHooks::default(),
-            callbacks: ConfigCallbacks::default(),
+            callbacks,
             handle_signals: true,
             application: None,
             fake,
@@ -225,7 +237,11 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Authenticate with SASL.
+    /// Authenticate this consumer with SASL, using the given credentials instead of the ones of
+    /// the connection. Unless the credentials set a security protocol, the encryption of the
+    /// connection is kept: `SASL_SSL` when it uses `SSL` or `SASL_SSL`, and `SASL_PLAINTEXT`
+    /// otherwise. To use another security protocol for a single consumer, set the
+    /// `security.protocol` option with `with_option`.
     pub fn with_sasl(mut self, sasl: Sasl) -> Self {
         self.config.sasl = Some(sasl);
         self
@@ -253,11 +269,6 @@ impl ConsumerBuilder {
     /// Add a middleware implementing [`Middleware`].
     pub fn using_middleware(mut self, middleware: impl Middleware) -> Self {
         self.middlewares.push(Arc::new(middleware));
-        self
-    }
-
-    pub fn with_security_protocol(mut self, security_protocol: impl Into<String>) -> Self {
-        self.config.security_protocol = security_protocol.into();
         self
     }
 

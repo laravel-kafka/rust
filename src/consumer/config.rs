@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{
-    CONSUMER_ONLY_CONFIG_OPTIONS, KafkaConfig, Options, PRODUCER_ONLY_CONFIG_OPTIONS, Sasl, merge_options, sasl_options,
+    CONSUMER_ONLY_CONFIG_OPTIONS, ConnectionConfig, Options, PRODUCER_ONLY_CONFIG_OPTIONS, Sasl, SecurityProtocol,
+    merge_options, security_options,
 };
 use crate::error::HandlerError;
 use crate::message::TopicPartition;
@@ -22,9 +23,10 @@ pub(crate) enum StopOnFailure {
 /// The settings of a consumer, built by the [`crate::ConsumerBuilder`].
 #[derive(Clone)]
 pub struct ConsumerConfig {
+    pub(crate) connection: String,
     pub(crate) brokers: String,
     pub(crate) topics: Vec<String>,
-    pub(crate) security_protocol: String,
+    pub(crate) security_protocol: SecurityProtocol,
     pub(crate) commit: usize,
     pub(crate) group_id: Option<String>,
     pub(crate) sasl: Option<Sasl>,
@@ -41,8 +43,11 @@ pub struct ConsumerConfig {
     pub(crate) failed_message_retries: u32,
     pub(crate) failed_message_retry_backoff: Duration,
     pub(crate) failed_message_retry_when: Option<ErrorPredicate>,
-    pub(crate) offset_reset: String,
-    pub(crate) compression: String,
+    pub(crate) timeout_ms: u64,
+    /// The options of the connection, applied before the options of the consumer.
+    pub(crate) connection_options: Options,
+    /// The producer options of the connection, used to send messages to the dead letter queue.
+    pub(crate) connection_producer_options: Options,
 }
 
 impl fmt::Debug for ConsumerConfig {
@@ -61,18 +66,25 @@ impl fmt::Debug for ConsumerConfig {
 }
 
 impl ConsumerConfig {
-    pub(crate) fn new(kafka: &KafkaConfig) -> Self {
+    pub(crate) fn new(name: &str, connection: &ConnectionConfig) -> Self {
+        let mut connection_options = connection.options.clone();
+        connection_options.extend(connection.consumer.options.clone());
+
+        let mut connection_producer_options = connection.options.clone();
+        connection_producer_options.extend(connection.producer.options.clone());
+
         Self {
-            brokers: kafka.brokers.clone(),
+            connection: name.to_owned(),
+            brokers: connection.brokers.clone(),
             topics: Vec::new(),
-            security_protocol: "PLAINTEXT".into(),
+            security_protocol: connection.security_protocol,
             commit: 1,
-            group_id: Some(kafka.consumer_group_id.clone()),
-            sasl: None,
+            group_id: Some(connection.consumer.group_id.clone()),
+            sasl: connection.sasl.clone(),
             dlq: None,
             max_messages: -1,
             max_commit_retries: 6,
-            auto_commit: kafka.auto_commit,
+            auto_commit: connection.consumer.auto_commit,
             custom_options: Options::new(),
             stop_after_last_message: false,
             restart_interval: Duration::from_millis(1000),
@@ -82,9 +94,15 @@ impl ConsumerConfig {
             failed_message_retries: 0,
             failed_message_retry_backoff: Duration::ZERO,
             failed_message_retry_when: None,
-            offset_reset: kafka.offset_reset.clone(),
-            compression: kafka.compression.clone(),
+            timeout_ms: connection.consumer.timeout_ms,
+            connection_options,
+            connection_producer_options,
         }
+    }
+
+    /// The name of the connection the consumer uses.
+    pub fn connection_name(&self) -> &str {
+        &self.connection
     }
 
     pub fn brokers(&self) -> &str {
@@ -176,18 +194,10 @@ impl ConsumerConfig {
         self.auto_commit && (self.stop_on_failure_enabled() || self.failed_message_retries > 0)
     }
 
-    fn security_protocol(&self) -> &str {
-        match &self.sasl {
-            Some(sasl) => sasl.security_protocol(),
-            None => &self.security_protocol,
-        }
-    }
-
     /// The librdkafka options of the consumer.
     pub fn consumer_options(&self) -> Options {
         let mut options = Options::new();
         options.insert("metadata.broker.list".into(), self.brokers.clone());
-        options.insert("auto.offset.reset".into(), self.offset_reset.clone());
         options.insert("enable.auto.commit".into(), self.auto_commit.to_string());
 
         if let Some(group_id) = &self.group_id {
@@ -205,10 +215,16 @@ impl ConsumerConfig {
             overrides.insert("enable.auto.offset.store".into(), "false".into());
         }
 
-        let sasl = sasl_options(Some(self.security_protocol()), self.sasl.as_ref());
+        let security = security_options(self.security_protocol, self.sasl.as_ref());
 
         merge_options(
-            &[&options, &self.custom_options, &sasl, &overrides],
+            &[
+                &options,
+                &security,
+                &self.connection_options,
+                &self.custom_options,
+                &overrides,
+            ],
             PRODUCER_ONLY_CONFIG_OPTIONS,
         )
     }
@@ -216,13 +232,23 @@ impl ConsumerConfig {
     /// The librdkafka options of the producer used to send messages to the dead letter queue.
     pub fn producer_options(&self) -> Options {
         let mut options = Options::new();
-        options.insert("compression.codec".into(), self.compression.clone());
         options.insert("bootstrap.servers".into(), self.brokers.clone());
         options.insert("metadata.broker.list".into(), self.brokers.clone());
 
-        let sasl = sasl_options(Some(self.security_protocol()), self.sasl.as_ref());
+        let security = security_options(self.security_protocol, self.sasl.as_ref());
+        let mut producer_options = merge_options(
+            &[
+                &options,
+                &security,
+                &self.connection_producer_options,
+                &self.custom_options,
+            ],
+            CONSUMER_ONLY_CONFIG_OPTIONS,
+        );
 
-        merge_options(&[&options, &self.custom_options, &sasl], CONSUMER_ONLY_CONFIG_OPTIONS)
+        // Dead letter queue messages are not published in transactions.
+        producer_options.shift_remove("transactional.id");
+        producer_options
     }
 }
 
@@ -232,7 +258,7 @@ mod tests {
 
     #[test]
     fn producer_only_options_are_removed_from_consumer_options() {
-        let mut config = ConsumerConfig::new(&KafkaConfig::default());
+        let mut config = ConsumerConfig::new("default", &ConnectionConfig::new("localhost:9092"));
         config.custom_options.insert("linger.ms".into(), "5".into());
         config.custom_options.insert("session.timeout.ms".into(), "6000".into());
 
@@ -247,7 +273,7 @@ mod tests {
 
     #[test]
     fn offsets_are_stored_after_processing_when_retrying_or_stopping_on_failure() {
-        let mut config = ConsumerConfig::new(&KafkaConfig::default());
+        let mut config = ConsumerConfig::new("default", &ConnectionConfig::new("localhost:9092"));
         assert!(!config.consumer_options().contains_key("enable.auto.offset.store"));
 
         config.failed_message_retries = 2;
@@ -259,8 +285,8 @@ mod tests {
 
     #[test]
     fn sasl_settings_override_the_security_protocol() {
-        let mut config = ConsumerConfig::new(&KafkaConfig::default());
-        config.sasl = Some(Sasl::new("user", "pass", "PLAIN").with_security_protocol("SASL_SSL"));
+        let mut config = ConsumerConfig::new("default", &ConnectionConfig::new("localhost:9092"));
+        config.sasl = Some(Sasl::new("user", "pass", "PLAIN").with_security_protocol(SecurityProtocol::SaslSsl));
 
         let options = config.consumer_options();
 

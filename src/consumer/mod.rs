@@ -139,7 +139,7 @@ impl Consumer {
     pub fn detached() -> Self {
         Self {
             inner: Arc::new(Inner {
-                config: ConsumerConfig::new(&crate::KafkaConfig::default()),
+                config: ConsumerConfig::new("default", &crate::ConnectionConfig::new("localhost:9092")),
                 callbacks: ConfigCallbacks::default(),
                 pipeline: Arc::new(Pipeline {
                     handler: Arc::new(handler::NoopHandler),
@@ -467,7 +467,7 @@ impl Consumer {
             return Ok(());
         }
 
-        let timeout = Duration::from_millis(services.config.consumer_timeout_ms);
+        let timeout = Duration::from_millis(self.inner.config.timeout_ms);
 
         let received: std::result::Result<OwnedMessage, KafkaError> = tokio::select! {
             result = tokio::time::timeout(timeout, state.consumer.recv()) => match result {

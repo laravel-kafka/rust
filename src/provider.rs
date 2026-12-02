@@ -104,7 +104,7 @@ impl KafkaServiceProvider {
 
 impl ServiceProvider for KafkaServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        config.discover(env!("CARGO_CRATE_NAME"), env);
+        config.set(KafkaConfig::from_env(env));
         config.set(Runtime::default());
     }
 
