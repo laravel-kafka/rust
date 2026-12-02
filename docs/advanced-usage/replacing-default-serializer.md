@@ -5,9 +5,9 @@ weight: 1
 
 Producers encode messages with a `MessageSerializer`, and consumers decode them with a `MessageDeserializer`. Out of the box, both are the JSON implementations, `JsonSerializer` and `JsonDeserializer`. The package also ships `RawSerializer` and `RawDeserializer`, which send and receive the payload as is, and Avro implementations behind the `avro` feature.
 
-### Inside a Laravel application
+### For the whole application
 
-`KafkaServiceProvider` binds both services in the container as trait objects, `Arc<dyn MessageSerializer>` and `Arc<dyn MessageDeserializer>`. To replace the defaults for the whole application, bind your own implementation in `with_services`. The callback runs after the providers register their services, so your binding wins:
+`KafkaServiceProvider` binds both services in the container as trait objects, `Arc<dyn MessageSerializer>` and `Arc<dyn MessageDeserializer>`. To replace the defaults for the whole application, bind your own implementations in `with_services`. The callback runs after the providers register their services, so your bindings win:
 
 ```rust no_run
 // src/app.rs
@@ -52,27 +52,40 @@ pub fn configure() -> ApplicationBuilder {
 }
 ```
 
-Every producer and consumer of the application uses these services: the ones built with `kafka::publish()` and `kafka::consumer(..)`, the ones built from an injected `Factory`, and the `#[consumer]` functions run by `kafka:consume`.
+Every producer and consumer of the application uses these services, unless its connection sets its own.
 
-To decode the messages of only some consumers differently, register a named deserializer on the provider, and pick it on the command line:
+### For a single connection
+
+To use a different serializer or deserializer for a single [connection](/advanced-usage/connections), for instance a cluster where messages are encoded with Avro, set them on the connection with `with_serializer` and `with_deserializer`. They fill its `producer.serializer` and `consumer.deserializer` fields:
 
 ```rust no_run
 // src/app.rs
+use std::sync::Arc;
+
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
-use laravel_kafka::KafkaServiceProvider;
-use laravel_kafka::serializers::RawDeserializer;
+use laravel_kafka::serializers::avro::{AvroDeserializer, AvroSchemaRegistry, AvroSerializer, CachedSchemaRegistry};
+use laravel_kafka::{ConnectionConfig, KafkaConfig, KafkaServiceProvider};
 
 pub fn configure() -> ApplicationBuilder {
-    Application::configure().with_providers(|providers| {
-        providers.add(KafkaServiceProvider::new().deserializer("raw", RawDeserializer));
-    })
+    Application::configure()
+        .with_providers(|providers| {
+            providers.add(KafkaServiceProvider::new());
+        })
+        .with_config(|config, _env| {
+            let registry = Arc::new(AvroSchemaRegistry::new(CachedSchemaRegistry::new("http://schema-registry:8081")));
+
+            config.section_mut::<KafkaConfig>().add_connection(
+                "analytics",
+                ConnectionConfig::new("analytics-kafka:9092")
+                    .with_serializer(AvroSerializer::new(registry.clone()))
+                    .with_deserializer(AvroDeserializer::new(registry)),
+            );
+        })
 }
 ```
 
-```bash
-cargo run -- kafka:consume --consumer=store_log --deserializer=raw
-```
+Messages published through `kafka::connection("analytics")`, and consumers of that connection, then use the Avro implementations, while the other connections keep the ones bound in the container. See [custom serializers](/producing-messages/custom-serializers) for mapping the schemas of each topic.
 
 ### Outside a Laravel application
 
@@ -91,17 +104,16 @@ fn main() {
 }
 ```
 
-### For a single producer or consumer
+### For a single message or consumer
 
-You can also change the serializer of one producer, or the deserializer of one consumer built in code, without touching the defaults:
+You can also change the serializer of one message, or the deserializer of one consumer built in code, without touching the defaults:
 
 ```rust no_run
 use laravel_kafka::serializers::{RawDeserializer, RawSerializer};
 use laravel_kafka::{self as kafka, ConsumerMessage};
 
 async fn forward_logs() -> laravel_kafka::Result<()> {
-    kafka::publish()
-        .on_topic("logs")
+    kafka::publish("logs")
         .using_serializer(RawSerializer)
         .with_body("a plain text line")
         .send()
@@ -118,4 +130,4 @@ async fn forward_logs() -> laravel_kafka::Result<()> {
 }
 ```
 
-To write your own implementation, see [custom serializers](/producing-messages/custom-serializers) and [custom deserializers](/consuming-messages/custom-deserializers).
+For a consumer declared with `#[consumer]`, call `using_deserializer` in the `configure` function of a [consumer struct](/consuming-messages/class-structure). To write your own implementation, see [custom serializers](/producing-messages/custom-serializers) and [custom deserializers](/consuming-messages/custom-deserializers).

@@ -3,11 +3,9 @@ title: Writing custom loggers
 weight: 7
 ---
 
-Consumers log their errors through a `Logger`. Inside a Laravel application, the default one is `ReportingLogger`. It reports each failed message through the application's error handler with `laravel::report`, the way failed jobs are reported, so the failure is logged with the current context and reaches the reporters you registered in `with_errors`. Retries of a failed message are logged as warnings instead of being reported. The report names the topic, partition and offset of the message, never its key or payload.
+Consumers log the errors that happen while consuming messages, such as failed messages and errors received from Kafka, through a `Logger`. The default one writes them with the [tracing](https://crates.io/crates/tracing) crate, under the `laravel_kafka` target. Inside a Laravel application, it is `ReportingLogger`, which also logs the retries of a failed message as warnings. Outside an application, it is `TracingLogger`.
 
-Outside an application, the default logger is `TracingLogger`, which writes the errors with the [tracing](https://crates.io/crates/tracing) crate under the `laravel_kafka` target, with the topic, partition, offset, key and payload of the message as fields. `ReportingLogger` falls back to it when it runs outside an application too.
-
-Since failures go through the error handler, you often don't need a logger of your own. To send every failure to an error tracker, register a reporter:
+Failed messages are also reported through the application's error handler with `laravel::report`, the way failed jobs are reported, so they reach the reporters you registered in `with_errors`. The consumer reports them itself, whatever the logger is:
 
 ```rust no_run
 // src/app.rs
@@ -28,9 +26,11 @@ pub fn configure() -> ApplicationBuilder {
 }
 ```
 
+You can replace the logger with your own implementation, to log to a different storage, or to redact information from the logs. This can be useful for organizations that need to comply with data privacy regulations, such as the General Data Protection Regulation (GDPR). `TracingLogger` writes the key and the payload of the failed message, which might contain personally identifiable information. A custom logger can leave them out.
+
 ### Writing a logger
 
-Write a logger when you need more control, for example to keep consumer errors out of your reporters, to change their level, or to log fields of the message. A logger is any type that implements the `laravel_kafka::logger::Logger` trait, which has a single `error` method:
+A logger is any type that implements the `laravel_kafka::logger::Logger` trait, which has a single `error` method receiving the Kafka message, the error, and a prefix describing where the error happened:
 
 ```rust no_run
 use std::fmt::Display;
@@ -38,26 +38,26 @@ use std::fmt::Display;
 use laravel_kafka::ConsumerMessage;
 use laravel_kafka::logger::Logger;
 
-pub struct WarningLogger;
+pub struct RedactingLogger;
 
-impl Logger for WarningLogger {
+impl Logger for RedactingLogger {
     fn error(&self, message: Option<&ConsumerMessage>, error: Option<&dyn Display>, prefix: &str) {
         let error = error.map(ToString::to_string).unwrap_or_default();
 
         match message {
-            Some(message) => tracing::warn!(
+            Some(message) => tracing::error!(
                 topic = message.topic_name(),
                 partition = message.partition(),
                 offset = message.offset(),
                 "[{prefix}] Error to consume message: {error}"
             ),
-            None => tracing::warn!("[{prefix}] Error to consume message: {error}"),
+            None => tracing::error!("[{prefix}] Error to consume message: {error}"),
         }
     }
 }
 ```
 
-The message is `None` when the error happened before a message was received. The prefix tells where the error happened: `ERROR` when a handler fails, `RETRY` before a failed message is retried, `HANDLER_EXCEPTION` when the `failed` hook of a consumer fails with another error, `AUTO_COMMIT` and `COMMIT_ERROR` when a commit fails, and `CONSUMER` for errors received from Kafka. The method is synchronous and runs on the consumer's task, so it should not block.
+The message is `None` when the error happened before a message was received. The prefix tells where the error happened: `ERROR` when a message is handled as failed, `RETRY` before a failed message is retried, and `CONSUMER` for errors received from Kafka. The method is synchronous and runs on the consumer's task, so it should not block.
 
 Then bind it in `with_services` as `Arc<dyn Logger>`. The callback runs after the providers register their services, so your binding replaces `ReportingLogger`:
 
@@ -71,11 +71,11 @@ use laravel::foundation::ApplicationBuilder;
 use laravel_kafka::logger::Logger;
 use laravel_kafka::{ConsumerMessage, KafkaServiceProvider};
 
-pub struct WarningLogger;
+pub struct RedactingLogger;
 
-impl Logger for WarningLogger {
+impl Logger for RedactingLogger {
     fn error(&self, _message: Option<&ConsumerMessage>, error: Option<&dyn Display>, prefix: &str) {
-        tracing::warn!(error = error.map(ToString::to_string), "[{prefix}] Error to consume message");
+        tracing::error!(error = error.map(ToString::to_string), "[{prefix}] Error to consume message");
     }
 }
 
@@ -85,7 +85,7 @@ pub fn configure() -> ApplicationBuilder {
             providers.add(KafkaServiceProvider::new());
         })
         .with_services(|services| {
-            services.instance_as(Arc::new(WarningLogger) as Arc<dyn Logger>);
+            services.instance_as(Arc::new(RedactingLogger) as Arc<dyn Logger>);
         })
 }
 ```
@@ -111,4 +111,4 @@ fn main() {
 }
 ```
 
-The logger only receives the errors of consumers. librdkafka's own logs are written with `tracing` under the `librdkafka` target, and you can replace them per producer or consumer with `with_log_cb`.
+The logger only receives the errors of consumers. librdkafka's own logs are written with `tracing` under the `librdkafka` target, and you can replace them with the `on_log` callback of a consumer builder or a [connection](/advanced-usage/connections).

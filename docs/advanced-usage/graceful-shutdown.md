@@ -3,15 +3,17 @@ title: Graceful shutdown
 weight: 2
 ---
 
-Stopping consumers gracefully ensures you don't kill a process halfway through processing a message. When a consumer is asked to stop, it finishes the message it is handling, closes its connection (which commits the stored offsets and leaves the consumer group) and returns.
+Stopping consumers gracefully ensures you don't kill a process halfway through processing a consumed message. When a consumer is asked to stop, it finishes the message it is handling, stops consuming, and closes, which commits the stored offsets (with auto commit) and leaves the consumer group.
 
 ### The `kafka:consume` command
 
 The `kafka:consume` command stops gracefully on its own. It traps Ctrl+C and, on Unix, `SIGTERM` through the console, so a consumer declared with `#[consumer]` finishes its current message before the command exits:
 
 ```bash
-cargo run -- kafka:consume --consumer=store_order
+laravel kafka:consume store_order
 ```
+
+Process monitors such as Supervisor send a signal and wait for the process to exit before killing it. Make sure they wait longer than the time your handler takes to process a message, see [running consumers in production](/advanced-usage/running-consumers-in-production).
 
 ### Inside your own command
 
@@ -43,7 +45,7 @@ pub async fn consume_orders(console: &mut Console) -> laravel::Result<()> {
 fn main() {}
 ```
 
-Laravel discovers the command in your `app` crate, like any other `#[command]` function. `kafka:consume` stops its consumers the same way.
+Laravel discovers the command in your `app` crate, like any other `#[command]` function. `kafka:consume` stops its consumers the same way. A consumer stopped by the future given to `consume_until` stops with the `StopReason::Signal` reason.
 
 ### Outside an application
 
@@ -69,45 +71,13 @@ async fn main() -> laravel_kafka::Result<()> {
 
 The signal handlers are registered with tokio, which keeps them for the lifetime of the process. Once a consumer ran, the process no longer exits on `SIGINT` by itself, so make sure your program returns once `consume()` does. If your process already handles these signals, use `without_signal_handling()` and `consume_until` as shown above.
 
-### Restarting consumers
+### Signals while retrying a message
 
-When you deploy new code, long running consumers keep running the old code until they are restarted. The `kafka:restart-consumers` command asks every consumer to stop after the message it is handling:
-
-```bash
-cargo run -- kafka:restart-consumers
-```
-
-Consumers do not restart themselves. They stop, and `kafka:consume` exits, so run them under a process monitor such as Supervisor or systemd, which starts them again with the new code.
-
-Inside a Laravel application, the signal is stored with `CacheRestartSignalStore` in the default cache store, under the `laravel-kafka:consumer:restart` key, like the PHP package does. Each consumer checks it between messages, at most once per second. The `memory` cache store is not shared between processes, so for the signal to reach every consumer, set `CACHE_STORE` to a store every server shares, such as `database` or `redis`:
-
-```bash
-CACHE_STORE=redis
-```
-
-Outside an application, the signal is stored in the file at `KafkaConfig::restart_signal_path` (`KAFKA_RESTART_SIGNAL_PATH`). Send it with the restart signal store of the factory:
-
-```rust no_run
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use laravel_kafka as kafka;
-use laravel_kafka::restart::RestartSignalStore;
-
-async fn restart_consumers() -> laravel_kafka::Result<()> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default();
-
-    kafka::factory().restart_signal_store().signal_restart(now).await
-}
-```
-
-To store the signal somewhere else, implement the `RestartSignalStore` trait and bind it as `Arc<dyn RestartSignalStore>` in `with_services`, or pass it to `Factory::with_restart_signal_store` outside an application.
+When the consumer is asked to stop while a failed message is being [retried](/consuming-messages/handling-failed-messages), the retries left are skipped and the message is handled as failed: it is sent to the dead letter queue, skipped, or stops the consumer. A wait between two attempts is not interrupted, so the consumer may make one more attempt first.
 
 ### Running callbacks when the consumer stops
 
-If a consumer you build in code needs to do some work when it stops consuming messages, use `on_stop_consuming`. The callback runs once the consumer stops without an error:
+If a consumer you build in code needs to run some code when it stops consuming messages, use `on_stop_consuming`. The callback runs when the consumer stops normally, for instance after a signal or once it reached the limits set with `stop_after_messages` or `stop_after_seconds`, but not when it stops because of an error. It runs before the consumer closes and leaves its consumer group:
 
 ```rust no_run
 use laravel_kafka::{self as kafka, ConsumerMessage};
@@ -118,7 +88,7 @@ async fn print_order(message: ConsumerMessage) {
 
 async fn consume_orders() -> laravel_kafka::Result<()> {
     kafka::consumer(["orders"])
-        .with_consumer_group_id("orders")
+        .with_group_id("orders")
         .with_handler(print_order)
         .on_stop_consuming(|| {
             println!("The consumer stopped");
@@ -128,3 +98,7 @@ async fn consume_orders() -> laravel_kafka::Result<()> {
         .await
 }
 ```
+
+For a consumer declared with `#[consumer]`, register the callback in the `configure` function of a [consumer struct](/consuming-messages/class-structure).
+
+To run code whenever any consumer stops, including when it stops because of an error, listen to the `ConsumerStopped` [event](/advanced-usage/events). Its `reason` field tells why the consumer stopped.

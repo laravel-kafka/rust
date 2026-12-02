@@ -3,24 +3,18 @@ title: Sending multiple messages with the same producer
 weight: 9
 ---
 
-`send()` creates a producer, publishes one message and waits for its delivery. To send several messages over the same connection, build the producer once with `build()`, and publish each message with `produce`:
+Every [connection](/advanced-usage/connections) has a single producer, created the first time you publish a message and shared by every message published through that connection afterwards. You don't need to do anything to reuse it:
 
 ```rust no_run
-use laravel_kafka::{self as kafka, Message};
+use laravel_kafka as kafka;
+use serde_json::json;
 
-async fn publish_orders() -> laravel_kafka::Result<()> {
-    let producer = kafka::publish()
-        .with_config_option("linger.ms", 5)
-        .build()
-        .await?;
-
-    for id in 1..=10 {
-        producer
-            .produce(
-                Message::create("orders")
-                    .with_key(format!("order-{id}"))
-                    .with_body_key("id", id),
-            )
+async fn publish_orders(ids: &[u64]) -> laravel_kafka::Result<()> {
+    for id in ids {
+        kafka::publish("orders")
+            .with_key(id.to_string())
+            .with_body(json!({ "id": id }))
+            .send()
             .await?;
     }
 
@@ -28,25 +22,22 @@ async fn publish_orders() -> laravel_kafka::Result<()> {
 }
 ```
 
-Each message needs its own topic, set with `Message::create` or `on_topic`, since `produce` does not use the topic of the builder. The producer is cheap to clone, and every clone uses the same connection, so you can share it between tasks.
-
-`produce` waits for the delivery of each message. To let librdkafka batch messages instead, use the async producer, which is created once and reused by every `kafka::async_publish()` call. Sending does not wait for delivery, so flush before your program exits:
+`send` queues each message on the producer, and librdkafka delivers them in the background, batching them as it sees fit. The queued messages are flushed regularly, see [running consumers in production](/advanced-usage/running-consumers-in-production) for when. If you need to wait until all of them are delivered before moving on, call `kafka::flush()`, which flushes every connection and returns the first delivery failure:
 
 ```rust no_run
 use laravel_kafka as kafka;
+use serde_json::json;
 
-async fn publish_orders() -> laravel_kafka::Result<()> {
-    for id in 1..=10 {
-        kafka::async_publish()
-            .on_topic("orders")
-            .with_body_key("id", id)
-            .send()
-            .await?;
+async fn publish_orders(ids: &[u64]) -> laravel_kafka::Result<()> {
+    for id in ids {
+        kafka::publish("orders").with_body(json!({ "id": id })).send().await?;
     }
 
-    // Wait for the delivery of every message sent with the async producer.
+    // Wait for the delivery of every queued message.
     kafka::flush().await
 }
 ```
 
-To reuse the same settings for many producers, write a function that returns a preconfigured builder, as shown in [setting global configurations](/advanced-usage/setting-global-configuration).
+To flush a single connection, call `flush` on it, such as `kafka::connection("analytics").flush().await`. To wait for the delivery of each message as it is sent, publish it with `kafka::publish_sync` instead, which is slower, since messages are no longer delivered in batches.
+
+The producer of a connection is also available directly, with `Connection::producer()`. It is cheap to clone, and every clone uses the same librdkafka producer.
