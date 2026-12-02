@@ -208,6 +208,12 @@ pub struct ConsumerMessage {
     timestamp: Option<i64>,
     payload: Option<Vec<u8>>,
     raw_key: Option<Vec<u8>>,
+    #[serde(default = "first_attempt")]
+    attempts: u32,
+}
+
+fn first_attempt() -> u32 {
+    1
 }
 
 impl ConsumerMessage {
@@ -233,6 +239,7 @@ impl ConsumerMessage {
             timestamp: None,
             payload: None,
             raw_key: None,
+            attempts: 1,
         }
     }
 
@@ -286,6 +293,19 @@ impl ConsumerMessage {
     pub fn with_payload(mut self, payload: impl Into<Vec<u8>>) -> Self {
         self.payload = Some(payload.into());
         self
+    }
+
+    /// Set the number of the attempt handling the message.
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts.max(1);
+        self
+    }
+
+    /// How many times the handler was called with this message, counting this call. It is 1
+    /// unless failed messages are retried, see
+    /// [`ConsumerBuilder::retry_failed_messages`](crate::ConsumerBuilder::retry_failed_messages).
+    pub fn attempts(&self) -> u32 {
+        self.attempts
     }
 
     /// Set the raw key, as received from Kafka.
@@ -404,6 +424,7 @@ impl ConsumerMessage {
             timestamp: message.timestamp().to_millis(),
             payload: message.payload().map(<[u8]>::to_vec),
             raw_key,
+            attempts: 1,
         }
     }
 }
