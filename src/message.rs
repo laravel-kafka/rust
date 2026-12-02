@@ -31,6 +31,10 @@ macro_rules! headers {
 
 /// A message to be published to Kafka.
 ///
+/// Every message gets an id when it is created, stored in the header named by
+/// [`KafkaConfig::message_id_key`](crate::KafkaConfig::message_id_key). The id stays the same
+/// for the whole life of the message, and it is the one sent to Kafka.
+///
 /// ```
 /// use laravel_kafka::Message;
 /// use serde_json::json;
@@ -39,10 +43,10 @@ macro_rules! headers {
 ///     .on_topic("orders")
 ///     .with_key("order-1")
 ///     .with_header("x-source", "checkout")
-///     .with_body_key("id", 1)
-///     .with_body_key("total", 99.9);
+///     .with_body(json!({"id": 1, "total": 99.9}));
 ///
 /// assert_eq!(message.body(), &json!({"id": 1, "total": 99.9}));
+/// assert!(message.message_id().is_some());
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -51,6 +55,7 @@ pub struct Message {
     headers: Headers,
     body: Value,
     key: Option<Value>,
+    id_key: String,
 }
 
 impl Default for Message {
@@ -62,12 +67,17 @@ impl Default for Message {
 impl Message {
     /// Create a new message, published to an unassigned partition.
     pub fn new() -> Self {
+        let id_key = crate::facade::message_id_key();
+        let mut headers = Headers::new();
+        headers.insert(id_key.clone(), uuid::Uuid::new_v4().to_string());
+
         Self {
             topic_name: None,
             partition: None,
-            headers: Headers::new(),
+            headers,
             body: Value::Object(Map::new()),
             key: None,
+            id_key,
         }
     }
 
@@ -88,49 +98,29 @@ impl Message {
         self
     }
 
-    /// Set a key of the message body.
-    pub fn with_body_key(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
-        self.set_body_key(key, value);
-        self
-    }
-
-    pub(crate) fn set_body_key(&mut self, key: impl Into<String>, value: impl Serialize) {
-        let value = serde_json::to_value(value).unwrap_or(Value::Null);
-
-        if !self.body.is_object() {
-            self.body = Value::Object(Map::new());
-        }
-
-        if let Value::Object(map) = &mut self.body {
-            map.insert(key.into(), value);
-        }
-    }
-
-    /// Remove a key of the message body.
-    pub fn forget_body_key(mut self, key: &str) -> Self {
-        if let Value::Object(map) = &mut self.body {
-            map.remove(key);
-        }
-
-        self
-    }
-
     /// Set the message body. Anything serializable can be used as the body.
     pub fn with_body(mut self, body: impl Serialize) -> Self {
         self.body = serde_json::to_value(body).unwrap_or(Value::Null);
         self
     }
 
-    /// Replace the message headers.
+    /// Replace the message headers. The message id is kept, unless the headers contain one.
     pub fn with_headers<K, V>(mut self, headers: impl IntoIterator<Item = (K, V)>) -> Self
     where
         K: Into<String>,
         V: ToString,
     {
+        let id = self.headers.shift_remove(&self.id_key);
+
         self.headers = headers
             .into_iter()
             .map(|(key, value)| (key.into(), value.to_string()))
             .collect();
+
+        if let Some(id) = id {
+            self.headers.entry(self.id_key.clone()).or_insert(id);
+        }
+
         self
     }
 
@@ -180,13 +170,14 @@ impl Message {
         self.key.as_ref().and_then(Value::as_str)
     }
 
-    /// The message identifier, set by the producer when the message is published.
-    pub fn message_identifier(&self, message_id_key: &str) -> Result<&str> {
-        self.header(message_id_key).ok_or(Error::MessageIdNotSet)
+    /// The id of the message, generated when it was created.
+    pub fn message_id(&self) -> Option<&str> {
+        self.header(&self.id_key)
     }
 
-    pub(crate) fn headers_mut(&mut self) -> &mut Headers {
-        &mut self.headers
+    /// The name of the header holding the message id.
+    pub fn message_id_key(&self) -> &str {
+        &self.id_key
     }
 
     pub(crate) fn set_topic_if_missing(&mut self, topic: &str) {
@@ -532,20 +523,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn body_keys_are_set_on_an_object_body() {
-        let message = Message::new()
-            .with_body_key("id", 1)
-            .with_body_key("name", "Mateus")
-            .forget_body_key("id");
+    fn messages_get_an_id_when_they_are_created() {
+        let message = Message::new();
+        let id = message.message_id().unwrap().to_owned();
 
-        assert_eq!(message.body(), &json!({"name": "Mateus"}));
-    }
+        assert_eq!(message.header(crate::config::DEFAULT_MESSAGE_ID_KEY), Some(id.as_str()));
+        assert_ne!(Message::new().message_id(), Some(id.as_str()));
 
-    #[test]
-    fn body_keys_replace_non_object_bodies() {
-        let message = Message::new().with_body("text").with_body_key("id", 1);
+        let message = message.with_headers([("x-source", "checkout")]);
+        assert_eq!(message.message_id(), Some(id.as_str()));
+        assert_eq!(message.header("x-source"), Some("checkout"));
 
-        assert_eq!(message.body(), &json!({"id": 1}));
+        let message = message.with_headers([(crate::config::DEFAULT_MESSAGE_ID_KEY, "given")]);
+        assert_eq!(message.message_id(), Some("given"));
     }
 
     #[test]

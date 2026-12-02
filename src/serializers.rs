@@ -118,7 +118,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_json_serializer_encodes_the_body() {
-        let message = Message::create("topic").with_key("key").with_body_key("id", 1);
+        let message = Message::create("topic")
+            .with_key("key")
+            .with_body(serde_json::json!({"id": 1}));
         let serialized = JsonSerializer.serialize(&message).await.unwrap();
 
         assert_eq!(serialized.payload.unwrap(), br#"{"id":1}"#);
