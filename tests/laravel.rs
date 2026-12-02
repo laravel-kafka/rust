@@ -12,7 +12,10 @@ use common::{Orders, order};
 use laravel::console::Signal;
 use laravel::container::Inject;
 use laravel::testing::prelude::*;
-use laravel_kafka::events::{MessageConsumed, MessagePublished, PublishingMessage, StartedConsumingMessage};
+use laravel_kafka::events::{
+    ConsumerStarting, ConsumerStopped, MessageConsumed, MessageFailed, MessagePublished, MessageSentToDlq,
+    MessageSkipped, PublishingMessage, RetryingMessage, StartedConsumingMessage,
+};
 use laravel_kafka::queue::HandleMessage;
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
@@ -20,7 +23,8 @@ use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore};
 use laravel_kafka::serializers::MessageDeserializer;
 use laravel_kafka::{
     self as kafka, CacheRestartSignalStore, Conditionable, ConnectionConfig, Consumer, ConsumerMessage,
-    ConsumerOptions, ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider, Message, consumer,
+    ConsumerOptions, ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider, Message, StopReason,
+    consumer,
 };
 
 #[consumer(topics = ["orders"], group_id = "orders", retries = 2, backoff = 0.seconds())]
@@ -273,9 +277,13 @@ async fn injecting_services_outside_an_application_fails_the_message() {
         .await
         .unwrap_err();
 
+    let laravel_kafka::Error::StoppedOnFailure { source, .. } = error else {
+        panic!("expected the consumer to stop on the failure, got {error:?}");
+    };
+
     assert!(
-        error.to_string().contains("must run inside a Laravel application"),
-        "{error}"
+        source.message().contains("must run inside a Laravel application"),
+        "{source}"
     );
 }
 
@@ -308,7 +316,7 @@ async fn handler_errors_keep_their_code_and_type_through_laravel_errors() {
         .await
         .unwrap_err();
 
-    let laravel_kafka::Error::Handler(error) = error else {
+    let laravel_kafka::Error::StoppedOnFailure { source: error, .. } = error else {
         panic!("expected a handler error, got {error:?}");
     };
 
@@ -324,7 +332,7 @@ async fn handler_errors_keep_their_code_and_type_through_laravel_errors() {
         .await
         .unwrap_err();
 
-    let laravel_kafka::Error::Handler(error) = error else {
+    let laravel_kafka::Error::StoppedOnFailure { source: error, .. } = error else {
         panic!("expected a handler error, got {error:?}");
     };
 
@@ -409,7 +417,7 @@ async fn the_restart_command_stores_the_signal_in_the_cache(app: Application) {
         .assert_successful()
         .assert_error_output_contains("Kafka consumers restart signal sent.");
 
-    assert!(CacheRestartSignalStore.last_restart().await.unwrap() > 0);
+    assert!(CacheRestartSignalStore.last_restart(None).await.unwrap() > 0);
 }
 
 #[laravel::test(app = common::create)]
@@ -501,9 +509,9 @@ async fn the_application_replaces_the_services_kafka_uses() {
                 .unwrap();
 
             kafka::consumer([topic.as_str()])
-                .with_consumer_group_id("services")
-                .with_max_messages(1)
-                .with_max_time(20)
+                .with_group_id("services")
+                .stop_after_messages(1)
+                .stop_after_seconds(20)
                 .with_handler(move |message: ConsumerMessage| {
                     let seen = seen.clone();
                     async move {
@@ -552,7 +560,7 @@ async fn consumers_stop_when_the_restart_signal_changes() {
         .application()
         .scope(async || {
             let consumer = kafka::consumer([topic.as_str()])
-                .with_consumer_group_id("restarts")
+                .with_group_id("restarts")
                 .with_handler(|_message: ConsumerMessage| async {})
                 .without_signal_handling()
                 .build()
@@ -562,7 +570,7 @@ async fn consumers_stop_when_the_restart_signal_changes() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 kafka::factory()
                     .restart_signal_store()
-                    .signal_restart(i64::MAX)
+                    .signal_restart(None, i64::MAX)
                     .await
                     .unwrap();
             };
@@ -637,4 +645,157 @@ async fn queued_messages_are_retried_then_fail(app: Application) {
     app.job(failing()).attempt(1).await.assert_released_after(5.seconds());
     app.job(failing()).attempt(2).await.assert_released_after(5.seconds());
     app.job(failing()).attempt(3).await.assert_failed();
+}
+
+fn failing_order(offset: i64) -> ConsumerMessage {
+    ConsumerMessage::new("orders")
+        .with_offset(offset)
+        .with_key("order-1")
+        .with_body(json!({ "fail": true }))
+}
+
+async fn fail_marked_orders(message: ConsumerMessage) -> laravel::Result<()> {
+    if message.body()["fail"] == true {
+        return Err(HandlerError::msg("The order is invalid")
+            .with_code(422)
+            .with_context("order_id", "1")
+            .into());
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn failed_messages_dispatch_the_retrying_failed_and_skipped_events() {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(0), order(1)]);
+
+    kafka::consumer(["orders"])
+        .with_name("orders-consumer")
+        .with_handler(fail_marked_orders)
+        .retry_failed_messages(2, Duration::ZERO)
+        .skip_failed_messages()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    events
+        .assert_dispatched_times::<ConsumerStarting>(1)
+        .assert_dispatched_times::<StartedConsumingMessage>(2)
+        .assert_dispatched_times::<RetryingMessage>(2)
+        .assert_dispatched_where::<RetryingMessage>(|event| event.message.attempts() == 2)
+        .assert_dispatched_where::<MessageFailed>(|event| {
+            event.message.attempts() == 3 && event.error.code() == 422 && event.consumer.name() == "orders-consumer"
+        })
+        .assert_dispatched_where::<MessageSkipped>(|event| event.message.offset() == 0)
+        .assert_dispatched_where::<MessageConsumed>(|event| event.message.body()["id"] == 1)
+        .assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::Empty && event.error.is_none())
+        .assert_not_dispatched::<MessageSentToDlq>();
+}
+
+#[laravel::test(app = common::create)]
+async fn a_consumer_stopping_on_a_failure_dispatches_the_stop_reason() {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(0), order(1)]);
+
+    let error = kafka::consumer(["orders"])
+        .with_handler(fail_marked_orders)
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, laravel_kafka::Error::StoppedOnFailure { .. }));
+
+    events
+        .assert_dispatched_times::<MessageFailed>(1)
+        .assert_not_dispatched::<MessageSkipped>()
+        .assert_not_dispatched::<MessageConsumed>()
+        .assert_dispatched_where::<ConsumerStopped>(|event| {
+            event.reason == StopReason::Failed
+                && event.error.as_deref().is_some_and(|error| error.contains("offset [0]"))
+        });
+}
+
+#[laravel::test(app = common::create)]
+async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers() {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(7).with_header("laravel-kafka::message-id", "message-7")]);
+
+    kafka::consumer(["orders"])
+        .with_handler(fail_marked_orders)
+        .with_dlq()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    events.assert_dispatched_where::<MessageSentToDlq>(|event| {
+        event.topic == "orders-dlq"
+            && event.message.offset() == 7
+            && event.message_identifier() == "message-7"
+            && event.key.as_deref() == Some(b"order-1".as_slice())
+            && event.payload.as_deref() == Some(br#"{"fail":true}"#.as_slice())
+            && event.headers.get("kafka_throwable_message").map(String::as_str) == Some("The order is invalid")
+            && event.headers.get("kafka_throwable_code").map(String::as_str) == Some("422")
+            && event.headers.get("order_id").map(String::as_str) == Some("1")
+            && event.error.code() == 422
+    });
+}
+
+#[laravel::test(app = common::create)]
+async fn consumers_stopped_by_their_handler_report_the_requested_reason() {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2)]);
+
+    kafka::consumer(["orders"])
+        .with_handler(|_message: ConsumerMessage, consumer: Consumer| async move {
+            consumer.stop_consuming();
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    events
+        .assert_dispatched_times::<MessageConsumed>(1)
+        .assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::Requested);
+
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order(1), order(2), order(3)]);
+
+    kafka::consumer(["orders"])
+        .stop_after_messages(2)
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    events.assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::MessageLimit);
+}
+
+#[laravel::test(app = common::create)]
+async fn restart_signals_are_stored_for_every_consumer_or_by_name() {
+    let store = CacheRestartSignalStore;
+
+    store.signal_restart(None, 100).await.unwrap();
+    store.signal_restart(Some("orders"), 200).await.unwrap();
+
+    assert_eq!(store.last_restart_of("orders").await.unwrap(), 200);
+    assert_eq!(store.last_restart_of("payments").await.unwrap(), 100);
+
+    let named: Option<i64> = laravel::cache::get(&laravel_kafka::restart::restart_cache_key(Some("orders")))
+        .await
+        .unwrap();
+    assert_eq!(named, Some(200));
 }

@@ -45,8 +45,8 @@ async fn drain(factory: &Factory, topic: &str) -> Vec<ConsumerMessage> {
     factory
         .consumer([topic])
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(60)
+        .stop_when_empty()
+        .stop_after_seconds(60)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
@@ -114,8 +114,7 @@ async fn a_stopped_consumer_leaves_the_failed_message_for_the_next_consumer() {
 
     let error = factory
         .consumer([topic.as_str()])
-        .stop_on_failure(true)
-        .with_max_time(60)
+        .stop_after_seconds(60)
         .with_handler(|message: ConsumerMessage, _consumer: Consumer| async move {
             match message.body()["id"].as_i64() {
                 Some(1) => Err(HandlerError::msg("failed").into()),
@@ -163,8 +162,8 @@ async fn failed_messages_reach_the_dead_letter_queue() {
         .consumer([topic.as_str()])
         .with_dlq()
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(60)
+        .stop_when_empty()
+        .stop_after_seconds(60)
         .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
             let counter = counter.clone();
             async move {
@@ -239,8 +238,8 @@ async fn avro_messages_round_trip_through_the_schema_registry() {
         .consumer([topic.as_str()])
         .using_deserializer(AvroDeserializer::new(registry))
         .with_option("enable.partition.eof", true)
-        .stop_after_last_message(true)
-        .with_max_time(60)
+        .stop_when_empty()
+        .stop_after_seconds(60)
         .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
             let handled = handled.clone();
             async move {
