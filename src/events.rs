@@ -233,18 +233,20 @@ pub struct OffsetCommitFailed {
 pub struct StatisticsReported {
     pub statistics: rdkafka::Statistics,
     pub connection: String,
-    /// The consumer that reported the statistics.
+    /// The consumer that reported the statistics, or `None` when the producer of the
+    /// connection reported them.
     pub consumer: Option<Consumer>,
 }
 
-/// Dispatched when librdkafka reports an error of a consumer that is not tied to a message, such
-/// as brokers that can't be reached. librdkafka recovers from most of them by itself.
+/// Dispatched when librdkafka reports an error of a consumer or a producer that is not tied to a
+/// message, such as brokers that can't be reached. librdkafka recovers from most of them by itself.
 #[derive(Clone, Debug, laravel::event::Event)]
 pub struct KafkaErrorOccurred {
     pub error_code: Option<i32>,
     pub reason: String,
     pub connection: String,
-    /// The consumer that reported the error.
+    /// The consumer that reported the error, or `None` when the producer of the connection
+    /// reported it.
     pub consumer: Option<Consumer>,
 }
 

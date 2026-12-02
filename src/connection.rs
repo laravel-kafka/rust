@@ -9,8 +9,9 @@ use rdkafka::topic_partition_list::{Offset as RdOffset, TopicPartitionList};
 
 use crate::config::{ConnectionConfig, Options, client_config};
 use crate::consumer::ConsumerBuilder;
-use crate::context::{ConfigCallbacks, DeliveryReport, KafkaContext};
+use crate::context::{ConfigCallbacks, ConsumerEvents, DeliveryReport, KafkaContext};
 use crate::error::{Error, Result};
+use crate::events::{KafkaErrorOccurred, StatisticsReported};
 use crate::factory::Services;
 use crate::producer::{PendingMessage, Producer, ProducerBackend, run_blocking};
 use crate::testing;
@@ -154,8 +155,11 @@ impl Connection {
         }
 
         let callbacks = self.callbacks();
-        let kafka = client_config(&self.inner.config.producer_client_options())
-            .create_with_context(KafkaContext::new(callbacks.clone()))?;
+        let context = match ProducerSignals::capture(&self.inner.name) {
+            Some(signals) => KafkaContext::for_client(callbacks.clone(), Arc::new(signals)),
+            None => KafkaContext::new(callbacks.clone()),
+        };
+        let kafka = client_config(&self.inner.config.producer_client_options()).create_with_context(context)?;
         let created = Producer::new(
             &self.inner.name,
             ProducerBackend::Kafka(kafka),
@@ -428,5 +432,65 @@ impl Connection {
         set(&mut self.inner.callbacks.lock().unwrap_or_else(PoisonError::into_inner));
 
         self
+    }
+}
+
+/// Dispatches the statistics and errors librdkafka reports for the producer of a connection.
+/// librdkafka reports them outside the task publishing, so the events are dispatched on the
+/// runtime, in the context the producer was created in.
+struct ProducerSignals {
+    connection: String,
+    runtime: tokio::runtime::Handle,
+    context: laravel::context::Context,
+}
+
+impl ProducerSignals {
+    /// The signals of a producer created inside a Laravel application, on a tokio runtime.
+    fn capture(connection: &str) -> Option<Self> {
+        Some(Self {
+            connection: connection.to_owned(),
+            runtime: tokio::runtime::Handle::try_current().ok()?,
+            context: laravel::context::Context::current()?,
+        })
+    }
+}
+
+impl ConsumerEvents for ProducerSignals {
+    fn partitions_assigned(&self, _partitions: &[crate::message::TopicPartition], _default_assignment: bool) {}
+
+    fn partitions_revoking(&self, _partitions: &[crate::message::TopicPartition]) {}
+
+    fn partitions_revoked(&self, _partitions: &[crate::message::TopicPartition]) {}
+
+    fn offsets_committed(
+        &self,
+        _result: &rdkafka::error::KafkaResult<()>,
+        _partitions: &[crate::message::TopicPartition],
+    ) {
+    }
+
+    fn statistics(&self, statistics: &rdkafka::Statistics) {
+        crate::events::dispatch_from_callback(
+            &self.runtime,
+            &self.context,
+            StatisticsReported {
+                statistics: statistics.clone(),
+                connection: self.connection.clone(),
+                consumer: None,
+            },
+        );
+    }
+
+    fn error(&self, error: &rdkafka::error::KafkaError, reason: &str) {
+        crate::events::dispatch_from_callback(
+            &self.runtime,
+            &self.context,
+            KafkaErrorOccurred {
+                error_code: error.rdkafka_error_code().map(|code| code as i32),
+                reason: reason.to_owned(),
+                connection: self.connection.clone(),
+                consumer: None,
+            },
+        );
     }
 }

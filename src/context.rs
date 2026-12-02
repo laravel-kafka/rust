@@ -54,8 +54,9 @@ pub(crate) struct ConfigCallbacks {
     pub(crate) delivery_report: Option<DeliveryReportCallback>,
 }
 
-/// What a consumer does when librdkafka reports a rebalance, a commit, statistics or an error:
-/// it calls the partition callbacks of its builder, and dispatches the events.
+/// What a client does when librdkafka reports a rebalance, a commit, statistics or an error.
+/// A consumer calls the partition callbacks of its builder and dispatches the events, and a
+/// producer dispatches the statistics and error events.
 pub(crate) trait ConsumerEvents: Send + Sync {
     /// Partitions were assigned. `default_assignment` is false when a rebalance callback
     /// assigned them instead of the consumer.
@@ -96,6 +97,11 @@ impl KafkaContext {
             callbacks,
             consumer: Some(consumer),
         }
+    }
+
+    /// The context of a producer, which reports its statistics and errors to `signals`.
+    pub(crate) fn for_client(callbacks: ConfigCallbacks, signals: Arc<dyn ConsumerEvents>) -> Self {
+        Self::for_consumer(callbacks, signals)
     }
 }
 
