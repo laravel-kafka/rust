@@ -1668,6 +1668,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "tokio",
  "tracing",
  "tracing-subscriber",
