@@ -194,7 +194,7 @@ async fn fake_consumers_respect_the_max_messages_limit() {
     fake.should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
 
     let consumer = kafka::consumer(["orders"])
-        .with_max_messages(2)
+        .stop_after_messages(2)
         .with_handler(|_message: ConsumerMessage, _consumer: Consumer| async { Ok(()) })
         .build()
         .unwrap();
@@ -289,7 +289,11 @@ async fn handler_errors_are_returned_by_fake_consumers() {
 
     let error = consumer.consume().await.unwrap_err();
 
-    assert_eq!(error.to_string(), "rejected");
+    let laravel_kafka::Error::StoppedOnFailure { source, topic, .. } = error else {
+        panic!("expected the consumer to stop on the failure, got {error:?}");
+    };
+    assert_eq!(source.message(), "rejected");
+    assert_eq!(topic, "orders");
 }
 
 struct CountOrders(Arc<AtomicUsize>);
@@ -318,44 +322,6 @@ async fn handler_types_can_be_used() {
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 
-struct QueuedHandler(Arc<AtomicUsize>);
-
-#[async_trait]
-impl Handler for QueuedHandler {
-    async fn handle(&self, _message: ConsumerMessage, _consumer: Consumer) -> HandlerResult {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn should_queue(&self) -> Option<QueueOptions> {
-        Some(QueueOptions::new().on_queue("kafka"))
-    }
-}
-
-#[tokio::test]
-async fn queued_handlers_run_in_the_background() {
-    let fake = kafka::fake();
-    fake.should_receive_message(ConsumerMessage::new("orders"));
-
-    let count = Arc::new(AtomicUsize::new(0));
-    let consumer = kafka::consumer(["orders"])
-        .using_handler(QueuedHandler(count.clone()))
-        .build()
-        .unwrap();
-
-    consumer.consume().await.unwrap();
-
-    for _ in 0..100 {
-        if count.load(Ordering::SeqCst) == 1 {
-            return;
-        }
-
-        tokio::task::yield_now().await;
-    }
-
-    panic!("The queued handler did not run.");
-}
-
 #[tokio::test]
 async fn builders_are_conditionable() {
     let fake = kafka::fake();
@@ -368,6 +334,25 @@ async fn builders_are_conditionable() {
         .unwrap();
 
     fake.assert_published_where(|message| message.body() == &json!({"applied": true}));
+}
+
+#[test]
+fn the_dlq_may_be_set_before_subscribing() {
+    let consumer = kafka::create_consumer()
+        .with_dlq()
+        .subscribe(["orders", "payments"])
+        .build()
+        .unwrap();
+
+    assert_eq!(consumer.config().dlq(), Some("orders-dlq"));
+
+    let assigned = kafka::create_consumer()
+        .with_dlq()
+        .assign_partitions([TopicPartition::new("refunds", 0)])
+        .build()
+        .unwrap();
+
+    assert_eq!(assigned.config().dlq(), Some("refunds-dlq"));
 }
 
 #[test]
@@ -398,4 +383,271 @@ async fn the_fake_ends_when_its_handle_is_dropped() {
     // The enclosing fake is active again once the nested one is dropped.
     kafka::publish("orders").send().await.unwrap();
     fake.assert_published_times(1);
+}
+
+type Calls = Arc<Mutex<Vec<String>>>;
+
+/// A handler failing the messages whose body has `"fail": true`, recording every attempt.
+fn failing_handler(
+    calls: &Calls,
+) -> impl Fn(ConsumerMessage) -> std::future::Ready<laravel::Result<()>> + Send + Sync + 'static {
+    let calls = calls.clone();
+
+    move |message: ConsumerMessage| {
+        calls
+            .lock()
+            .unwrap()
+            .push(format!("{}:{}", message.offset(), message.attempts()));
+
+        std::future::ready(match message.body()["fail"] == true {
+            true => Err(HandlerError::msg("The order is invalid").into()),
+            false => Ok(()),
+        })
+    }
+}
+
+struct Failing(Calls);
+
+#[async_trait]
+impl Handler for Failing {
+    async fn handle(&self, message: ConsumerMessage, _consumer: Consumer) -> HandlerResult {
+        failing_handler(&self.0)(message)
+            .await
+            .map_err(HandlerError::from_laravel)
+    }
+
+    async fn failed(&self, message: &ConsumerMessage, error: &HandlerError) -> HandlerResult {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("failed:{}:{}", message.offset(), error.message()));
+
+        // An error returned by the failed hook is reported, and changes nothing.
+        Err(HandlerError::msg("The failed hook failed"))
+    }
+}
+
+fn orders() -> Vec<ConsumerMessage> {
+    vec![
+        ConsumerMessage::new("orders")
+            .with_offset(0)
+            .with_body(json!({"fail": false})),
+        ConsumerMessage::new("orders")
+            .with_offset(1)
+            .with_body(json!({"fail": true})),
+        ConsumerMessage::new("orders")
+            .with_offset(2)
+            .with_body(json!({"fail": false})),
+    ]
+}
+
+#[tokio::test]
+async fn a_failed_message_stops_the_consumer_by_default() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let calls = Calls::default();
+
+    let error = kafka::consumer(["orders"])
+        .using_handler(Failing(calls.clone()))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, laravel_kafka::Error::StoppedOnFailure { offset: 1, .. }),
+        "{error:?}"
+    );
+    assert_eq!(*calls.lock().unwrap(), ["0:1", "1:1", "failed:1:The order is invalid"]);
+}
+
+#[tokio::test]
+async fn failed_messages_are_skipped_when_asked() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let calls = Calls::default();
+
+    kafka::consumer(["orders"])
+        .using_handler(Failing(calls.clone()))
+        .skip_failed_messages()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["0:1", "1:1", "failed:1:The order is invalid", "2:1"]
+    );
+}
+
+#[tokio::test]
+async fn only_the_failed_messages_matching_the_condition_are_skipped() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let calls = Calls::default();
+
+    let skipped = kafka::consumer(["orders"])
+        .with_handler(failing_handler(&calls))
+        .skip_failed_messages_when(|error| error.message().contains("invalid"))
+        .build()
+        .unwrap()
+        .consume()
+        .await;
+    assert!(skipped.is_ok());
+
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+
+    let stopped = kafka::consumer(["orders"])
+        .with_handler(failing_handler(&calls))
+        .skip_failed_messages_when(|error| error.message().contains("timeout"))
+        .build()
+        .unwrap()
+        .consume()
+        .await;
+    assert!(stopped.is_err());
+}
+
+#[tokio::test]
+async fn failed_messages_are_retried_with_the_attempt_number() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let calls = Calls::default();
+    let failures = Calls::default();
+
+    let recorded = failures.clone();
+    let started = std::time::Instant::now();
+    let error = kafka::consumer(["orders"])
+        .with_handler(failing_handler(&calls))
+        .retry_failed_messages(
+            3,
+            [
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(30),
+            ],
+        )
+        .on_message_failed(move |message, error| {
+            recorded.lock().unwrap().push(format!(
+                "{}:{}:{}",
+                message.offset(),
+                message.attempts(),
+                error.message()
+            ));
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        laravel_kafka::Error::StoppedOnFailure { offset: 1, .. }
+    ));
+    assert_eq!(*calls.lock().unwrap(), ["0:1", "1:1", "1:2", "1:3", "1:4"]);
+    assert_eq!(*failures.lock().unwrap(), ["1:4:The order is invalid"]);
+    // The backoff list waits 10ms, then 30ms for the remaining retries.
+    assert!(started.elapsed() >= std::time::Duration::from_millis(70));
+}
+
+#[tokio::test]
+async fn retries_stop_when_the_error_does_not_match_the_condition() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let calls = Calls::default();
+
+    let result = kafka::consumer(["orders"])
+        .with_handler(failing_handler(&calls))
+        .retry_failed_messages_when(5, std::time::Duration::ZERO, |error| {
+            error.message().contains("timeout")
+        })
+        .skip_failed_messages()
+        .build()
+        .unwrap()
+        .consume()
+        .await;
+
+    assert!(result.is_ok());
+    assert_eq!(*calls.lock().unwrap(), ["0:1", "1:1", "2:1"]);
+}
+
+#[tokio::test]
+async fn faked_consumers_send_failed_messages_to_the_dead_letter_queue() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let calls = Calls::default();
+
+    kafka::consumer(["orders"])
+        .with_handler(failing_handler(&calls))
+        .with_dlq()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(*calls.lock().unwrap(), ["0:1", "1:1", "2:1"]);
+    // Faked consumers don't publish to the dead letter queue, they only dispatch the event.
+    fake.assert_nothing_published();
+}
+
+#[tokio::test]
+async fn faked_consumers_run_the_before_and_after_callbacks() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders().into_iter().take(2));
+    let calls = Calls::default();
+
+    let (before, after) = (calls.clone(), calls.clone());
+    kafka::consumer(["orders"])
+        .with_handler(|_message: ConsumerMessage| async {})
+        .before_consuming(move |consumer| {
+            before
+                .lock()
+                .unwrap()
+                .push(format!("before:{}", consumer.consumed_messages_count()))
+        })
+        .after_consuming(move |consumer| {
+            after
+                .lock()
+                .unwrap()
+                .push(format!("after:{}", consumer.consumed_messages_count()))
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(*calls.lock().unwrap(), ["before:0", "after:1", "before:1", "after:2"]);
+}
+
+#[test]
+fn consumers_are_named_after_their_topics_unless_named() {
+    let unnamed = kafka::consumer(["orders", "payments"]).build().unwrap();
+    assert_eq!(unnamed.name(), "orders,payments");
+    assert_eq!(unnamed.topics(), ["orders", "payments"]);
+    assert_eq!(unnamed.connection_name(), "default");
+
+    let named = kafka::consumer(["orders"])
+        .with_name("billing")
+        .with_group_id("billing")
+        .build()
+        .unwrap();
+    assert_eq!(named.name(), "billing");
+    assert_eq!(named.group_id(), Some("billing"));
+}
+
+#[test]
+fn a_rebalance_callback_can_not_be_combined_with_the_partition_callbacks() {
+    let error = kafka::consumer(["orders"])
+        .on_rebalance(|_consumer, _event| {})
+        .on_partitions_assigned(|_partitions, _consumer| {})
+        .build()
+        .err()
+        .unwrap();
+
+    assert!(error.to_string().contains("can not be combined"), "{error}");
 }
