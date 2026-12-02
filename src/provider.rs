@@ -4,8 +4,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use laravel::config::{Config, Env};
-use laravel::container::{Container, Registrar};
+use laravel::container::{Container, Inject, Registrar};
+use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
+use laravel::queue::events::JobProcessed;
+use laravel::time::ToSpan;
 
 use crate::config::KafkaConfig;
 use crate::console::{Consume, Consumers, RestartConsumers};
@@ -136,6 +139,11 @@ impl ServiceProvider for KafkaServiceProvider {
             .add::<Consume>()
             .add::<Consumers>()
             .add::<RestartConsumers>();
+
+        // Published messages are queued, so they are flushed after each queued job, and
+        // regularly while the server, queue workers and consumers run, and when they shut down.
+        app.events().listen(flush_after_job);
+        app.ticks().every(1.seconds(), flush_producers).run_on_shutdown();
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
@@ -153,6 +161,21 @@ impl ServiceProvider for KafkaServiceProvider {
 
         Ok(())
     }
+}
+
+/// Flush the messages published while a queued job ran. A failure is reported, not returned,
+/// as the job itself succeeded or failed already.
+async fn flush_after_job(_job: Event<JobProcessed>, factory: Inject<Factory>) {
+    if let Err(error) = factory.flush().await {
+        laravel::report(error);
+    }
+}
+
+/// Flush the messages published since the last tick.
+async fn flush_producers(factory: Inject<Factory>) -> laravel::Result<()> {
+    factory.flush().await?;
+
+    Ok(())
 }
 
 /// The state the package keeps for each application: its factory, and its fake.
