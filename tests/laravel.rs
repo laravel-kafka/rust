@@ -957,3 +957,14 @@ async fn queued_consumers_wait_the_backoff_of_each_retry(app: Application) {
     app.job(failing()).attempt(3).await.assert_released_after(5.seconds());
     app.job(failing()).attempt(4).await.assert_failed();
 }
+
+#[laravel::test]
+async fn an_invalid_security_protocol_stops_the_application_from_starting() {
+    let error = common::configure()
+        .with_env("KAFKA_SECURITY_PROTOCOL", "PLAINTEXTT")
+        .try_create()
+        .expect_err("the application should not start")
+        .to_string();
+
+    assert!(error.contains("KAFKA_SECURITY_PROTOCOL"), "{error}");
+}

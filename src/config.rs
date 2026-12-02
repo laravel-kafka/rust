@@ -109,12 +109,26 @@ fn string(env: &Env, key: &str) -> Option<String> {
     env.get::<String>(key).filter(|value| !value.is_empty())
 }
 
+/// A boolean variable, accepting the spellings of the PHP package. Any other value is recorded
+/// as invalid, which stops the application from starting.
 fn boolean(env: &Env, key: &str) -> Option<bool> {
     match string(env, key)?.to_lowercase().as_str() {
         "true" | "1" | "(true)" | "on" | "yes" => Some(true),
         "false" | "0" | "(false)" | "off" | "no" => Some(false),
-        _ => None,
+        _ => env.get::<bool>(key),
     }
+}
+
+/// A variable parsed into `T`. An invalid value is recorded, which stops the application from
+/// starting, instead of silently falling back to the default.
+fn parsed<T>(env: &Env, key: &str) -> Option<T>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    string(env, key)?;
+
+    env.get::<T>(key)
 }
 
 /// The slug of the application name, the default consumer group.
@@ -266,8 +280,8 @@ impl ConnectionConfig {
     pub fn from_env(env: &Env) -> Self {
         let mut connection = Self::new(string(env, "KAFKA_BROKERS").unwrap_or_else(|| "localhost:9092".into()));
 
-        if let Some(protocol) = string(env, "KAFKA_SECURITY_PROTOCOL") {
-            connection.security_protocol = protocol.parse().unwrap_or(SecurityProtocol::Plaintext);
+        if let Some(protocol) = parsed::<SecurityProtocol>(env, "KAFKA_SECURITY_PROTOCOL") {
+            connection.security_protocol = protocol;
         }
 
         if let Some(username) = string(env, "KAFKA_USERNAME") {
@@ -296,7 +310,7 @@ impl ConnectionConfig {
             connection.consumer.auto_commit = auto_commit;
         }
 
-        if let Some(timeout) = string(env, "KAFKA_CONSUMER_DEFAULT_TIMEOUT").and_then(|value| value.parse().ok()) {
+        if let Some(timeout) = parsed::<u64>(env, "KAFKA_CONSUMER_DEFAULT_TIMEOUT") {
             connection.consumer.timeout_ms = timeout;
         }
 
