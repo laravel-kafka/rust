@@ -155,6 +155,30 @@ where
     factory().consumer(topics)
 }
 
+/// Build the consumer registered as `name`, such as a [`#[consumer]`](macro@crate::consumer)
+/// function, the way `kafka:consume` runs it. Chain more builder methods before calling `build`.
+///
+/// ```no_run
+/// use laravel_kafka as kafka;
+///
+/// # async fn example() -> laravel_kafka::Result<()> {
+/// kafka::consumer_for("store_order")?
+///     .stop_after_messages(100)
+///     .build()?
+///     .consume()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Fails when no consumer is registered as `name`.
+#[track_caller]
+pub fn consumer_for(name: &str) -> Result<ConsumerBuilder> {
+    factory().consumer_for(name)
+}
+
 /// Start building a consumer without topics. Use `subscribe` or `assign_partitions` to add them.
 #[track_caller]
 pub fn create_consumer() -> ConsumerBuilder {

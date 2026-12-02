@@ -48,15 +48,15 @@
 //!     }
 //! }
 //!
-//! #[consumer(topics = ["orders"], group_id = "orders", dlq)]
+//! #[consumer(topics = ["orders"], group = "orders", dlq)]
 //! pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
 //!     orders.store(message.body()).await
 //! }
 //! # fn main() {}
 //! ```
 //!
-//! Then run them with `cargo run -- kafka:consume --consumer=store_order`. Consumers can also
-//! be built and run from your own code, with [`consumer()`].
+//! Then run them with `laravel kafka:consume store_order`, or build one in your own code with
+//! [`consumer_for()`]. Consumers can also be built from scratch, with [`consumer()`].
 //!
 //! Outside an application, the functions of this crate use a global [`Factory`] configured
 //! from the process environment, and handlers can't inject services.
@@ -98,8 +98,8 @@ pub use consumer::{
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};
 pub use facade::{
-    config, configure, connection, consumer, create_consumer, default_connection, factory, flush, publish,
-    publish_sync, swap,
+    config, configure, connection, consumer, consumer_for, create_consumer, default_connection, factory, flush,
+    publish, publish_sync, swap,
 };
 pub use factory::Factory;
 pub use message::{ConsumerMessage, Headers, Message, Offset, TopicPartition};
@@ -108,8 +108,8 @@ pub use provider::{CacheRestartSignalStore, KafkaServiceProvider};
 pub use support::Conditionable;
 pub use testing::{KafkaFake, fake};
 
-/// Declares a named consumer that [`KafkaServiceProvider`] discovers, and the `kafka:consume`
-/// command runs.
+/// Declares a named consumer, the equivalent of the consumer classes of the PHP package, which
+/// [`KafkaServiceProvider`] discovers and `kafka:consume <name>` runs.
 ///
 /// Put it on an async function that takes the [`ConsumerMessage`], followed by the
 /// [`Consumer`], services as `Inject<T>` and config sections as `Section<T>`, in any order,
@@ -128,35 +128,37 @@ pub use testing::{KafkaFake, fake};
 ///     }
 /// }
 ///
-/// #[consumer(topics = ["orders"], group_id = "orders", dlq, retries = 3, backoff = 1.seconds())]
+/// #[consumer(topics = ["orders"], group = "orders", dlq, retries = 3, backoff = [1.seconds(), 5.seconds()])]
 /// pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
 ///     orders.store(message.body()).await
 /// }
 /// # fn main() {}
 /// ```
 ///
-/// `kafka:consume --consumer=store_order` then runs it. The options, which the command line
-/// of `kafka:consume` can replace, are:
+/// `kafka:consume store_order` then runs it, and [`consumer_for("store_order")`](consumer_for())
+/// builds it. The options are:
 ///
 /// | Option | Means |
 /// | --- | --- |
-/// | `name = "orders"` | The name `--consumer` takes. Defaults to the function's name |
+/// | `name = "orders"` | The name of the consumer. Defaults to the function's name |
 /// | `topics = ["orders"]` | The topics to subscribe to |
-/// | `group_id = "orders"` | The consumer group id. Defaults to `KAFKA_CONSUMER_GROUP_ID` |
-/// | `dlq`, `dlq = "orders-dlq"` | Send failed messages to the dead letter queue |
-/// | `retries = 3` | Retry a failed message three times |
-/// | `backoff = 1.seconds()`, `backoff = [1.seconds(), 5.seconds()]` | Wait before each retry |
+/// | `connection = "analytics"` | The connection to consume from. Defaults to the default connection |
+/// | `group = "orders"` | The consumer group. Defaults to the group of the connection |
+/// | `retries = 3` | Retry a failed message three times before it fails |
+/// | `backoff = 1.seconds()`, `backoff = [1.seconds(), 5.seconds()]` | Wait before each retry, the last duration repeating |
+/// | `dlq`, `dlq = "orders-dlq"` | Send failed messages to the dead letter queue, by default the first topic followed by `-dlq` |
 /// | `skip_failed_messages` | Skip failed messages without a dead letter queue, instead of stopping |
-/// | `manual_commit` | Commit offsets from the handler, which takes the `Consumer` |
+/// | `queued`, `queue = "kafka"`, `queue_connection = "redis"` | Handle each message on the application's queue |
 ///
-/// For hooks besides `handle`, put it on the `impl` block of a unit struct. The functions take
-/// no `self`: `handle` takes the same arguments as a consumer function, and `failed` is notified
-/// when a message is handled as failed, once its retries are used, before it is sent to the dead
-/// letter queue, skipped, or stops the consumer. It can't change what happens to the message:
-/// an error it returns is reported.
+/// For more than that, put it on the `impl` block of a unit struct. The functions take no
+/// `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a
+/// message is handled as failed, once its retries are used, before it is sent to the dead letter
+/// queue, skipped, or stops the consumer, and `configure` receives the consumer builder for
+/// everything the options don't cover, such as middlewares, manual commits or callbacks. `failed`
+/// can't change what happens to the message, and an error it returns is reported.
 ///
 /// ```no_run
-/// use laravel_kafka::{ConsumerMessage, HandlerError, consumer};
+/// use laravel_kafka::{ConsumerBuilder, ConsumerMessage, HandlerError, consumer};
 ///
 /// pub struct StoreOrder;
 ///
@@ -168,6 +170,10 @@ pub use testing::{KafkaFake, fake};
 ///
 ///     async fn failed(message: &ConsumerMessage, error: &HandlerError) {
 ///         tracing::warn!(offset = message.offset(), %error, "Couldn't store the order");
+///     }
+///
+///     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
+///         builder.with_manual_commit().with_option("fetch.min.bytes", 1024)
 ///     }
 /// }
 /// # fn main() {}

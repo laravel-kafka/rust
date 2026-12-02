@@ -119,7 +119,13 @@ impl Connection {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        ConsumerBuilder::new(self, topics, testing::current_fake())
+        let builder = ConsumerBuilder::new(self, topics, testing::current_fake());
+
+        self.inner
+            .services
+            .configure_consumers
+            .iter()
+            .fold(builder, |builder, configure| configure(builder))
     }
 
     /// The producer of this connection. While Kafka is faked, a producer recording the

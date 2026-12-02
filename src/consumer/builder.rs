@@ -86,13 +86,15 @@ impl ConsumerBuilder {
         // delivery reports, which only producers send.
         let mut callbacks = connection.callbacks();
         callbacks.delivery_report = None;
+        // The middlewares registered for every consumer run before the consumer's own.
+        let middlewares = services.consumer_middleware.clone();
 
         Self {
             services,
             connection: connection.clone(),
             config,
             handler: Arc::new(NoopHandler),
-            middlewares: Vec::new(),
+            middlewares,
             on_failure: Vec::new(),
             deserializer,
             committer_factory: None,

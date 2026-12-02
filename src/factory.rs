@@ -6,8 +6,9 @@ use indexmap::IndexMap;
 
 use crate::config::{ConnectionConfig, KafkaConfig};
 use crate::connection::Connection;
-use crate::consumer::ConsumerBuilder;
-use crate::error::Result;
+use crate::consumer::registry::ConfigureConsumer;
+use crate::consumer::{ConsumerBuilder, ConsumerRegistry, Middleware};
+use crate::error::{Error, Result};
 use crate::logger::{Logger, TracingLogger};
 use crate::producer::PendingMessage;
 use crate::restart::{FileRestartSignalStore, RestartSignalStore};
@@ -23,6 +24,12 @@ pub(crate) struct Services {
     pub(crate) deserializer: Arc<dyn MessageDeserializer>,
     pub(crate) logger: Arc<dyn Logger>,
     pub(crate) restart: Arc<dyn RestartSignalStore>,
+    /// The middlewares every consumer goes through, before its own.
+    pub(crate) consumer_middleware: Vec<Arc<dyn Middleware>>,
+    /// The callbacks configuring every consumer, when its builder is created.
+    pub(crate) configure_consumers: Vec<ConfigureConsumer>,
+    /// The named consumers, which [`Factory::consumer_for`] builds.
+    pub(crate) consumers: ConsumerRegistry,
 }
 
 impl Services {
@@ -35,6 +42,9 @@ impl Services {
             deserializer: Arc::new(JsonDeserializer),
             logger: Arc::new(TracingLogger),
             restart,
+            consumer_middleware: Vec::new(),
+            configure_consumers: Vec::new(),
+            consumers: ConsumerRegistry::default(),
         }
     }
 }
@@ -120,6 +130,60 @@ impl Factory {
     /// Replace the store of the consumer restart signal with a shared store.
     pub fn with_shared_restart_signal_store(self, store: Arc<dyn RestartSignalStore>) -> Self {
         self.map_services(|services| services.restart = store)
+    }
+
+    /// Add a middleware every consumer goes through, before its own middlewares. Inside a
+    /// Laravel application, register it with
+    /// [`KafkaServiceProvider::consumer_middleware`](crate::KafkaServiceProvider::consumer_middleware).
+    pub fn with_consumer_middleware(self, middleware: impl Middleware) -> Self {
+        self.with_shared_consumer_middleware(Arc::new(middleware))
+    }
+
+    /// Add a shared middleware every consumer goes through, before its own middlewares.
+    pub fn with_shared_consumer_middleware(self, middleware: Arc<dyn Middleware>) -> Self {
+        self.map_services(|services| services.consumer_middleware.push(middleware))
+    }
+
+    /// Add a callback configuring every consumer, when its builder is created. Inside a Laravel
+    /// application, register it with
+    /// [`KafkaServiceProvider::configure_consumers_using`](crate::KafkaServiceProvider::configure_consumers_using).
+    pub fn configure_consumers_using<F>(self, callback: F) -> Self
+    where
+        F: Fn(ConsumerBuilder) -> ConsumerBuilder + Send + Sync + 'static,
+    {
+        self.with_shared_consumer_configuration(Arc::new(callback))
+    }
+
+    /// Add a shared callback configuring every consumer, when its builder is created.
+    pub fn with_shared_consumer_configuration(self, callback: ConfigureConsumer) -> Self {
+        self.map_services(|services| services.configure_consumers.push(callback))
+    }
+
+    /// Use the given named consumers, which [`Factory::consumer_for`] builds.
+    pub fn with_consumers(self, consumers: ConsumerRegistry) -> Self {
+        self.map_services(|services| services.consumers = consumers)
+    }
+
+    /// The named consumers.
+    pub fn consumers(&self) -> &ConsumerRegistry {
+        &self.services.consumers
+    }
+
+    /// Build the consumer registered as `name`, such as a [`#[consumer]`](macro@crate::consumer)
+    /// function, with its connection, topics, group, handler, failure handling and `configure`
+    /// callback. Chain more builder methods before calling `build`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no consumer is registered as `name`.
+    #[track_caller]
+    pub fn consumer_for(&self, name: &str) -> Result<ConsumerBuilder> {
+        match self.services.consumers.get(name) {
+            Some(consumer) => Ok(consumer.to_builder(self)),
+            None => Err(Error::InvalidArgument(format!(
+                "The consumer [{name}] is not registered."
+            ))),
+        }
     }
 
     pub fn config(&self) -> &KafkaConfig {
