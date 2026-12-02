@@ -56,19 +56,52 @@ macro_rules! event {
 #[derive(Clone, Debug, laravel::event::Event)]
 pub struct PublishingMessage {
     pub message: Message,
+    /// The name of the connection publishing the message.
+    pub connection: String,
 }
 
-/// Dispatched after a message is handed to librdkafka.
+/// Dispatched after a message is queued on the producer of its connection.
 #[derive(Clone, Debug, laravel::event::Event)]
 pub struct MessagePublished {
     pub message: Message,
+    /// The name of the connection publishing the message.
+    pub connection: String,
 }
 
-/// Dispatched when a message could not be delivered.
+/// Dispatched when flushing the producer of a connection failed, because queued messages
+/// could not be delivered in time.
 #[derive(Clone, Debug, laravel::event::Event)]
 pub struct CouldNotPublishMessage {
     pub error_code: Option<i32>,
     pub message: String,
+    /// The name of the connection that could not publish.
+    pub connection: String,
+}
+
+/// Dispatched when Kafka acknowledged a published message.
+#[derive(Clone, Debug, laravel::event::Event)]
+pub struct MessageDelivered {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+    pub key: Option<Vec<u8>>,
+    pub message_identifier: Option<String>,
+    pub connection: String,
+}
+
+/// Dispatched when a published message could not be delivered to Kafka, for instance because its
+/// topic does not exist or it was not acknowledged within `message.timeout.ms`.
+#[derive(Clone, Debug, laravel::event::Event)]
+pub struct MessageDeliveryFailed {
+    pub topic: String,
+    pub partition: Option<i32>,
+    pub key: Option<Vec<u8>>,
+    pub payload: Option<Vec<u8>>,
+    pub headers: Headers,
+    pub error_code: Option<i32>,
+    pub error: String,
+    pub message_identifier: Option<String>,
+    pub connection: String,
 }
 
 /// Dispatched when a message is received, before it is deserialized and handled.
@@ -96,6 +129,8 @@ pub struct MessageSentToDlq {
 event!(PublishingMessage, "Junges\\Kafka\\Events\\PublishingMessage");
 event!(MessagePublished, "Junges\\Kafka\\Events\\MessagePublished");
 event!(CouldNotPublishMessage, "Junges\\Kafka\\Events\\CouldNotPublishMessage");
+event!(MessageDelivered, "Junges\\Kafka\\Events\\MessageDelivered");
+event!(MessageDeliveryFailed, "Junges\\Kafka\\Events\\MessageDeliveryFailed");
 event!(
     StartedConsumingMessage,
     "Junges\\Kafka\\Events\\StartedConsumingMessage"
