@@ -8,8 +8,8 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, Lit, LitStr, Meta, Token, Type};
 
-const OPTIONS: &str = "`name`, `topics`, `group_id`, `dlq`, `retries`, `backoff`, `skip_failed_messages`, \
-     `manual_commit`, `queued`, `connection` or `queue`";
+const OPTIONS: &str = "`name`, `topics`, `connection`, `group`, `retries`, `backoff`, `dlq`, \
+     `skip_failed_messages`, `queued`, `queue` or `queue_connection`";
 
 /// Declares a named Kafka consumer. See `laravel_kafka::consumer`.
 #[proc_macro_attribute]
@@ -22,6 +22,21 @@ pub fn consumer(args: TokenStream, input: TokenStream) -> TokenStream {
 struct Options {
     name: Option<LitStr>,
     setters: Vec<TokenStream2>,
+}
+
+/// The options of earlier versions, with what replaces them.
+fn removed(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "group_id" => "`group_id` was renamed to `group`",
+        "manual_commit" => {
+            "`manual_commit` was removed: call `with_manual_commit()` from a `configure` function of a consumer struct"
+        }
+        "commit" => "`commit` was removed: offsets are committed in the background in auto commit mode",
+        "stop_on_failure" => {
+            "`stop_on_failure` was removed: consumers stop on failed messages by default, use `skip_failed_messages` to skip them"
+        }
+        _ => return None,
+    })
 }
 
 fn parse_options(args: TokenStream2) -> syn::Result<Options> {
@@ -37,6 +52,10 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
             return Err(syn::Error::new(span, format!("`{key}` is given twice")));
         }
         given.push(key.clone());
+
+        if let Some(message) = removed(&key) {
+            return Err(syn::Error::new(span, message));
+        }
 
         match (key.as_str(), option) {
             ("name", Meta::NameValue(option)) => name = Some(string(&option.value, "name")?),
@@ -54,9 +73,13 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
                     .collect::<syn::Result<Vec<_>>>()?;
                 setters.push(quote_spanned!(span=> .topics([#(#topics),*])));
             }
-            ("group_id", Meta::NameValue(option)) => {
-                let group_id = string(&option.value, "group_id")?;
-                setters.push(quote_spanned!(span=> .group_id(#group_id)));
+            ("connection", Meta::NameValue(option)) => {
+                let connection = string(&option.value, "connection")?;
+                setters.push(quote_spanned!(span=> .connection(#connection)));
+            }
+            ("group", Meta::NameValue(option)) => {
+                let group = string(&option.value, "group")?;
+                setters.push(quote_spanned!(span=> .group(#group)));
             }
             ("dlq", Meta::Path(_)) => setters.push(quote_spanned!(span=> .dlq())),
             ("dlq", Meta::NameValue(option)) => {
@@ -76,11 +99,10 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
                 })));
             }
             ("skip_failed_messages", Meta::Path(_)) => setters.push(quote_spanned!(span=> .skip_failed_messages())),
-            ("manual_commit", Meta::Path(_)) => setters.push(quote_spanned!(span=> .manual_commit())),
             ("queued", Meta::Path(_)) => setters.push(quote_spanned!(span=> .queued())),
-            ("connection", Meta::NameValue(option)) => {
-                let connection = string(&option.value, "connection")?;
-                setters.push(quote_spanned!(span=> .connection(#connection)));
+            ("queue_connection", Meta::NameValue(option)) => {
+                let connection = string(&option.value, "queue_connection")?;
+                setters.push(quote_spanned!(span=> .queue_connection(#connection)));
             }
             ("queue", Meta::NameValue(option)) => {
                 let queue = string(&option.value, "queue")?;
@@ -95,7 +117,7 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
         }
     }
 
-    for option in ["connection", "queue"] {
+    for option in ["queue_connection", "queue"] {
         if given.iter().any(|given| given == option) && !given.iter().any(|given| given == "queued") {
             return Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
@@ -245,6 +267,18 @@ fn expand_impl(options: Options, implementation: ItemImpl) -> syn::Result<TokenS
         });
     }
 
+    let mut setters = options.setters;
+
+    if let Some(configure) = function(&implementation, "configure")? {
+        if configure.sig.asyncness.is_some() {
+            return Err(syn::Error::new_spanned(
+                configure.sig.asyncness,
+                "`configure` isn't async: it receives the consumer builder and returns it",
+            ));
+        }
+        setters.push(quote_spanned! {configure.sig.ident.span()=> .configure(<#ty>::configure)});
+    }
+
     if let Some(dlq_key) = function(&implementation, "dlq_key")? {
         return Err(syn::Error::new_spanned(
             &dlq_key.sig.ident,
@@ -255,7 +289,6 @@ fn expand_impl(options: Options, implementation: ItemImpl) -> syn::Result<TokenS
     let name = options
         .name
         .unwrap_or_else(|| LitStr::new(&snake_case(&ident.to_string()), ident.span()));
-    let setters = options.setters;
 
     let registration = registration(
         quote!(::core::any::type_name::<#ty>()),

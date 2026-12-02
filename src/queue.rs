@@ -17,8 +17,8 @@
 //!
 //! The job retries a failed message as many times as the consumer's `retries`, waiting its
 //! `backoff` between attempts. Once the retries run out, it runs the consumer's `failed` hook,
-//! and fails for good unless the hook handled the message. Queued messages never reach the dead
-//! letter queue: failed jobs are stored with the queue's failed jobs instead.
+//! and fails for good. Queued messages never reach the dead letter queue: failed jobs are
+//! stored with the queue's failed jobs instead.
 
 use async_trait::async_trait;
 use laravel::container::Inject;
@@ -31,7 +31,7 @@ use crate::message::ConsumerMessage;
 /// The job that runs a queued consumer's handler for one message.
 #[derive(Queueable)]
 pub struct HandleMessage {
-    /// The name of the consumer, as `kafka:consume --consumer` takes it.
+    /// The name of the consumer, as `kafka:consume <name>` takes it.
     pub consumer: String,
     /// The message to handle.
     pub message: ConsumerMessage,

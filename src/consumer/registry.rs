@@ -7,13 +7,16 @@ use indexmap::IndexMap;
 
 use crate::consumer::handler::{FnHandler, Handler, HandlerFn, QueueOptions};
 use crate::consumer::{Backoff, ConsumerBuilder};
+use crate::factory::Factory;
 use crate::queue::PushToQueue;
-use crate::serializers::MessageDeserializer;
 
-/// The settings a named consumer declares, applied when it runs.
+/// A callback that configures a consumer builder, for everything the options don't cover.
+pub type ConfigureConsumer = Arc<dyn Fn(ConsumerBuilder) -> ConsumerBuilder + Send + Sync>;
+
+/// The settings a named consumer declares, the equivalent of the methods of a v3 consumer class.
 ///
-/// `#[consumer(..)]` builds them from its options. Each one can be replaced from the command
-/// line of `kafka:consume`.
+/// `#[consumer(..)]` builds them from its options, and [`ConsumerOptions::configure`] gives
+/// access to the consumer builder for everything else.
 ///
 /// ```
 /// use laravel::time::ToSpan;
@@ -21,21 +24,39 @@ use crate::serializers::MessageDeserializer;
 ///
 /// let options = ConsumerOptions::new()
 ///     .topics(["orders"])
-///     .group_id("orders")
+///     .group("orders")
 ///     .dlq()
 ///     .retries(3)
-///     .backoff(1.seconds());
+///     .backoff([1.seconds(), 5.seconds()])
+///     .configure(|builder| builder.with_manual_commit());
 /// ```
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct ConsumerOptions {
     pub(crate) topics: Vec<String>,
-    pub(crate) group_id: Option<String>,
+    pub(crate) connection: Option<String>,
+    pub(crate) group: Option<String>,
     pub(crate) dlq: Option<Dlq>,
     pub(crate) retries: u32,
     pub(crate) backoff: Backoff,
     pub(crate) skip_failed_messages: bool,
-    pub(crate) manual_commit: bool,
     pub(crate) queued: Option<QueueOptions>,
+    pub(crate) configure: Option<ConfigureConsumer>,
+}
+
+impl std::fmt::Debug for ConsumerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumerOptions")
+            .field("topics", &self.topics)
+            .field("connection", &self.connection)
+            .field("group", &self.group)
+            .field("dlq", &self.dlq)
+            .field("retries", &self.retries)
+            .field("backoff", &self.backoff)
+            .field("skip_failed_messages", &self.skip_failed_messages)
+            .field("queued", &self.queued)
+            .field("configure", &self.configure.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,13 +81,20 @@ impl ConsumerOptions {
         self
     }
 
-    /// The consumer group id.
-    pub fn group_id(mut self, group_id: impl Into<String>) -> Self {
-        self.group_id = Some(group_id.into());
+    /// The Kafka connection to consume from, instead of the default connection.
+    pub fn connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
         self
     }
 
-    /// Send failed messages to the dead letter queue of their topic.
+    /// The consumer group, instead of the group of the connection.
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Send failed messages to the dead letter queue named after the first topic, with a
+    /// `-dlq` suffix.
     pub fn dlq(mut self) -> Self {
         self.dlq = Some(Dlq::Default);
         self
@@ -78,14 +106,15 @@ impl ConsumerOptions {
         self
     }
 
-    /// Retry a failed message up to `times` times before it fails.
+    /// Retry a failed message up to `times` times before it is handled as failed.
     pub fn retries(mut self, times: u32) -> Self {
         self.retries = times;
         self
     }
 
     /// How long to wait before each retry of a failed message, such as `1.seconds()`, or a list
-    /// with one duration per retry, such as `[1.seconds(), 5.seconds()]`.
+    /// with one duration per retry, such as `[1.seconds(), 5.seconds()]`, whose last duration
+    /// repeats.
     pub fn backoff(mut self, backoff: impl Into<Backoff>) -> Self {
         self.backoff = backoff.into();
         self
@@ -97,22 +126,16 @@ impl ConsumerOptions {
         self
     }
 
-    /// Commit offsets from the handler, which takes the `Consumer` to call `commit`.
-    pub fn manual_commit(mut self) -> Self {
-        self.manual_commit = true;
-        self
-    }
-
     /// Handle each message on the application's queue instead of in the consumer, like a
-    /// queued listener. The consumer pushes a [`HandleMessage`](crate::queue::HandleMessage) job, and a queue worker runs
-    /// the handler, with the consumer's retries and backoff.
+    /// queued listener. The consumer pushes a [`HandleMessage`](crate::queue::HandleMessage)
+    /// job, and a queue worker runs the handler, with the consumer's retries and backoff.
     pub fn queued(mut self) -> Self {
         self.queued.get_or_insert_with(QueueOptions::new);
         self
     }
 
     /// Push the queued messages to the given queue connection, such as `redis`.
-    pub fn connection(mut self, connection: impl Into<String>) -> Self {
+    pub fn queue_connection(mut self, connection: impl Into<String>) -> Self {
         let queued = self.queued.take().unwrap_or_default();
         self.queued = Some(queued.on_connection(connection));
         self
@@ -122,6 +145,16 @@ impl ConsumerOptions {
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         let queued = self.queued.take().unwrap_or_default();
         self.queued = Some(queued.on_queue(queue));
+        self
+    }
+
+    /// Configure the consumer builder, for everything the other options don't cover, such as
+    /// middlewares, manual commits or callbacks. It runs after the other options are applied.
+    pub fn configure<F>(mut self, configure: F) -> Self
+    where
+        F: Fn(ConsumerBuilder) -> ConsumerBuilder + Send + Sync + 'static,
+    {
+        self.configure = Some(Arc::new(configure));
         self
     }
 
@@ -135,15 +168,25 @@ impl ConsumerOptions {
         &self.topics
     }
 
-    /// The consumer group id, if the consumer declares one.
-    pub fn consumer_group_id(&self) -> Option<&str> {
-        self.group_id.as_deref()
+    /// The connection the consumer declares, if any.
+    pub fn connection_name(&self) -> Option<&str> {
+        self.connection.as_deref()
+    }
+
+    /// The consumer group the consumer declares, if any.
+    pub fn consumer_group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
+
+    /// Whether the consumer declares a `configure` callback.
+    pub fn is_configured(&self) -> bool {
+        self.configure.is_some()
     }
 
     /// Apply the options to a consumer builder.
     pub fn apply(&self, mut builder: ConsumerBuilder) -> ConsumerBuilder {
-        if let Some(group_id) = &self.group_id {
-            builder = builder.with_group_id(group_id.clone());
+        if let Some(group) = &self.group {
+            builder = builder.with_group_id(group.clone());
         }
 
         builder = match &self.dlq {
@@ -160,11 +203,10 @@ impl ConsumerOptions {
             builder = builder.skip_failed_messages();
         }
 
-        if self.manual_commit {
-            builder = builder.with_manual_commit();
+        match &self.configure {
+            Some(configure) => configure(builder),
+            None => builder,
         }
-
-        builder
     }
 }
 
@@ -178,7 +220,7 @@ pub struct RegisteredConsumer {
 }
 
 impl RegisteredConsumer {
-    /// The name `kafka:consume --consumer=<name>` runs it with.
+    /// The name `kafka:consume <name>` runs it with.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -208,16 +250,33 @@ impl RegisteredConsumer {
     pub fn options(&self) -> &ConsumerOptions {
         &self.options
     }
+
+    /// Build this consumer with the given factory: its connection, topics, group, handler,
+    /// failure handling and `configure` callback, after the factory's global middlewares and
+    /// consumer configuration callbacks.
+    #[track_caller]
+    pub fn to_builder(&self, factory: &Factory) -> ConsumerBuilder {
+        let connection = match &self.options.connection {
+            Some(name) => factory.connection(name),
+            None => factory.default_connection(),
+        };
+
+        let builder = connection
+            .consumer(self.options.topics.clone())
+            .with_name(self.name.clone())
+            .using_shared_handler(self.runner());
+
+        self.options.apply(builder)
+    }
 }
 
-/// The named consumers and deserializers available to the `kafka:consume` command.
+/// The named consumers available to the `kafka:consume` command and [`crate::consumer_for`].
 ///
 /// [`KafkaServiceProvider`](crate::KafkaServiceProvider) discovers the `#[consumer]`
 /// functions of the application's `app` crate, and binds the registry in the container.
 #[derive(Clone, Default)]
 pub struct ConsumerRegistry {
     consumers: IndexMap<String, RegisteredConsumer>,
-    deserializers: IndexMap<String, Arc<dyn MessageDeserializer>>,
     conflicts: Vec<String>,
     discovered: Vec<String>,
 }
@@ -274,12 +333,6 @@ impl ConsumerRegistry {
         self
     }
 
-    /// Register a deserializer, used with `--deserializer=<name>`.
-    pub fn deserializer(&mut self, name: impl Into<String>, deserializer: impl MessageDeserializer) -> &mut Self {
-        self.deserializers.insert(name.into(), Arc::new(deserializer));
-        self
-    }
-
     /// Register every `#[consumer]` of the named crate, such as `env!("CARGO_CRATE_NAME")`.
     pub fn discover(&mut self, crate_name: &str) -> &mut Self {
         if self.discovered.iter().any(|discovered| discovered == crate_name) {
@@ -304,11 +357,6 @@ impl ConsumerRegistry {
     /// The consumer registered as `name`.
     pub fn get(&self, name: &str) -> Option<&RegisteredConsumer> {
         self.consumers.get(name)
-    }
-
-    /// The deserializer registered as `name`.
-    pub fn get_deserializer(&self, name: &str) -> Option<Arc<dyn MessageDeserializer>> {
-        self.deserializers.get(name).cloned()
     }
 
     /// The registered consumers, in registration order.

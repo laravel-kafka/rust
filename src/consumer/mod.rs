@@ -23,7 +23,7 @@ pub use builder::ConsumerBuilder;
 pub use committer::{CommitOffsets, Committer, CommitterFactory, DefaultCommitterFactory, KafkaConsumer};
 pub use config::{Backoff, ConsumerConfig};
 pub use handler::{Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueOptions};
-pub use registry::{ConsumerOptions, ConsumerRegistry, RegisteredConsumer};
+pub use registry::{ConfigureConsumer, ConsumerOptions, ConsumerRegistry, RegisteredConsumer};
 
 use crate::config::client_config;
 use crate::connection::Connection;
