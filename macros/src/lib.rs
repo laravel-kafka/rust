@@ -8,7 +8,7 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, Lit, LitStr, Meta, Token, Type};
 
-const OPTIONS: &str = "`name`, `topics`, `group_id`, `dlq`, `commit`, `retries`, `backoff`, `stop_on_failure`, \
+const OPTIONS: &str = "`name`, `topics`, `group_id`, `dlq`, `retries`, `backoff`, `skip_failed_messages`, \
      `manual_commit`, `queued`, `connection` or `queue`";
 
 /// Declares a named Kafka consumer. See `laravel_kafka::consumer`.
@@ -63,10 +63,6 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
                 let topic = string(&option.value, "dlq")?;
                 setters.push(quote_spanned!(span=> .dlq_topic(#topic)));
             }
-            ("commit", Meta::NameValue(option)) => {
-                let value = option.value;
-                setters.push(quote_spanned!(span=> .commit(#value)));
-            }
             ("retries", Meta::NameValue(option)) => {
                 let value = option.value;
                 setters.push(quote_spanned!(span=> .retries(#value)));
@@ -79,7 +75,7 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
                     #value
                 })));
             }
-            ("stop_on_failure", Meta::Path(_)) => setters.push(quote_spanned!(span=> .stop_on_failure())),
+            ("skip_failed_messages", Meta::Path(_)) => setters.push(quote_spanned!(span=> .skip_failed_messages())),
             ("manual_commit", Meta::Path(_)) => setters.push(quote_spanned!(span=> .manual_commit())),
             ("queued", Meta::Path(_)) => setters.push(quote_spanned!(span=> .queued())),
             ("connection", Meta::NameValue(option)) => {
@@ -244,20 +240,16 @@ fn expand_impl(options: Options, implementation: ItemImpl) -> syn::Result<TokenS
                 message: &::laravel_kafka::ConsumerMessage,
                 error: &::laravel_kafka::HandlerError,
             ) -> ::laravel_kafka::HandlerResult {
-                ::laravel_kafka::__private::failed(<#ty>::failed(message, error).await)
+                ::laravel_kafka::HandlerOutput::into_handler_result(<#ty>::failed(message, error).await)
             }
         });
     }
 
     if let Some(dlq_key) = function(&implementation, "dlq_key")? {
-        if dlq_key.sig.asyncness.is_some() {
-            return Err(syn::Error::new_spanned(dlq_key.sig.asyncness, "`dlq_key` isn't async"));
-        }
-        methods.push(quote_spanned! {dlq_key.sig.ident.span()=>
-            fn producer_key(&self, message: &::laravel_kafka::ConsumerMessage) -> ::core::option::Option<::std::vec::Vec<u8>> {
-                <#ty>::dlq_key(message)
-            }
-        });
+        return Err(syn::Error::new_spanned(
+            &dlq_key.sig.ident,
+            "`dlq_key` was removed: messages sent to the dead letter queue keep their key",
+        ));
     }
 
     let name = options

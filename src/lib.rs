@@ -91,9 +91,9 @@ pub use config::{
 };
 pub use connection::{Connection, PartitionLag};
 pub use consumer::{
-    CommitOffsets, Committer, CommitterFactory, Consumer, ConsumerBuilder, ConsumerConfig, ConsumerOptions,
-    ConsumerRegistry, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueAdapter, QueueOptions,
-    RegisteredConsumer,
+    Backoff, CommitOffsets, Committer, CommitterFactory, Consumer, ConsumerBuilder, ConsumerConfig, ConsumerOptions,
+    ConsumerRegistry, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueOptions,
+    RegisteredConsumer, StopReason,
 };
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};
@@ -144,17 +144,16 @@ pub use testing::{KafkaFake, fake};
 /// | `topics = ["orders"]` | The topics to subscribe to |
 /// | `group_id = "orders"` | The consumer group id. Defaults to `KAFKA_CONSUMER_GROUP_ID` |
 /// | `dlq`, `dlq = "orders-dlq"` | Send failed messages to the dead letter queue |
-/// | `commit = 10` | Commit offsets every ten messages |
 /// | `retries = 3` | Retry a failed message three times |
-/// | `backoff = 1.seconds()` | Wait between retries |
-/// | `stop_on_failure` | Stop consuming when a message fails |
+/// | `backoff = 1.seconds()`, `backoff = [1.seconds(), 5.seconds()]` | Wait before each retry |
+/// | `skip_failed_messages` | Skip failed messages without a dead letter queue, instead of stopping |
 /// | `manual_commit` | Commit offsets from the handler, which takes the `Consumer` |
 ///
 /// For hooks besides `handle`, put it on the `impl` block of a unit struct. The functions take
-/// no `self`: `handle` takes the same arguments as a consumer function, `failed` runs when the
-/// message fails, before the dead letter queue, and returns a `laravel::Result<()>` (`Ok` marks
-/// the message as handled, an error sends it on to the dead letter queue),
-/// and `dlq_key` returns the key of the message sent to the dead letter queue:
+/// no `self`: `handle` takes the same arguments as a consumer function, and `failed` is notified
+/// when a message is handled as failed, once its retries are used, before it is sent to the dead
+/// letter queue, skipped, or stops the consumer. It can't change what happens to the message:
+/// an error it returns is reported.
 ///
 /// ```no_run
 /// use laravel_kafka::{ConsumerMessage, HandlerError, consumer};
@@ -167,13 +166,8 @@ pub use testing::{KafkaFake, fake};
 ///         Ok(())
 ///     }
 ///
-///     async fn failed(message: &ConsumerMessage, error: &HandlerError) -> laravel::Result<()> {
+///     async fn failed(message: &ConsumerMessage, error: &HandlerError) {
 ///         tracing::warn!(offset = message.offset(), %error, "Couldn't store the order");
-///         Err(error.clone().into())
-///     }
-///
-///     fn dlq_key(message: &ConsumerMessage) -> Option<Vec<u8>> {
-///         message.raw_key().map(<[u8]>::to_vec)
 ///     }
 /// }
 /// # fn main() {}
@@ -184,12 +178,6 @@ pub use laravel_kafka_macros::consumer;
 pub mod __private {
     pub use crate::consumer::registry::__ConsumerRegistration;
     pub use inventory;
-
-    /// The result of a consumer struct's `failed` hook. Requiring a `laravel::Result<()>` keeps
-    /// a hook that returns `()` from marking every failed message as handled.
-    pub fn failed(result: laravel::Result<()>) -> crate::HandlerResult {
-        result.map_err(crate::HandlerError::from_laravel)
-    }
 }
 
 /// The types needed to produce and consume messages.

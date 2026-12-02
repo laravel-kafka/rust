@@ -2,13 +2,11 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use indexmap::IndexMap;
-use laravel::time::ExactDuration;
 
-use crate::consumer::ConsumerBuilder;
 use crate::consumer::handler::{FnHandler, Handler, HandlerFn, QueueOptions};
+use crate::consumer::{Backoff, ConsumerBuilder};
 use crate::queue::PushToQueue;
 use crate::serializers::MessageDeserializer;
 
@@ -33,10 +31,9 @@ pub struct ConsumerOptions {
     pub(crate) topics: Vec<String>,
     pub(crate) group_id: Option<String>,
     pub(crate) dlq: Option<Dlq>,
-    pub(crate) commit: Option<usize>,
     pub(crate) retries: u32,
-    pub(crate) backoff: Duration,
-    pub(crate) stop_on_failure: bool,
+    pub(crate) backoff: Backoff,
+    pub(crate) skip_failed_messages: bool,
     pub(crate) manual_commit: bool,
     pub(crate) queued: Option<QueueOptions>,
 }
@@ -81,27 +78,22 @@ impl ConsumerOptions {
         self
     }
 
-    /// Commit offsets every `size` messages.
-    pub fn commit(mut self, size: usize) -> Self {
-        self.commit = Some(size);
-        self
-    }
-
     /// Retry a failed message up to `times` times before it fails.
     pub fn retries(mut self, times: u32) -> Self {
         self.retries = times;
         self
     }
 
-    /// How long to wait before retrying a failed message, such as `1.seconds()`.
-    pub fn backoff(mut self, backoff: impl Into<ExactDuration>) -> Self {
-        self.backoff = backoff.into().into();
+    /// How long to wait before each retry of a failed message, such as `1.seconds()`, or a list
+    /// with one duration per retry, such as `[1.seconds(), 5.seconds()]`.
+    pub fn backoff(mut self, backoff: impl Into<Backoff>) -> Self {
+        self.backoff = backoff.into();
         self
     }
 
-    /// Stop consuming when a message fails.
-    pub fn stop_on_failure(mut self) -> Self {
-        self.stop_on_failure = true;
+    /// Skip failed messages when there is no dead letter queue, instead of stopping the consumer.
+    pub fn skip_failed_messages(mut self) -> Self {
+        self.skip_failed_messages = true;
         self
     }
 
@@ -151,11 +143,7 @@ impl ConsumerOptions {
     /// Apply the options to a consumer builder.
     pub fn apply(&self, mut builder: ConsumerBuilder) -> ConsumerBuilder {
         if let Some(group_id) = &self.group_id {
-            builder = builder.with_consumer_group_id(group_id.clone());
-        }
-
-        if let Some(size) = self.commit {
-            builder = builder.with_commit_batch_size(size);
+            builder = builder.with_group_id(group_id.clone());
         }
 
         builder = match &self.dlq {
@@ -165,11 +153,11 @@ impl ConsumerOptions {
         };
 
         if self.retries > 0 {
-            builder = builder.retry_failed_messages(self.retries, self.backoff.as_millis() as u64);
+            builder = builder.retry_failed_messages(self.retries, self.backoff.clone());
         }
 
-        if self.stop_on_failure {
-            builder = builder.stop_on_failure(true);
+        if self.skip_failed_messages {
+            builder = builder.skip_failed_messages();
         }
 
         if self.manual_commit {

@@ -138,7 +138,7 @@ pub fn publish_sync(topic: impl Into<String>) -> PendingMessage {
 ///
 /// # async fn example() -> laravel_kafka::Result<()> {
 /// kafka::consumer(["orders"])
-///     .with_consumer_group_id("orders")
+///     .with_group_id("orders")
 ///     .with_handler(print_order)
 ///     .build()?
 ///     .consume()

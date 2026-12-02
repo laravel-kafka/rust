@@ -14,7 +14,7 @@ use laravel::container::Inject;
 
 use crate::consumer::ConsumerRegistry;
 use crate::factory::Factory;
-use crate::support::current_time;
+use crate::support::{Conditionable, current_time};
 
 fn optional(value: Option<String>) -> Option<String> {
     value.filter(|value| value != "?" && !value.is_empty())
@@ -44,10 +44,6 @@ pub struct Consume {
     /// The consumer group id
     #[arg(long = "groupId", alias = "group-id")]
     pub group_id: Option<String>,
-
-    /// The commit batch size
-    #[arg(long)]
-    pub commit: Option<usize>,
 
     /// The Dead Letter Queue
     #[arg(long)]
@@ -104,18 +100,17 @@ impl Consume {
 
         let mut builder = options
             .apply(factory.consumer(topics))
-            .with_max_messages(self.max_message.filter(|max| *max >= 1).unwrap_or(-1))
-            .with_max_time(self.max_time)
+            .when(self.max_time > 0, |builder| builder.stop_after_seconds(self.max_time))
             .with_application(app)
             .without_signal_handling()
             .using_shared_handler(consumer.runner());
 
-        if let Some(group_id) = optional(self.group_id.clone()) {
-            builder = builder.with_consumer_group_id(group_id);
+        if let Some(max) = self.max_message.filter(|max| *max >= 1) {
+            builder = builder.stop_after_messages(max as u64);
         }
 
-        if let Some(size) = self.commit {
-            builder = builder.with_commit_batch_size(size);
+        if let Some(group_id) = optional(self.group_id.clone()) {
+            builder = builder.with_group_id(group_id);
         }
 
         if let Some(protocol) = optional(self.security_protocol.clone()).filter(|protocol| protocol.chars().count() > 1)
@@ -183,7 +178,10 @@ pub struct RestartConsumers {}
 #[laravel::console::command]
 impl RestartConsumers {
     async fn handle(self, console: &mut Console, factory: Inject<Factory>) -> laravel::Result<()> {
-        factory.restart_signal_store().signal_restart(current_time()).await?;
+        factory
+            .restart_signal_store()
+            .signal_restart(None, current_time())
+            .await?;
 
         console.success("Kafka consumers restart signal sent.");
 

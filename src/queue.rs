@@ -59,13 +59,16 @@ impl HandleMessage {
 
         if attempt.number() <= options.retries {
             tracing::warn!(target: "laravel_kafka", consumer = self.consumer, %error, "Retrying a queued Kafka message");
-            attempt.release(options.backoff);
+            attempt.release(options.backoff.before_retry(attempt.number()));
             return Ok(());
         }
 
+        // The failed hook is notified, and can't change what happens to the message.
         if let Err(failure) = handler.failed(&self.message, &error).await {
-            attempt.fail(failure);
+            crate::support::report_failure(failure);
         }
+
+        attempt.fail(error);
 
         Ok(())
     }
