@@ -12,12 +12,14 @@ use rdkafka::types::RDKafkaRespErr;
 
 use crate::message::TopicPartition;
 
-/// A rebalance of the consumer group.
+/// A rebalance of the consumer group, given to the callback registered with
+/// [`ConsumerBuilder::on_rebalance`](crate::ConsumerBuilder::on_rebalance), which must assign or
+/// revoke the partitions itself.
 #[derive(Clone, Debug)]
 pub enum RebalanceEvent {
-    /// Partitions are about to be assigned to this consumer.
+    /// Partitions are assigned to this consumer.
     Assign(Vec<TopicPartition>),
-    /// Partitions are about to be revoked from this consumer.
+    /// Partitions are revoked from this consumer.
     Revoke(Vec<TopicPartition>),
     /// The rebalance failed.
     Error(String),
@@ -36,12 +38,11 @@ pub(crate) type ErrorCallback = Arc<dyn Fn(&KafkaError, &str) + Send + Sync>;
 pub(crate) type LogCallback = Arc<dyn Fn(RDKafkaLogLevel, &str, &str) + Send + Sync>;
 pub(crate) type StatsCallback = Arc<dyn Fn(&Statistics) + Send + Sync>;
 pub(crate) type OffsetCommitCallback = Arc<dyn Fn(&KafkaResult<()>, &[TopicPartition]) + Send + Sync>;
-pub(crate) type RebalanceCallback = Arc<dyn Fn(&RebalanceEvent) + Send + Sync>;
-pub(crate) type PartitionsCallback = Arc<dyn Fn(&[TopicPartition]) + Send + Sync>;
-pub(crate) type OffsetProvider = Arc<dyn Fn(Vec<TopicPartition>) -> Vec<TopicPartition> + Send + Sync>;
+pub(crate) type RebalanceCallback = Arc<dyn Fn(&BaseConsumer<KafkaContext>, &RebalanceEvent) + Send + Sync>;
+pub(crate) type OffsetResolver = Arc<dyn Fn(Vec<TopicPartition>) -> Vec<TopicPartition> + Send + Sync>;
 pub(crate) type DeliveryReportCallback = Arc<dyn Fn(&DeliveryReport) + Send + Sync>;
 
-/// The callbacks set with the `with_*_cb` methods of the producer and consumer builders.
+/// The librdkafka callbacks registered on a connection or a consumer builder.
 #[derive(Clone, Default)]
 pub(crate) struct ConfigCallbacks {
     pub(crate) error: Option<ErrorCallback>,
@@ -49,21 +50,52 @@ pub(crate) struct ConfigCallbacks {
     pub(crate) stats: Option<StatsCallback>,
     pub(crate) offset_commit: Option<OffsetCommitCallback>,
     pub(crate) rebalance: Option<RebalanceCallback>,
-    pub(crate) partition_assignment: Option<PartitionsCallback>,
-    pub(crate) offset_provider: Option<OffsetProvider>,
+    pub(crate) offset_resolver: Option<OffsetResolver>,
     pub(crate) delivery_report: Option<DeliveryReportCallback>,
+}
+
+/// What a consumer does when librdkafka reports a rebalance, a commit, statistics or an error:
+/// it calls the partition callbacks of its builder, and dispatches the events.
+pub(crate) trait ConsumerEvents: Send + Sync {
+    /// Partitions were assigned. `default_assignment` is false when a rebalance callback
+    /// assigned them instead of the consumer.
+    fn partitions_assigned(&self, partitions: &[TopicPartition], default_assignment: bool);
+
+    /// Partitions are about to be revoked, while offsets can still be committed.
+    fn partitions_revoking(&self, partitions: &[TopicPartition]);
+
+    /// Partitions were revoked.
+    fn partitions_revoked(&self, partitions: &[TopicPartition]);
+
+    fn offsets_committed(&self, result: &KafkaResult<()>, partitions: &[TopicPartition]);
+
+    fn statistics(&self, statistics: &Statistics);
+
+    fn error(&self, error: &KafkaError, reason: &str);
 }
 
 /// The client context used by every producer and consumer created by the package.
 ///
-/// It is public so custom committers can use the underlying `rdkafka` consumer.
+/// It is public so custom committers and rebalance callbacks can use the underlying `rdkafka`
+/// consumer.
 pub struct KafkaContext {
     callbacks: ConfigCallbacks,
+    consumer: Option<Arc<dyn ConsumerEvents>>,
 }
 
 impl KafkaContext {
     pub(crate) fn new(callbacks: ConfigCallbacks) -> Self {
-        Self { callbacks }
+        Self {
+            callbacks,
+            consumer: None,
+        }
+    }
+
+    pub(crate) fn for_consumer(callbacks: ConfigCallbacks, consumer: Arc<dyn ConsumerEvents>) -> Self {
+        Self {
+            callbacks,
+            consumer: Some(consumer),
+        }
     }
 }
 
@@ -90,6 +122,10 @@ impl ClientContext for KafkaContext {
         if let Some(callback) = &self.callbacks.stats {
             callback(&statistics);
         }
+
+        if let Some(consumer) = &self.consumer {
+            consumer.statistics(&statistics);
+        }
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
@@ -97,10 +133,18 @@ impl ClientContext for KafkaContext {
             Some(callback) => callback(&error, reason),
             None => tracing::error!(target: "librdkafka", "librdkafka: {error}: {reason}"),
         }
+
+        if let Some(consumer) = &self.consumer {
+            consumer.error(&error, reason);
+        }
     }
 }
 
 impl ConsumerContext for KafkaContext {
+    /// A rebalance callback registered on the consumer replaces the default partition assignment.
+    /// Otherwise, the offsets of the assigned partitions are resolved, and with cooperative
+    /// rebalancing, partitions are added to and removed from the current assignment, instead of
+    /// replacing the whole assignment.
     fn rebalance(&self, base_consumer: &BaseConsumer<Self>, err: RDKafkaRespErr, tpl: &mut TopicPartitionList) {
         let cooperative = matches!(base_consumer.rebalance_protocol(), RebalanceProtocol::Cooperative);
 
@@ -108,58 +152,71 @@ impl ConsumerContext for KafkaContext {
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS => {
                 let mut partitions = TopicPartition::list_from(tpl);
 
-                // The list given by librdkafka is not owned by this callback, so the
-                // partitions with the provided offsets are assigned from a new list.
-                let mut provided = None;
+                if let Some(callback) = &self.callbacks.rebalance {
+                    callback(base_consumer, &RebalanceEvent::Assign(partitions.clone()));
+                } else {
+                    // The list given by librdkafka is not owned by this callback, so the
+                    // partitions with the resolved offsets are assigned from a new list.
+                    let mut resolved = None;
 
-                if let Some(provider) = &self.callbacks.offset_provider {
-                    partitions = provider(partitions);
+                    if let Some(resolver) = &self.callbacks.offset_resolver {
+                        partitions = resolver(partitions);
 
-                    match TopicPartition::to_list(&partitions) {
-                        Ok(list) => provided = Some(list),
-                        Err(error) => tracing::error!(target: "laravel_kafka", "Invalid partition assignment: {error}"),
+                        match TopicPartition::to_list(&partitions) {
+                            Ok(list) => resolved = Some(list),
+                            Err(error) => {
+                                tracing::error!(target: "laravel_kafka", "Invalid partition assignment: {error}")
+                            }
+                        }
+                    }
+
+                    let assignment: &TopicPartitionList = resolved.as_ref().unwrap_or(tpl);
+                    let result = if cooperative {
+                        base_consumer.incremental_assign(assignment)
+                    } else {
+                        base_consumer.assign(assignment)
+                    };
+
+                    if let Err(error) = result {
+                        tracing::error!(target: "laravel_kafka", "Failed to assign partitions: {error}");
                     }
                 }
 
-                if let Some(callback) = &self.callbacks.rebalance {
-                    callback(&RebalanceEvent::Assign(partitions.clone()));
-                }
-
-                let assignment: &TopicPartitionList = provided.as_ref().unwrap_or(tpl);
-                let result = if cooperative {
-                    base_consumer.incremental_assign(assignment)
-                } else {
-                    base_consumer.assign(assignment)
-                };
-
-                if let Err(error) = result {
-                    tracing::error!(target: "laravel_kafka", "Failed to assign partitions: {error}");
-                }
-
-                if let Some(callback) = &self.callbacks.partition_assignment {
-                    callback(&partitions);
+                if let Some(consumer) = &self.consumer {
+                    consumer.partitions_assigned(&partitions, self.callbacks.rebalance.is_none());
                 }
             }
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS => {
+                let partitions = TopicPartition::list_from(tpl);
+
                 if let Some(callback) = &self.callbacks.rebalance {
-                    callback(&RebalanceEvent::Revoke(TopicPartition::list_from(tpl)));
+                    callback(base_consumer, &RebalanceEvent::Revoke(partitions.clone()));
+                } else {
+                    if let Some(consumer) = &self.consumer {
+                        consumer.partitions_revoking(&partitions);
+                    }
+
+                    let result = if cooperative {
+                        base_consumer.incremental_unassign(tpl)
+                    } else {
+                        base_consumer.unassign()
+                    };
+
+                    if let Err(error) = result {
+                        tracing::error!(target: "laravel_kafka", "Failed to revoke partitions: {error}");
+                    }
                 }
 
-                let result = if cooperative {
-                    base_consumer.incremental_unassign(tpl)
-                } else {
-                    base_consumer.unassign()
-                };
-
-                if let Err(error) = result {
-                    tracing::error!(target: "laravel_kafka", "Failed to revoke partitions: {error}");
+                if let Some(consumer) = &self.consumer {
+                    consumer.partitions_revoked(&partitions);
                 }
             }
             err => {
                 let code: rdkafka::error::RDKafkaErrorCode = err.into();
 
                 if let Some(callback) = &self.callbacks.rebalance {
-                    callback(&RebalanceEvent::Error(code.to_string()));
+                    callback(base_consumer, &RebalanceEvent::Error(code.to_string()));
+                    return;
                 }
 
                 tracing::error!(target: "laravel_kafka", "Error rebalancing: {code}");
@@ -172,62 +229,14 @@ impl ConsumerContext for KafkaContext {
     }
 
     fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
+        let partitions = TopicPartition::list_from(offsets);
+
         if let Some(callback) = &self.callbacks.offset_commit {
-            callback(&result, &TopicPartition::list_from(offsets));
+            callback(&result, &partitions);
+        }
+
+        if let Some(consumer) = &self.consumer {
+            consumer.offsets_committed(&result, &partitions);
         }
     }
 }
-
-/// Adds the `with_*_cb` configuration callback methods to a builder.
-macro_rules! config_callbacks {
-    ($builder:ty) => {
-        impl $builder {
-            /// Set the error callback.
-            pub fn with_error_cb<F>(mut self, callback: F) -> Self
-            where
-                F: Fn(&rdkafka::error::KafkaError, &str) + Send + Sync + 'static,
-            {
-                self.callbacks.error = Some(std::sync::Arc::new(callback));
-                self
-            }
-
-            /// Set the log callback, which replaces the default tracing logs of librdkafka.
-            pub fn with_log_cb<F>(mut self, callback: F) -> Self
-            where
-                F: Fn(rdkafka::config::RDKafkaLogLevel, &str, &str) + Send + Sync + 'static,
-            {
-                self.callbacks.log = Some(std::sync::Arc::new(callback));
-                self
-            }
-
-            /// Set the statistics callback. Statistics are emitted every `statistics.interval.ms`.
-            pub fn with_stats_cb<F>(mut self, callback: F) -> Self
-            where
-                F: Fn(&rdkafka::Statistics) + Send + Sync + 'static,
-            {
-                self.callbacks.stats = Some(std::sync::Arc::new(callback));
-                self
-            }
-
-            /// Set the offset commit callback, called after offsets are committed by consumer groups.
-            pub fn with_offset_commit_cb<F>(mut self, callback: F) -> Self
-            where
-                F: Fn(&rdkafka::error::KafkaResult<()>, &[$crate::TopicPartition]) + Send + Sync + 'static,
-            {
-                self.callbacks.offset_commit = Some(std::sync::Arc::new(callback));
-                self
-            }
-
-            /// Set the rebalance callback, called before partitions are assigned or revoked.
-            pub fn with_rebalance_cb<F>(mut self, callback: F) -> Self
-            where
-                F: Fn(&$crate::RebalanceEvent) + Send + Sync + 'static,
-            {
-                self.callbacks.rebalance = Some(std::sync::Arc::new(callback));
-                self
-            }
-        }
-    };
-}
-
-pub(crate) use config_callbacks;
