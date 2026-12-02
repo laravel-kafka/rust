@@ -11,8 +11,8 @@ use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
 use laravel_kafka::restart::{MemoryRestartSignalStore, RestartSignalStore};
 use laravel_kafka::{
-    CommitOffsets, Consumer, ConsumerBuilder, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig, Message,
-    Offset, TopicPartition,
+    CommitOffsets, ConnectionConfig, Consumer, ConsumerBuilder, ConsumerMessage, Error, Factory, HandlerError,
+    KafkaConfig, Message, Offset, TopicPartition,
 };
 use serde_json::json;
 
@@ -25,15 +25,23 @@ impl Cluster {
     fn new() -> Self {
         let cluster = MockCluster::new(1).expect("the mock cluster could not be created");
 
-        let factory = Factory::new(KafkaConfig {
-            brokers: cluster.bootstrap_servers(),
-            consumer_timeout_ms: 500,
-            offset_reset: "earliest".into(),
-            compression: "none".into(),
-            consumer_group_id: format!("group-{}", uuid()),
-            ..KafkaConfig::default()
-        })
-        .with_restart_signal_store(MemoryRestartSignalStore::default());
+        let connection = || {
+            let mut connection = ConnectionConfig::new(cluster.bootstrap_servers())
+                .with_group_id(format!("group-{}", uuid()))
+                .with_producer_option("compression.codec", "none")
+                .with_consumer_option("auto.offset.reset", "earliest");
+            connection.consumer.timeout_ms = 500;
+            connection
+        };
+
+        let mut config = KafkaConfig::default();
+        config.add_connection("default", connection());
+        config.add_connection(
+            "transactional",
+            connection().with_producer_option("transactional.id", format!("tx-{}", uuid())),
+        );
+
+        let factory = Factory::new(config).with_restart_signal_store(MemoryRestartSignalStore::default());
 
         Self { cluster, factory }
     }
@@ -56,18 +64,17 @@ impl Cluster {
     }
 
     async fn publish(&self, topic: &str, count: usize) {
-        let producer = self.factory.publish().build().await.unwrap();
-
         for id in 0..count {
-            producer
-                .produce(
-                    Message::create(topic)
-                        .with_key(format!("key-{id}"))
-                        .with_body_key("id", id),
-                )
+            self.factory
+                .publish(topic)
+                .with_key(format!("key-{id}"))
+                .with_body(json!({ "id": id }))
+                .send()
                 .await
                 .unwrap();
         }
+
+        self.factory.flush().await.unwrap();
     }
 }
 
@@ -109,12 +116,10 @@ async fn messages_are_published_and_consumed() {
 
     cluster
         .factory
-        .publish()
-        .on_topic(&topic)
-        .with_kafka_key("order-1")
+        .publish_sync(&topic)
+        .with_key("order-1")
         .with_header("x-source", "checkout")
-        .with_body_key("id", 1)
-        .with_body_key("items", json!(["book"]))
+        .with_body(json!({"id": 1, "items": ["book"]}))
         .send()
         .await
         .unwrap();
@@ -458,13 +463,19 @@ async fn partitions_can_be_assigned_with_offsets() {
     let cluster = Cluster::new();
     let topic = cluster.topic(2);
 
-    let producer = cluster.factory.publish().build().await.unwrap();
+    let producer = cluster.factory.default_connection().producer().unwrap();
     for id in 0..4 {
         producer
-            .produce(Message::create(topic.as_str()).on_partition(1).with_body_key("id", id))
+            .produce(
+                Message::create(topic.as_str())
+                    .on_partition(1)
+                    .with_body(json!({ "id": id })),
+                None,
+            )
             .await
             .unwrap();
     }
+    producer.flush().await.unwrap();
 
     let received = recorder();
     let handled = received.clone();
@@ -589,37 +600,29 @@ async fn events_are_not_dispatched_outside_an_application() {
 }
 
 #[tokio::test]
-async fn the_async_producer_is_reused_and_flushed() {
+async fn published_messages_are_queued_until_flushed() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
-    let flushed = Arc::new(AtomicUsize::new(0));
     let reports = Arc::new(AtomicUsize::new(0));
 
-    for id in 0..3 {
-        let flushed = flushed.clone();
-        let reports = reports.clone();
+    let counter = reports.clone();
+    cluster.factory.default_connection().on_delivery_report(move |report| {
+        assert!(report.error.is_none());
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
 
+    for id in 0..3 {
         cluster
             .factory
-            .async_publish()
-            .on_topic(&topic)
-            .with_body_key("id", id)
-            .with_flush_callback(move |messages| {
-                flushed.fetch_add(messages.len(), Ordering::SeqCst);
-            })
-            .with_dr_msg_cb(move |report| {
-                assert!(report.error.is_none());
-                reports.fetch_add(1, Ordering::SeqCst);
-            })
+            .publish(&topic)
+            .with_body(json!({ "id": id }))
             .send()
             .await
             .unwrap();
     }
 
+    // Every message is published through the single producer of the connection.
     cluster.factory.flush().await.unwrap();
-
-    // The async producer is built once, so the callbacks of the first builder are used.
-    assert_eq!(flushed.load(Ordering::SeqCst), 3);
     assert_eq!(reports.load(Ordering::SeqCst), 3);
 
     let count = Arc::new(AtomicUsize::new(0));
@@ -647,31 +650,105 @@ async fn the_async_producer_is_reused_and_flushed() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "before its producer is created")]
+async fn connection_callbacks_must_be_registered_before_publishing() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = cluster.factory.default_connection();
+
+    connection.publish_sync(&topic).send().await.unwrap();
+    connection.on_delivery_report(|_| {});
+}
+
+#[tokio::test]
+async fn the_lag_of_a_consumer_group_is_measured() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(2);
+    cluster.publish(&topic, 4).await;
+
+    let connection = cluster.factory.default_connection();
+    let lag = connection
+        .lag("not-consuming", [topic.as_str()], Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert_eq!(lag.len(), 2);
+    assert_eq!(lag[0].partition, 0);
+    assert_eq!(lag.iter().map(|partition| partition.high_watermark).sum::<i64>(), 4);
+    assert!(
+        lag.iter()
+            .all(|partition| partition.committed_offset.is_none() && partition.lag.is_none())
+    );
+
+    let group = format!("lag-{}", uuid());
+    cluster
+        .consumer([topic.as_str()])
+        .with_consumer_group_id(group.clone())
+        .with_option("enable.partition.eof", true)
+        .stop_after_last_message(true)
+        .with_max_time(20)
+        .with_manual_commit()
+        .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
+            if message.body()["id"] == 0 {
+                consumer.commit(&message).await?;
+            }
+            Ok(())
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let lag = connection
+        .lag(group, [topic.as_str()], Duration::from_secs(10))
+        .await
+        .unwrap();
+    let committed: Vec<_> = lag
+        .iter()
+        .filter(|partition| partition.committed_offset.is_some())
+        .collect();
+
+    assert_eq!(committed.len(), 1);
+    assert_eq!(
+        committed[0].lag,
+        Some(committed[0].high_watermark - committed[0].committed_offset.unwrap())
+    );
+}
+
+#[tokio::test]
 async fn messages_are_published_in_transactions() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
+    let connection = cluster.factory.connection("transactional");
 
-    let producer = cluster
+    let committed = connection
+        .transaction(3, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+
+            Ok::<_, Error>("committed")
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, "committed");
+
+    let error = connection
+        .transaction(3, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 1})).send().await?;
+
+            Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "rolled back");
+
+    let error = cluster
         .factory
-        .publish()
-        .with_transactional_id(format!("tx-{}", uuid()))
-        .build()
+        .default_connection()
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
         .await
-        .unwrap();
-
-    producer.begin_transaction(Duration::from_secs(10)).await.unwrap();
-    producer
-        .produce(Message::create(topic.as_str()).with_body_key("id", 0))
-        .await
-        .unwrap();
-    producer.commit_transaction(Duration::from_secs(10)).await.unwrap();
-
-    producer.begin_transaction(Duration::from_secs(10)).await.unwrap();
-    producer
-        .produce(Message::create(topic.as_str()).with_body_key("id", 1))
-        .await
-        .unwrap();
-    producer.abort_transaction(Duration::from_secs(10)).await.unwrap();
+        .unwrap_err();
+    assert!(error.to_string().contains("require a [transactional.id]"), "{error}");
 
     let received = recorder();
     let handled = received.clone();

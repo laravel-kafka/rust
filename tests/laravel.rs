@@ -19,8 +19,8 @@ use laravel_kafka::rdkafka::producer::DefaultProducerContext;
 use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore};
 use laravel_kafka::serializers::MessageDeserializer;
 use laravel_kafka::{
-    self as kafka, CacheRestartSignalStore, Conditionable, Consumer, ConsumerMessage, ConsumerOptions,
-    ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider, Message, consumer,
+    self as kafka, CacheRestartSignalStore, Conditionable, ConnectionConfig, Consumer, ConsumerMessage,
+    ConsumerOptions, ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider, Message, consumer,
 };
 
 #[consumer(topics = ["orders"], group_id = "orders", retries = 2, backoff = 0.seconds())]
@@ -63,25 +63,41 @@ fn with_brokers() -> Application {
 #[laravel::test(app = with_brokers)]
 async fn the_configuration_is_read_from_the_application_environment(app: Application) {
     let config = app.config().section::<KafkaConfig>();
-    assert_eq!(config.brokers, "kafka-1:9092");
-    assert_eq!(config.consumer_group_id, "orders");
-    assert!(!config.auto_commit);
+    let connection = config.default_connection().unwrap();
+    assert_eq!(connection.brokers, "kafka-1:9092");
+    assert_eq!(connection.consumer.group_id, "orders");
+    assert!(!connection.consumer.auto_commit);
 
-    assert_eq!(kafka::config().brokers, "kafka-1:9092");
-    assert_eq!(app.resolve::<Factory>().await.config().brokers, "kafka-1:9092");
+    assert_eq!(kafka::default_connection().config().brokers, "kafka-1:9092");
+    assert_eq!(
+        app.resolve::<Factory>().await.default_connection().config().brokers,
+        "kafka-1:9092"
+    );
+}
+
+fn named_after_the_application() -> Application {
+    common::configure().with_env("APP_NAME", "Acme Shop").create()
+}
+
+#[laravel::test(app = named_after_the_application)]
+async fn the_default_consumer_group_is_named_after_the_application() {
+    assert_eq!(kafka::default_connection().config().consumer.group_id, "acme-shop");
 }
 
 fn with_brokers_in_code() -> Application {
     common::configure()
         .with_config(|config, _env| {
-            config.section_mut::<KafkaConfig>().brokers = "kafka-2:9092".into();
+            let kafka = config.section_mut::<KafkaConfig>();
+            kafka.connection_mut("default").brokers = "kafka-2:9092".into();
+            kafka.add_connection("analytics", ConnectionConfig::new("analytics:9092"));
         })
         .create()
 }
 
 #[laravel::test(app = with_brokers_in_code)]
 async fn the_application_configuration_replaces_the_environment(_app: Application) {
-    assert_eq!(kafka::config().brokers, "kafka-2:9092");
+    assert_eq!(kafka::default_connection().config().brokers, "kafka-2:9092");
+    assert_eq!(kafka::connection("analytics").config().brokers, "analytics:9092");
 }
 
 #[laravel::test(app = common::create)]
@@ -168,9 +184,8 @@ async fn two_consumers_with_one_name_stop_the_application_from_booting() {
 async fn fakes_belong_to_the_application(app: Application) {
     let kafka = kafka::fake();
 
-    kafka::publish()
-        .on_topic("orders")
-        .with_body_key("id", 1)
+    kafka::publish("orders")
+        .with_body(json!({ "id": 1 }))
         .send()
         .await
         .unwrap();
@@ -187,14 +202,14 @@ async fn fakes_belong_to_the_application(app: Application) {
     other
         .scope(async || {
             let other_kafka = kafka::fake();
-            kafka::publish().on_topic("payments").send().await.unwrap();
+            kafka::publish("payments").send().await.unwrap();
             other_kafka
                 .assert_published_on("payments")
-                .assert_not_published_on("orders");
+                .assert_nothing_published_on("orders");
         })
         .await;
 
-    kafka.assert_published_times(1).assert_not_published_on("payments");
+    kafka.assert_published_times(1).assert_nothing_published_on("payments");
 }
 
 #[laravel::test(app = common::create)]
@@ -229,7 +244,9 @@ async fn handlers_receive_the_consumer_and_config_sections() {
             move |_message: ConsumerMessage, config: laravel::config::Section<KafkaConfig>, consumer: Consumer| {
                 let seen = seen.clone();
                 async move {
-                    seen.lock().unwrap().push(config.brokers.clone());
+                    seen.lock()
+                        .unwrap()
+                        .push(config.default_connection().unwrap().brokers.clone());
                     consumer.stop_consuming();
                 }
             },
@@ -401,9 +418,8 @@ async fn fakes_dispatch_the_package_events() {
     let kafka = kafka::fake();
     kafka.should_receive_message(order(1));
 
-    kafka::publish()
-        .on_topic("orders")
-        .with_body_key("id", 1)
+    kafka::publish("orders")
+        .with_body(json!({ "id": 1 }))
         .send()
         .await
         .unwrap();
@@ -478,9 +494,8 @@ async fn the_application_replaces_the_services_kafka_uses() {
     cluster
         .application()
         .scope(async || {
-            kafka::publish()
-                .on_topic(&topic)
-                .with_message(Message::new().with_body_key("id", 1))
+            kafka::publish_sync(&topic)
+                .with_message(Message::new().with_body(json!({ "id": 1 })))
                 .send()
                 .await
                 .unwrap();

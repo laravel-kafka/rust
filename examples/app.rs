@@ -41,10 +41,9 @@ struct PublishOrder {
 #[laravel::console::command]
 impl PublishOrder {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        kafka::publish()
-            .on_topic("orders")
-            .with_kafka_key(self.id.to_string())
-            .with_body_key("id", self.id)
+        kafka::publish_sync("orders")
+            .with_key(self.id.to_string())
+            .with_body(serde_json::json!({ "id": self.id }))
             .send()
             .await?;
 

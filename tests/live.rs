@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use laravel_kafka::{Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig};
+use laravel_kafka::{ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig};
 use serde_json::json;
 
 fn brokers() -> Option<String> {
@@ -25,14 +25,15 @@ fn unique(prefix: &str) -> String {
 }
 
 fn factory(brokers: String) -> Factory {
-    Factory::new(KafkaConfig {
-        brokers,
-        consumer_timeout_ms: 1000,
-        offset_reset: "earliest".into(),
-        consumer_group_id: unique("group"),
-        ..KafkaConfig::default()
-    })
-    .with_restart_signal_store(laravel_kafka::restart::MemoryRestartSignalStore::default())
+    let mut connection = ConnectionConfig::new(brokers)
+        .with_group_id(unique("group"))
+        .with_consumer_option("auto.offset.reset", "earliest");
+    connection.consumer.timeout_ms = 1000;
+
+    let mut config = KafkaConfig::default();
+    config.add_connection("default", connection);
+
+    Factory::new(config).with_restart_signal_store(laravel_kafka::restart::MemoryRestartSignalStore::default())
 }
 
 type Received = Arc<Mutex<Vec<ConsumerMessage>>>;
@@ -74,10 +75,9 @@ async fn messages_round_trip_through_a_real_cluster() {
 
     for id in 0..3 {
         factory
-            .publish()
-            .on_topic(&topic)
-            .with_kafka_key(format!("order-{id}"))
-            .with_body_key("id", id)
+            .publish_sync(&topic)
+            .with_key(format!("order-{id}"))
+            .with_body(json!({ "id": id }))
             .send()
             .await
             .unwrap();
@@ -105,9 +105,8 @@ async fn a_stopped_consumer_leaves_the_failed_message_for_the_next_consumer() {
 
     for id in 0..3 {
         factory
-            .publish()
-            .on_topic(&topic)
-            .with_body_key("id", id)
+            .publish_sync(&topic)
+            .with_body(json!({ "id": id }))
             .send()
             .await
             .unwrap();
@@ -152,9 +151,8 @@ async fn failed_messages_reach_the_dead_letter_queue() {
     let failures = Arc::new(AtomicUsize::new(0));
 
     factory
-        .publish()
-        .on_topic(&topic)
-        .with_kafka_key("order-1")
+        .publish_sync(&topic)
+        .with_key("order-1")
         .with_body(json!({"id": 1}))
         .send()
         .await
@@ -227,8 +225,7 @@ async fn avro_messages_round_trip_through_the_schema_registry() {
     let factory = factory(brokers);
 
     factory
-        .publish()
-        .on_topic(&topic)
+        .publish_sync(&topic)
         .using_serializer(AvroSerializer::new(registry.clone()))
         .with_body(json!({"id": 1, "customer": "Mateus"}))
         .send()
@@ -305,9 +302,8 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
 
     app.scope(async || {
         for id in 1..=2 {
-            laravel_kafka::publish()
-                .on_topic(&topic)
-                .with_body_key("id", id)
+            laravel_kafka::publish_sync(&topic)
+                .with_body(json!({ "id": id }))
                 .send()
                 .await
                 .unwrap();
