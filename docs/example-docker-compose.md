@@ -3,7 +3,8 @@ title: Example docker-compose file
 weight: 7
 ---
 
-If you want to quickly try this package locally, you'll need a Kafka cluster running on your machine. The quickest way to achieve that is by using [docker](https://docs.docker.com/). This is the `docker-compose.yml` file of the repository, which runs a single Kafka broker in KRaft mode (no ZooKeeper) and a schema registry:
+If you want to quickly try this package locally, you'll need a kafka cluster running on your machine.
+The quickest way to achieve that is by using [docker](https://docs.docker.com/). Here's the `docker-compose.yml` file of the repository, which runs a single Kafka broker in KRaft mode (without ZooKeeper) and a schema registry:
 
 ```yml
 services:
@@ -38,12 +39,6 @@ services:
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
 ```
 
-Start it with:
+Start it with `docker compose up -d`. The broker listens on `localhost:9092`, the default value of `KAFKA_BROKERS`, or on the port set in `KAFKA_PORT`, and creates topics the first time they are used. Containers on the same network reach it at `kafka:29092`. The schema registry, used by the [Avro serializers](producing-messages/custom-serializers.md#using-the-avro-serializer), listens on `http://localhost:8081`.
 
-```bash
-docker compose up -d
-```
-
-The broker listens on `localhost:9092`, which is the default value of `KAFKA_BROKERS`, or on the port set in `KAFKA_PORT`, and creates topics the first time they are used. The schema registry, used by the [Avro serializers](/producing-messages/custom-serializers), listens on `http://localhost:8081`. Containers on the same network reach the broker at `kafka:29092`.
-
-If you want a full Confluent Platform stack, with Control Center, ksqlDB and Kafka Connect, use the `docker-compose.yml` file of the [PHP package documentation](https://github.com/mateusjunges/laravel-kafka/blob/master/docs/example-docker-compose.md) instead. The package connects to it the same way.
+For a full Confluent Platform stack, with Control Center, ksqlDB and Kafka Connect, use the `docker-compose.yml` file of the [PHP package documentation](https://github.com/mateusjunges/laravel-kafka/blob/master/docs/example-docker-compose.md) instead.
