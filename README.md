@@ -12,54 +12,45 @@ The package needs Rust 1.99 or newer and a C toolchain to build librdkafka. Enab
 
 Register the service provider in `src/app.rs`. It reads the `KAFKA_*` variables of your environment (`.env` included) into a `default` connection, binds the services producers and consumers use, discovers your consumers, and registers the `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands:
 
-```rust no_run
+```rust
 use laravel::Application;
-use laravel::foundation::ApplicationBuilder;
 use laravel_kafka::KafkaServiceProvider;
 
-pub fn configure() -> ApplicationBuilder {
-    Application::configure().with_providers(|providers| {
+Application::configure()
+    .with_providers(|providers| {
         providers.add(KafkaServiceProvider::new());
     })
-}
 ```
 
 More connections, each one pointing to a Kafka cluster, are added in `with_config`:
 
-```rust no_run
+```rust
 use laravel::Application;
-use laravel::foundation::ApplicationBuilder;
-use laravel_kafka::{ConnectionConfig, KafkaConfig, KafkaServiceProvider};
+use laravel_kafka::{ConnectionConfig, KafkaConfig};
 
-pub fn configure() -> ApplicationBuilder {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .with_config(|config, _env| {
-            config
-                .section_mut::<KafkaConfig>()
-                .add_connection("analytics", ConnectionConfig::new("analytics-kafka:9092"));
-        })
-}
+Application::configure().with_config(|config, _env| {
+    config
+        .section_mut::<KafkaConfig>()
+        .add_connection("analytics", ConnectionConfig::new("analytics-kafka:9092"));
+})
 ```
 
 ## Producing messages
 
 `kafka::publish` takes the topic, and `send` queues the message on the producer of the connection, which delivers it in the background:
 
-```rust no_run
+```rust
 use laravel_kafka as kafka;
 use serde_json::json;
 
-pub async fn publish_order(id: u64) -> laravel_kafka::Result<()> {
-    kafka::publish("orders")
-        .with_key(id.to_string())
-        .with_headers([("source", "checkout")])
-        .with_body(json!({ "id": id, "status": "paid" }))
-        .send()
-        .await
-}
+let id = 42;
+
+kafka::publish("orders")
+    .with_key(id.to_string())
+    .with_headers([("source", "checkout")])
+    .with_body(json!({ "id": id, "status": "paid" }))
+    .send()
+    .await?;
 ```
 
 Queued messages are flushed after each queued job, every second while the server, queue workers and consumers run, when they shut down, before a consumer stores the offset of a message, and when you call `kafka::flush()`. In a one off command, call `kafka::flush().await?` before returning, or publish with `kafka::publish_sync`, which waits for the delivery of the message. Publish through another connection with `kafka::connection("analytics").publish("page-views")`.
@@ -68,15 +59,16 @@ Queued messages are flushed after each queued job, every second while the server
 
 A consumer is an async function marked with `#[consumer]`. Like a listener or a job, it takes the message, followed by services (`Inject<T>`), config sections (`Section<T>`) or the `Consumer`, and Laravel discovers it in your `app` crate:
 
-```rust no_run
+```rust
 use laravel::container::Inject;
-use laravel::time::ToSpan;
 use laravel_kafka::{ConsumerMessage, consumer};
 
 pub struct Orders;
 
 impl Orders {
     async fn store(&self, order: &serde_json::Value) -> laravel::Result<()> {
+        // Store the order...
+
         Ok(())
     }
 }
@@ -85,8 +77,6 @@ impl Orders {
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(message.body()).await
 }
-
-fn main() {}
 ```
 
 Run it by its name with the `kafka:consume` command:
@@ -103,22 +93,18 @@ Slow work can run on your queue instead: `#[consumer(topics = ["orders"], queued
 
 You can also build consumers in code, with the other options of the PHP package, such as middlewares, manual commits and callbacks:
 
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, ConsumerMessage};
 
-async fn print_order(message: ConsumerMessage) {
-    println!("Received order {}", message.body()["id"]);
-}
-
-pub async fn consume() -> laravel_kafka::Result<()> {
-    kafka::consumer(["orders"])
-        .with_group_id("orders")
-        .with_dlq()
-        .with_handler(print_order)
-        .build()?
-        .consume()
-        .await
-}
+kafka::consumer(["orders"])
+    .with_group_id("orders")
+    .with_dlq()
+    .with_handler(|message: ConsumerMessage| async move {
+        println!("Received order {}", message.body()["id"]);
+    })
+    .build()?
+    .consume()
+    .await?;
 ```
 
 `kafka::consumer_for("store_order")` returns the builder of a `#[consumer]`, with its options applied, so you can run it from your own code.
@@ -127,7 +113,7 @@ pub async fn consume() -> laravel_kafka::Result<()> {
 
 `kafka::fake()` fakes every connection until its handle is dropped. Published messages are recorded instead of being sent, and consumers handle the messages you give the fake, going through retries, the failure callback, the dead letter queue and stopping on failure like real ones. Inside an application, the fake belongs to the application, so requests and commands under test share it:
 
-```rust no_run
+```rust
 use laravel::testing::prelude::*;
 use laravel_kafka::{self as kafka, ConsumerMessage, KafkaServiceProvider};
 
@@ -161,8 +147,6 @@ async fn orders_are_consumed(app: Application) {
         .await
         .assert_successful();
 }
-
-fn main() {}
 ```
 
 The assertions ignore the id every message gets. The package events, such as `MessagePublished` and `MessageConsumed`, go through the application's event dispatcher, so `laravel::event::fake()` asserts them.
