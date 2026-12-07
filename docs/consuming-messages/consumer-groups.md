@@ -3,84 +3,94 @@ title: Consumer groups
 weight: 4
 ---
 
-Kafka consumers belonging to the same consumer group share a group id. The consumers in a group divide the topic partitions as fairly amongst themselves as possible, so that each partition is consumed by a single consumer of the group.
+Kafka consumers belonging to the same consumer group share a group id. The consumers in a group divides the topic partitions as fairly amongst themselves as possible by establishing that each partition is only consumed by a single consumer from the group.
 
-To attach your consumer to a consumer group, use the `with_group_id` method to specify the consumer group id:
+```+parse
+<x-sponsors.request-sponsor/>
+```
 
-```rust no_run
+To attach your consumer to a consumer group, you can use the method `with_group_id` to specify the consumer group id:
+
+```rust
 use laravel_kafka as kafka;
 
-fn example() {
-    let builder = kafka::consumer(["orders"]).with_group_id("foo");
-}
+let consumer = kafka::consumer(["orders"]).with_group_id("foo");
 ```
 
-A consumer declared with `#[consumer]` takes the group in its `group` option:
+A consumer declared with `#[consumer]` takes the group in its `group` option, as in `#[consumer(topics = ["orders"], group = "foo")]`.
 
-```rust no_run
-use laravel_kafka::{ConsumerMessage, consumer};
+When no group is given, consumers use the group of their [connection](../advanced-usage/connections.md), defined by its `consumer.group_id` setting (the `KAFKA_CONSUMER_GROUP_ID` environment variable, for the default connection). By default, it is named after your application, from the `APP_NAME` environment variable in lowercase with dashes (`My Shop` becomes `my-shop`), so different applications consuming from the same cluster don't join the same group by accident.
 
-#[consumer(topics = ["orders"], group = "foo")]
-pub async fn store_order(message: ConsumerMessage) {}
+Consumers that only read [assigned partitions](assigning-partitions.md) can leave the group out with the `without_consumer_group` method.
 
-fn main() {}
+### Kafka Consumer Group Rebalancing
+
+Watch how Kafka automatically redistributes partitions among consumers when the consumer group changes. Add or remove consumers to see the rebalancing process in action.
+
+```+parse
+<x-docs.animation.rebalance />
 ```
 
-When no group is given, consumers use the group of their [connection](/advanced-usage/connections), its `consumer.group_id` setting. For the default connection, it is read from the `KAFKA_CONSUMER_GROUP_ID` environment variable. Without it, the group is named after your application, from the `APP_NAME` environment variable in lowercase with dashes (`My Shop` becomes `my-shop`), so different applications consuming from the same cluster don't join the same group by accident.
+### Partition Assignment Strategies
 
-Consumers that only read [assigned partitions](/consuming-messages/assigning-partitions) can leave the group out with `without_consumer_group`.
+You can configure how Kafka assigns partitions to consumers in your consumer group by specifying a rebalance strategy:
 
-### Partition assignment strategies
-
-You can configure how Kafka assigns partitions to the consumers of your group by specifying a rebalance strategy:
-
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, RebalanceStrategy};
 
-fn example() {
-    let builder = kafka::consumer(["orders"])
-        .with_group_id("my-group")
-        .with_rebalance_strategy(RebalanceStrategy::RoundRobin);
-}
+let consumer = kafka::consumer(["orders"])
+    .with_group_id("my-group")
+    .with_rebalance_strategy(RebalanceStrategy::RoundRobin);
 ```
 
-The strategy is sent to librdkafka as the `partition.assignment.strategy` option. These are the available strategies:
+The strategy is set as the `partition.assignment.strategy` option. When you don't set one, librdkafka uses its default, `range,roundrobin`. All the members of a group must use compatible strategies.
 
-| Strategy | Option value | Description |
-|---|---|---|
-| `RebalanceStrategy::Range` | `range` | Assigns partitions on a per topic basis, dividing the partitions of each topic evenly among consumers. |
-| `RebalanceStrategy::RoundRobin` | `roundrobin` | Distributes all partitions across all consumers in a round robin fashion. |
-| `RebalanceStrategy::Sticky` | `sticky` | Keeps the assignment balanced while preserving existing assignments. |
-| `RebalanceStrategy::CooperativeSticky` | `cooperative-sticky` | Keeps existing assignments during a rebalance, and moves partitions incrementally, so consumers keep the partitions they don't lose. |
+#### Available Strategies
 
-When you don't set a strategy, librdkafka uses its default, `range,roundrobin`. All the members of a group must use compatible strategies. librdkafka itself only accepts `range`, `roundrobin` and `cooperative-sticky`, so a consumer using `RebalanceStrategy::Sticky` fails when it starts consuming. Use `CooperativeSticky` instead.
+- **Range** (`RebalanceStrategy::Range`): Assigns partitions on a per topic basis by dividing partitions evenly among consumers.
+- **Round Robin** (`RebalanceStrategy::RoundRobin`): Distributes partitions evenly across all consumers in a round robin fashion.
+- **Sticky** (`RebalanceStrategy::Sticky`): Maintains balanced assignments while preserving existing assignments during rebalancing. librdkafka only accepts `range`, `roundrobin` and `cooperative-sticky`, so a consumer using this strategy fails when it starts consuming. Use `CooperativeSticky` instead.
+- **Cooperative Sticky** (`RebalanceStrategy::CooperativeSticky`): Same as sticky but allows cooperative rebalancing for reduced downtime. Partitions are assigned and revoked incrementally, so consumers keep the partitions they don't lose, and the package handles both protocols for you.
 
-Strategy names can also be parsed from strings, which is handy when they come from configuration:
+#### Examples
 
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, RebalanceStrategy};
 
-fn example() -> laravel_kafka::Result<()> {
-    let strategy: RebalanceStrategy = "cooperative-sticky".parse()?;
+// Using Range strategy
+let consumer = kafka::consumer(["orders"])
+    .with_group_id("my-group")
+    .with_rebalance_strategy(RebalanceStrategy::Range);
 
-    let builder = kafka::consumer(["orders"])
-        .with_group_id("my-group")
-        .with_rebalance_strategy(strategy);
+// Using Round Robin for better distribution
+let consumer = kafka::consumer(["orders"])
+    .with_group_id("my-group")
+    .with_rebalance_strategy(RebalanceStrategy::RoundRobin);
 
-    Ok(())
-}
+// Using Cooperative Sticky for minimal downtime
+let consumer = kafka::consumer(["orders"])
+    .with_group_id("my-group")
+    .with_rebalance_strategy(RebalanceStrategy::CooperativeSticky);
 ```
 
-Or set the strategy using the raw option:
+You can also parse strategy names from strings, which is handy when they come from configuration:
 
-```rust no_run
+```rust
+use laravel_kafka::{self as kafka, RebalanceStrategy};
+
+let strategy: RebalanceStrategy = "cooperative-sticky".parse()?;
+
+let consumer = kafka::consumer(["orders"])
+    .with_group_id("my-group")
+    .with_rebalance_strategy(strategy);
+```
+
+Or set the strategy using raw options:
+
+```rust
 use laravel_kafka as kafka;
 
-fn example() {
-    let builder = kafka::consumer(["orders"])
-        .with_group_id("my-group")
-        .with_option("partition.assignment.strategy", "cooperative-sticky");
-}
+let consumer = kafka::consumer(["orders"])
+    .with_group_id("my-group")
+    .with_option("partition.assignment.strategy", "cooperative-sticky");
 ```
-
-With the `cooperative-sticky` strategy, the consumer assigns and revokes partitions incrementally during a rebalance, instead of revoking its whole assignment. The package handles both protocols for you.

@@ -3,59 +3,36 @@ title: Creating a kafka consumer
 weight: 1
 ---
 
-If your application needs to read messages from a Kafka topic, you must create a consumer, subscribe it to the topics, and start receiving messages.
+If your application needs to read messages from a Kafka topic, you must create a consumer object, subscribe to the appropriate topic and start receiving messages.
 
-To create a consumer in code, call `kafka::consumer`, passing the topics it should consume:
+To create a consumer using this package you can use the `create_consumer` function:
 
-```rust no_run
+```rust
 use laravel_kafka as kafka;
 
-fn example() {
-    let builder = kafka::consumer(["topic-1", "topic-2"]);
-}
+let consumer = kafka::create_consumer();
 ```
 
-The PHP package also takes the consumer group as a second argument. Here, set it on the builder with `with_group_id`. When no group is given, the group of the connection is used (see [consumer groups](/consuming-messages/consumer-groups)):
+The `consumer` function also allows you to specify the `topics` it should consume, and the `with_group_id` method sets the consumer `group id`. When no group id is given, the one defined in the connection configuration is used:
 
-```rust no_run
+```rust
 use laravel_kafka as kafka;
 
-fn example() {
-    let builder = kafka::consumer(["topic-1", "topic-2"]).with_group_id("group-id");
-}
+let consumer = kafka::consumer(["topic-1", "topic-2"]).with_group_id("group-id");
 ```
 
-The consumer uses the brokers, authentication and options of the default connection. To consume from another [connection](/advanced-usage/connections), call `consumer` on that connection:
+The consumer uses the brokers, authentication and options of the default connection. To consume from another connection, use the `connection` function:
 
-```rust no_run
+```rust
 use laravel_kafka as kafka;
 
-fn example() {
-    let builder = kafka::connection("analytics").consumer(["topic-1"]);
-}
+let consumer = kafka::connection("analytics").consumer(["topic-1"]);
 ```
 
-To start without topics, for instance to [assign partitions](/consuming-messages/assigning-partitions) instead of subscribing, use `kafka::create_consumer`:
+These functions return a `laravel_kafka::ConsumerBuilder` instance, and you can use it to configure your consumer. Inside a Laravel application, handlers and commands can also take the factory as `Inject<laravel_kafka::Factory>`, which has the same `consumer`, `create_consumer` and `connection` methods.
 
-```rust no_run
-use laravel_kafka as kafka;
+Consumers can also be declared with the `#[consumer]` attribute and run with the `kafka:consume` command. See [consumer functions and structs](class-structure.md) for details.
 
-fn example() {
-    let builder = kafka::create_consumer();
-}
+```+parse
+<x-sponsors.request-sponsor/>
 ```
-
-These functions return a `ConsumerBuilder`, which you use to configure the consumer. Call `build` once it is configured, then [consume the messages](/consuming-messages/consuming-messages).
-
-Inside a Laravel application that registers `KafkaServiceProvider`, they use the application's configuration and services. Handlers and commands can also take the factory itself as `Inject<Factory>`, which has the same `consumer`, `create_consumer` and `connection` methods:
-
-```rust no_run
-use laravel::container::Inject;
-use laravel_kafka::Factory;
-
-async fn example(factory: Inject<Factory>) {
-    let builder = factory.consumer(["orders"]);
-}
-```
-
-Consumers can also be declared with the `#[consumer]` attribute, on a function or on a struct, and run with the `laravel kafka:consume` command. See [consumer functions and structs](/consuming-messages/class-structure) for details.

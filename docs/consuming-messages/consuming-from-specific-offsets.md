@@ -3,63 +3,58 @@ title: Consuming messages from specific offsets
 weight: 3
 ---
 
-Kafka clients allow you to implement your own partition assignment strategies for consumers, and you can also consume messages from specific offsets.
+Kafka clients allows you to implement your own partition assignment strategies for consumers, and you can also consume messages from specific offsets.
 
-To start consuming a partition from a given offset, assign the partition with `assign_partitions`, and set the offset on the `TopicPartition` with `with_offset`:
+If you have a topic with multiple consumers and want to assign a consumer to a specific partition offset, you can
+use the `assign_partitions` method of the consumer builder, setting the offset with the `with_offset` method of the `TopicPartition`:
 
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, Offset, TopicPartition};
 
-fn example() {
-    let partition = 1; // The partition number you want to assign.
-    let offset = 0; // The offset you want to start consuming messages from.
+let partition = 1; // The partition number you want to assign.
+let offset = 0; // The offset you want to start consuming messages from.
 
-    let builder = kafka::create_consumer().assign_partitions([
-        TopicPartition::new("your-topic-name", partition).with_offset(Offset::Offset(offset)),
-    ]);
-}
+let consumer = kafka::create_consumer().assign_partitions([
+    TopicPartition::new("your-topic-name", partition).with_offset(Offset::Offset(offset)),
+]);
 ```
 
-The `Offset` enum replaces the `RD_KAFKA_OFFSET_*` constants of the PHP extension:
+```+parse
+<x-sponsors.request-sponsor/>
+```
 
-| Variant | Meaning |
-|---|---|
-| `Offset::Beginning` | The first message of the partition (`RD_KAFKA_OFFSET_BEGINNING`). |
-| `Offset::End` | Only messages produced after the consumer starts (`RD_KAFKA_OFFSET_END`). |
-| `Offset::Stored` | The offset committed by the consumer group (`RD_KAFKA_OFFSET_STORED`). |
-| `Offset::Offset(n)` | The message at offset `n`. |
-| `Offset::OffsetTail(n)` | `n` messages before the end of the partition. |
+The offset is one of the variants of the `Offset` enum:
 
-A `TopicPartition` created without `with_offset` has the `Offset::Invalid` offset, which lets librdkafka pick the committed offset, or the `auto.offset.reset` policy when there is none.
+- `Offset::Beginning`: the first message of the partition.
+- `Offset::End`: only the messages produced after the consumer starts.
+- `Offset::Stored`: the offset committed by the consumer group.
+- `Offset::Offset(n)`: the message at offset `n`.
+- `Offset::OffsetTail(n)`: `n` messages before the end of the partition.
 
-## Dynamic offset assignment
+A `TopicPartition` created without `with_offset` has the `Offset::Invalid` offset, which lets librdkafka use the committed offset, or the `auto.offset.reset` policy when there is none.
 
-If you need to set offsets based on the partitions Kafka assigns to the consumer (useful when you don't know the partition numbers in advance), use the `resolve_offsets_using` method. The closure receives the assigned partitions on every rebalance, and returns them with the offsets to start from:
+## Dynamic Offset Assignment
 
-```rust no_run
+If you need to assign offsets dynamically based on partition assignments (useful when you don't know partition numbers in advance), you can use the `resolve_offsets_using` method:
+
+```rust
 use laravel_kafka::{self as kafka, ConsumerMessage, Offset, TopicPartition};
 
-async fn handle(message: ConsumerMessage) {
-    // Handle the message.
-}
-
-async fn example() -> laravel_kafka::Result<()> {
-    kafka::consumer(["your-topic-name"])
-        .with_group_id("your-group")
-        .resolve_offsets_using(|partitions: Vec<TopicPartition>| {
-            partitions
-                .into_iter()
-                .map(|partition| match partition.partition() {
-                    0 => partition.with_offset(Offset::Beginning),
-                    _ => partition.with_offset(Offset::End),
-                })
-                .collect()
-        })
-        .with_handler(handle)
-        .build()?
-        .consume()
-        .await
-}
+let consumer = kafka::consumer(["your-topic-name"])
+    .with_group_id("your-group")
+    .resolve_offsets_using(|partitions: Vec<TopicPartition>| {
+        partitions
+            .into_iter()
+            // Set different offsets based on partition or other logic
+            .map(|partition| match partition.partition() {
+                0 => partition.with_offset(Offset::Beginning), // Start from beginning
+                _ => partition.with_offset(Offset::End), // Start from end
+            })
+            .collect()
+    })
+    .with_handler(|message: ConsumerMessage| async move {
+        // Handle message
+    });
 ```
 
-For more information about partition discovery and advanced offset management, see the [partition discovery documentation](/consuming-messages/partition-discovery).
+For more information about partition discovery and advanced offset management, see the [Partition Discovery documentation](partition-discovery.md).

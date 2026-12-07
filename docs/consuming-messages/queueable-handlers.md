@@ -3,20 +3,21 @@ title: Queued consumers
 weight: 11
 ---
 
-A consumer handles one message at a time, so a slow handler holds up every later message of its partition. When a consumer performs slow work, such as sending an email or calling a third party API, it can hand each message to the application's queue with the `queued` option. The consumer then pushes a job for each message, and a queue worker runs the handler.
+A consumer handles one message at a time, so a slow handler holds up every later message of its partition. When a consumer performs slow work, such as sending an email or calling a third party API, it can hand each message to the application's queue with the `queued` option of `#[consumer]`. The consumer then pushes a job for each message, and a queue worker runs the handler:
 
-The PHP package has no queued consumers in v3, so this is specific to the Rust package. Add `queued` to the `#[consumer]` attribute, with the queue options you need:
-
-```rust no_run
+```rust
 use laravel_kafka::{ConsumerMessage, consumer};
 
 #[consumer(topics = ["orders"], queued, queue = "kafka", retries = 3, backoff = 30.seconds())]
 pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
     // Email the receipt...
+
     Ok(())
 }
+```
 
-fn main() {}
+```+parse
+<x-sponsors.request-sponsor/>
 ```
 
 Run the consumer as usual, and a queue worker for its queue next to it:
@@ -26,17 +27,17 @@ laravel kafka:consume send_receipt
 laravel queue:work --queue=kafka
 ```
 
-The `queue` option chooses the queue of the jobs, and `queue_connection` their queue connection, such as `redis`. Without them, the jobs go to the default queue of the default queue connection. Both need `queued`. Don't confuse `queue_connection` with `connection`, which is the Kafka connection the consumer reads from.
+The `queue` option chooses the queue of the jobs, and `queue_connection` their queue connection, such as `redis`. Without them, the jobs go to the default queue of the default queue connection. Both need `queued`. Don't confuse `queue_connection` with `connection`, which is the Kafka connection the consumer reads from. A consumer [registered manually](class-structure.md#registering-consumers-manually) is queued with the `queued`, `queue` and `queue_connection` methods of `ConsumerOptions`.
 
 ## How queued messages are handled
 
-For each message, the consumer pushes a `laravel_kafka::queue::HandleMessage` job, which holds the name of the consumer and the message, and the message counts as handled once the job is on the queue, so its offset is committed. When the job can't be pushed, the message fails in the consumer: pushing it is retried with the consumer's `retries` and `backoff`, then the message goes to the dead letter queue when the consumer has one, is skipped with `skip_failed_messages`, or stops the consumer.
+For each message, the consumer pushes a `laravel_kafka::queue::HandleMessage` job, which holds the name of the consumer and the message. The message counts as handled once the job is on the queue, so its offset is committed. When the job can't be pushed, the message fails in the consumer: pushing it is retried with the consumer `retries` and `backoff`, then the message goes to the dead letter queue when the consumer has one, is skipped with `skip_failed_messages`, or stops the consumer.
 
-A queue worker then runs the job. It looks the consumer up by name, so the worker must run the same application, and calls its handler. The handler takes the same arguments as any consumer, services and config sections included, but the `Consumer` it receives is detached, as the handler no longer runs inside the consumer: committing, pausing and stopping do nothing.
+A queue worker then runs the job. It looks the consumer up by name, so the worker must run the same application, and calls its handler. The handler takes the same arguments as any consumer, services and configuration sections included, but the `Consumer` it receives is detached, as the handler no longer runs inside the consumer: committing, pausing and stopping do nothing.
 
-When the handler fails, the job is released back onto the queue, and runs again after the consumer's `backoff`, up to `retries` times. A list of backoffs gives each retry its own delay, as it does for consumers. Each retry is logged as a warning. Once the retries run out, the job runs the `failed` function of the [consumer struct](/consuming-messages/class-structure#consumer-structs), then fails, and is stored with the queue's failed jobs. `failed` can't change what happens to the job, and an error it returns is reported. Messages that fail in the worker are never sent to the dead letter queue.
+When the handler fails, the job is released back onto the queue, and runs again after the consumer `backoff`, up to `retries` times. A list of backoffs gives each retry its own delay, as it does for consumers, and each retry is logged as a warning. Once the retries run out, the job calls the `failed` function of the [consumer struct](class-structure.md#consumer-structs), then fails, and is stored with the failed jobs of the queue. The `failed` function can't change what happens to the job, and an error it returns is reported. Messages that fail in the worker are never sent to the dead letter queue.
 
-```rust no_run
+```rust
 use laravel_kafka::{ConsumerMessage, HandlerError, consumer};
 
 pub struct SendReceipt;
@@ -45,6 +46,7 @@ pub struct SendReceipt;
 impl SendReceipt {
     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
         // Email the receipt...
+
         Ok(())
     }
 
@@ -52,17 +54,13 @@ impl SendReceipt {
         tracing::warn!(offset = message.offset(), %error, "Couldn't send the receipt");
     }
 }
-
-fn main() {}
 ```
-
-A consumer registered manually is queued with the `queued`, `queue` and `queue_connection` methods of `ConsumerOptions`.
 
 ## Testing queued consumers
 
-To check that the `send_receipt` consumer above pushes its messages to the queue, fake both Kafka and the queue, and run the consumer with `app.command`. To test how the worker handles a message, run the `HandleMessage` job with `app.job`:
+To check that the `send_receipt` consumer above pushes its messages to the queue, fake both Kafka and the queue, and run the consumer with `app.command`. To test how the worker handles a message, run the `HandleMessage` job with `app.job`. Both tests need an application that registers `KafkaServiceProvider`:
 
-```rust no_run
+```rust
 use laravel::testing::prelude::*;
 use laravel_kafka::queue::HandleMessage;
 use laravel_kafka::{self as kafka, ConsumerMessage, KafkaServiceProvider};
@@ -82,9 +80,7 @@ async fn orders_are_queued(app: Application) {
     let kafka = kafka::fake();
     kafka.should_receive_message(ConsumerMessage::new("orders").with_body(serde_json::json!({ "id": 1 })));
 
-    app.command("kafka:consume send_receipt")
-        .await
-        .assert_successful();
+    app.command("kafka:consume send_receipt").await.assert_successful();
 
     queue.assert_pushed_where::<HandleMessage>(|job| job.consumer == "send_receipt" && job.queue() == "kafka");
 }
@@ -98,8 +94,6 @@ async fn receipts_are_sent(app: Application) {
     .await
     .assert_succeeded();
 }
-
-fn main() {}
 ```
 
-Call `attempt(n)` on the job to run a given attempt, and `assert_released_after` or `assert_failed` to check how a failing message is retried. See [mocking your kafka consumer](/testing/mocking-your-kafka-consumer) for the Kafka fake.
+Call `attempt(n)` on the job to run a given attempt, and `assert_released_after` or `assert_failed` to check how a failing message is retried. See [mocking your kafka consumer](../testing/mocking-your-kafka-consumer.md) for the Kafka fake.

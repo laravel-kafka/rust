@@ -3,51 +3,35 @@ title: Message handlers
 weight: 5
 ---
 
-Now that you have created your kafka consumer, you must create a handler for the messages it receives. A handler is an async function or closure that takes the `ConsumerMessage`, and returns either `()` or `laravel::Result<()>`, or a type implementing the `Handler` trait. Use the `with_handler` method to specify your handler:
+Now that you have created your kafka consumer, you must create a handler for the messages it receives. A handler receives the consumed message and, optionally, the consumer, and it can be an async function, a closure, or a type implementing the `laravel_kafka::Handler` trait. Use the `with_handler` method to specify your handler:
 
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
 
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
-    // Handle your message here.
-    Ok(())
-}
-
-fn example() {
-    let builder = kafka::consumer(["orders"]).with_handler(handle);
-}
-```
-
-Closures work too. Annotate the type of the message argument, so the compiler knows which handler it is:
-
-```rust no_run
-use laravel_kafka::{self as kafka, ConsumerMessage};
-
-fn example() {
-    let builder = kafka::consumer(["orders"]).with_handler(|message: ConsumerMessage| async move {
-        println!("Received {}", message.body());
+let consumer = kafka::consumer(["orders"])
+    .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
+        // Handle your message here
     });
-}
 ```
 
-To keep a consumer and its configuration in a single place, see [consumer functions and structs](/consuming-messages/class-structure). A `#[consumer]` function is a handler too.
+Handlers return either `()` or `laravel::Result<()>`. Annotate the types of the closure arguments, so the compiler knows which handler it is.
+
+To keep a consumer and its configuration in a single place, see [consumer functions and structs](class-structure.md).
+
+```+parse
+<x-sponsors.request-sponsor/>
+```
 
 ## Handler arguments
 
-After the message, a handler can take up to twelve more arguments, in any order, resolved for every message. They can be the `Consumer` handling the message (to commit offsets, pause partitions or stop consuming), services from the application container as `laravel::container::Inject<T>`, and configuration sections as `laravel::config::Section<T>`:
+After the message, a handler can take up to twelve more arguments, in any order, resolved for every message: the `Consumer` handling the message, services from the application container as `laravel::container::Inject<T>`, and configuration sections as `laravel::config::Section<T>`:
 
-```rust no_run
+```rust
 use laravel::config::Section;
 use laravel::container::Inject;
 use laravel_kafka::{Consumer, ConsumerMessage, KafkaConfig};
 
 pub struct Orders;
-
-impl Orders {
-    async fn store(&self, order: &serde_json::Value) -> laravel::Result<()> {
-        Ok(())
-    }
-}
 
 async fn store_order(
     message: ConsumerMessage,
@@ -55,54 +39,33 @@ async fn store_order(
     config: Section<KafkaConfig>,
     consumer: Consumer,
 ) -> laravel::Result<()> {
-    orders.store(message.body()).await?;
-
-    if message.header("last-order") == Some("true") {
-        consumer.stop_consuming();
-    }
+    // Store the order...
 
     Ok(())
 }
 ```
 
-Services and configuration sections come from the current Laravel application, so a handler that takes them must run inside one: in a console command (the `kafka:consume` command included), in a queue worker, in a request, or inside `Application::scope`. Elsewhere, the message fails with an error saying so. Handlers that only take the message and the `Consumer` run anywhere.
+Services and configuration sections come from the current Laravel application, so a handler that takes them must run inside one: in a console command (`kafka:consume` included), in a queue worker, in a request, or inside `Application::scope`. Elsewhere, the message fails with an error saying so. Handlers that only take the message and the `Consumer` run anywhere.
 
 ## The consumed message
 
-The `ConsumerMessage` gives you some handy methods to get the message properties. They are the snake case versions of the PHP getters:
+The `ConsumerMessage` gives you some handy methods to get the message properties:
 
-| Method | Returns |
-|---|---|
-| `body()` | The body of the message, decoded by the deserializer, as a `serde_json::Value`. With the default JSON deserializer, it is already decoded. |
-| `body_as::<T>()` | The body, deserialized into your own type. |
-| `key()` | The message key, decoded by the deserializer, as an `Option<&serde_json::Value>`. |
-| `key_str()` | The key, when it is a string. |
-| `headers()` and `header(name)` | The message headers, a map of strings, or a single header. |
-| `topic_name()` | The topic the message was consumed from. |
-| `partition()` | The partition the message was consumed from. |
-| `offset()` | The offset of the message in its partition. |
-| `timestamp()` | The timestamp of the message, in milliseconds since the epoch. |
-| `message_identifier(key)` | The id of the message, stored in the given header. See [message ids](/producing-messages/configuring-message-payload). |
-| `attempts()` | How many times the handler was called with this message, including the current call, when failed messages are [retried](/consuming-messages/handling-failed-messages#retrying-failed-messages). |
-| `payload()` and `raw_key()` | The raw bytes received from Kafka. |
+- `body()`: the body of the message, as a `serde_json::Value`. With the default JSON deserializer, it is already decoded.
+- `body_as::<T>()`: the body, deserialized into your own type.
+- `key()`: the key of the message, as an `Option<&serde_json::Value>`, and `key_str()` when it is a string.
+- `headers()`: the headers of the message, and `header(name)` for a single header.
+- `topic_name()`: the topic the message was consumed from.
+- `partition()`: the partition the message was consumed from.
+- `offset()`: the offset of the message in its partition.
+- `timestamp()`: the timestamp of the message, in milliseconds.
+- `message_identifier(key)`: the id of the message, read from the given header. The header is `laravel-kafka::message-id` by default, and can be changed with the `MESSAGE_ID_KEY` environment variable, so pass `&kafka::config().message_id_key`. See [message ids](../producing-messages/configuring-message-payload.md#message-ids).
+- `attempts()`: how many times the handler was called with this message, including the current call, when failed messages are [retried](handling-failed-messages.md#retrying-failed-messages).
+- `payload()` and `raw_key()`: the raw bytes received from Kafka.
 
-The message id header is `laravel-kafka::message-id` by default, and can be changed with the `MESSAGE_ID_KEY` environment variable, so read it from the configuration:
+With `body_as`, you can read the body into a struct deriving `serde::Deserialize`:
 
-```rust no_run
-use laravel_kafka::{self as kafka, ConsumerMessage};
-
-async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
-    let id = message.message_identifier(&kafka::config().message_id_key)?;
-
-    tracing::info!(id, "Handling the message");
-
-    Ok(())
-}
-```
-
-With `body_as`, you can read the body into a struct that derives `serde::Deserialize`:
-
-```rust no_run
+```rust
 use laravel_kafka::ConsumerMessage;
 use serde::Deserialize;
 
@@ -115,7 +78,7 @@ struct Order {
 async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
     let order: Order = message.body_as()?;
 
-    println!("Order {} for {}", order.id, order.customer);
+    // Process the order
 
     Ok(())
 }
@@ -123,71 +86,40 @@ async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
 
 ## Handler types
 
-Handler types implement the `Handler` trait, the equivalent of the `Handler` interface of the PHP package. Its `handle` method receives the message and the consumer, and its optional `failed` method is notified when a message is [handled as failed](/consuming-messages/handling-failed-messages#being-notified-of-failed-messages). Use the `async_trait` attribute re-exported by the package, and give the handler to `using_handler`:
+Handler types implement the `Handler` trait, with the `async_trait` attribute re-exported by the package. Its `handle` method receives the message and the consumer, and returns a `HandlerResult`. Give the handler to the `using_handler` method:
 
-```rust no_run
-use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, Handler, HandlerError, HandlerResult};
+```rust
+use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, Handler, HandlerResult};
 
-struct ProcessOrder;
+struct ProcessOrderHandler;
 
 #[laravel_kafka::async_trait]
-impl Handler for ProcessOrder {
+impl Handler for ProcessOrderHandler {
     async fn handle(&self, message: ConsumerMessage, consumer: Consumer) -> HandlerResult {
         let order = message.body();
 
-        if order["id"].is_null() {
-            return Err(HandlerError::msg("Invalid order data").with_code(422));
-        }
-
-        // Process the order.
-
-        Ok(())
-    }
-
-    async fn failed(&self, message: &ConsumerMessage, error: &HandlerError) -> HandlerResult {
-        tracing::error!(offset = message.offset(), %error, "Order processing failed");
+        // Process the order
 
         Ok(())
     }
 }
 
-async fn example() -> laravel_kafka::Result<()> {
-    kafka::consumer(["orders"])
-        .using_handler(ProcessOrder)
-        .build()?
-        .consume()
-        .await
-}
+let consumer = kafka::consumer(["orders"])
+    .using_handler(ProcessOrderHandler)
+    .build()?;
+
+consumer.consume().await?;
 ```
 
-`Handler` methods return a `HandlerResult`, whose error type is `HandlerError`. Any `std::error::Error` converts into it with `?`. A handler type can't take services as arguments, but it can resolve them from the container while it runs inside an application:
-
-```rust no_run
-use laravel_kafka::{Consumer, ConsumerMessage, Handler, HandlerError, HandlerResult};
-
-pub struct Orders;
-
-struct StoreOrder;
-
-#[laravel_kafka::async_trait]
-impl Handler for StoreOrder {
-    async fn handle(&self, message: ConsumerMessage, _consumer: Consumer) -> HandlerResult {
-        let orders = laravel::resolve::<Orders>().await.map_err(HandlerError::from_laravel)?;
-
-        Ok(())
-    }
-}
-```
-
-To run a handler type with the `kafka:consume` command, register it by name with the `handler` method of the provider, as shown in [registering consumers manually](/consuming-messages/class-structure#registering-consumers-manually).
+The error type of a `HandlerResult` is `HandlerError`, which any `std::error::Error` converts into with `?`. The optional `failed` method of the trait is called when a message is [handled as failed](handling-failed-messages.md#being-notified-of-failed-messages). A handler type can't take services as arguments, but it can resolve them with `laravel::resolve` while it runs inside an application. To run it with the `kafka:consume` command, register it with the `handler` method of the provider, see [registering consumers manually](class-structure.md#registering-consumers-manually).
 
 ## Failures
 
-When the handler returns an error, the message is handled as failed: it is retried if the consumer [retries failed messages](/consuming-messages/handling-failed-messages#retrying-failed-messages), and then sent to the dead letter queue, skipped, or stops the consumer, depending on the configuration. Let errors propagate from your handler, since handling them without returning them makes the consumer move on as if the message was processed.
+When the handler returns an error, the message is handled as failed: it is retried if the consumer [retries failed messages](handling-failed-messages.md#retrying-failed-messages), and then sent to the dead letter queue, skipped, or stops the consumer, depending on the configuration. Let errors propagate from your handler, since handling them without returning them makes the consumer move on as if the message was processed.
 
-Any error converts into `laravel::Error` with `?`, as `body_as` shows above. To control what the [dead letter queue](/consuming-messages/configuring-consumer-options#configuring-a-dead-letter-queue) headers contain, return a `HandlerError` with a code and context entries:
+Any error converts into `laravel::Error` with `?`. To control the headers of the [dead letter queue](configuring-consumer-options.md#configuring-a-dead-letter-queue) message, return a `HandlerError` with a code and context entries:
 
-```rust no_run
+```rust
 use laravel_kafka::{ConsumerMessage, HandlerError};
 
 async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
@@ -204,41 +136,24 @@ async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
 
 ## Committing from handlers
 
-The consumer passed to handlers can commit offsets itself, which is useful in [manual commit](/advanced-usage/manual-commit) mode:
+The consumer passed to handlers can commit offsets itself, which is useful in [manual commit](../advanced-usage/manual-commit.md) mode:
 
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
 
 async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
-    // Process the order, then commit its offset.
+    // Process the order...
+
     consumer.commit(&message).await?;
 
     Ok(())
 }
 
-fn example() {
-    let builder = kafka::consumer(["orders"]).with_manual_commit().with_handler(handle);
-}
+let consumer = kafka::consumer(["orders"])
+    .with_manual_commit()
+    .with_handler(handle);
 ```
 
-A consumer declared with `#[consumer]` enables manual commits from the `configure` function of a [consumer struct](/consuming-messages/class-structure#configuring-the-consumer-builder), with `builder.with_manual_commit()`.
+The `commit` method waits for Kafka to acknowledge the commit, while `commit_async` hands it to librdkafka and returns right away. Both accept a message, `CommitOffsets::Current` for the offsets of the current assignment, or a list of `TopicPartition`, and both flush the messages published while handling the message before committing. A consumer struct enables manual commits in its [`configure` function](class-structure.md#configuring-the-consumer-builder).
 
-The `Consumer` has two commit methods, `commit` and `commit_async`. Both are `async`. `commit` waits for Kafka to acknowledge the commit, while `commit_async` hands the commit to librdkafka and returns right away. Messages published while handling the message are flushed before committing. Each one accepts a `CommitOffsets` value, or anything that converts into one:
-
-| Argument | Commits |
-|---|---|
-| `&message` | The offset of a single message. |
-| `CommitOffsets::Current` | The offsets of the current assignment. |
-| A `Vec<TopicPartition>` or `&[TopicPartition]` | The given partition offsets. |
-
-```rust no_run
-use laravel_kafka::{CommitOffsets, Consumer, ConsumerMessage};
-
-async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result<()> {
-    consumer.commit_async(CommitOffsets::Current).await?;
-
-    Ok(())
-}
-```
-
-The consumer can also stop consuming, see [stopping a consumer on demand](/advanced-usage/stopping-a-consumer), and [pause partitions](/consuming-messages/pausing-partitions).
+It can also stop the consumer, see [stopping a consumer on demand](../advanced-usage/stopping-a-consumer.md), and [pause partitions](pausing-partitions.md).
