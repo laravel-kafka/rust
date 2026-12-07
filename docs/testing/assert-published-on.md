@@ -3,72 +3,54 @@ title: Assert published On
 weight: 3
 ---
 
-If you want to assert that a message was published in a specific Kafka topic, use the `assert_published_on` method:
-
-```rust no_run
-use laravel_kafka as kafka;
-use serde_json::json;
-
-#[tokio::test]
-async fn with_specific_topic() {
-    let kafka = kafka::fake();
-
-    kafka::publish("some-kafka-topic")
-        .with_headers([("key", "value")])
-        .with_body(json!({ "key": "value" }))
-        .send()
-        .await
-        .unwrap();
-
-    kafka.assert_published_on("some-kafka-topic");
-}
+```+parse
+<x-sponsors.request-sponsor/>
 ```
 
-To assert that a given message was published on the topic, use `assert_published_on_message`. Like `assert_published_message`, it compares the body, key and headers, without the message id:
+If you want to assert that a message was published in a specific kafka topic, you can use the `assert_published_on` method, or `assert_published_on_message` to also compare the message:
 
-```rust no_run
-use laravel_kafka::{self as kafka, Message};
-use serde_json::json;
+```rust
+use laravel::testing::prelude::*;
+use laravel_kafka::Message;
 
-#[tokio::test]
-async fn with_specific_message() {
+#[laravel::test]
+async fn with_specific_topic() -> laravel::Result<()> {
     let kafka = kafka::fake();
 
     let message = Message::new()
         .with_header("key", "value")
         .with_body(json!({ "key": "value" }));
 
-    kafka::publish("some-kafka-topic")
-        .with_message(message.clone())
-        .send()
-        .await
-        .unwrap();
+    kafka::publish("some-kafka-topic").with_message(message.clone()).send().await?;
 
     kafka.assert_published_on_message("some-kafka-topic", &message);
+
+    // Or:
+    kafka.assert_published_on("some-kafka-topic");
+
+    Ok(())
 }
 ```
 
-You can also pass a callback, with `assert_published_on_where`. The callback receives each message published on the topic, and returns whether it matches:
+You can also pass a callback to `assert_published_on_where`, which receives each message published on the topic and returns whether it matches:
 
-```rust no_run
-use laravel_kafka as kafka;
-use serde_json::json;
+```rust
+use laravel::testing::prelude::*;
 
-#[tokio::test]
-async fn with_a_callback() {
+#[laravel::test]
+async fn with_specific_topic() -> laravel::Result<()> {
     let kafka = kafka::fake();
 
     kafka::publish("some-kafka-topic")
         .with_headers([("key", "value")])
         .with_body(json!({ "key": "value" }))
         .send()
-        .await
-        .unwrap();
+        .await?;
 
-    kafka.assert_published_on_where("some-kafka-topic", |message| {
-        message.header("key") == Some("value")
-    });
+    kafka.assert_published_on_where("some-kafka-topic", |message| message.header("key") == Some("value"));
+
+    Ok(())
 }
 ```
 
-To assert that nothing was published on a topic, see [assert not published](/testing/assert-not-published).
+There is no method taking both an expected message and a callback. To match both, compare the message in the callback.

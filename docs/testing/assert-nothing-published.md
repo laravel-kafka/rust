@@ -3,31 +3,23 @@ title: Assert nothing published
 weight: 4
 ---
 
-You can assert that nothing was published at all, using `assert_nothing_published`:
+You can assert that nothing was published at all, using the `assert_nothing_published` method:
 
-```rust no_run
+```rust
 use laravel::testing::prelude::*;
-use laravel_kafka::{self as kafka, KafkaServiceProvider};
 
-fn create() -> Application {
-    Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .create()
-}
-
-#[laravel::test(app = create)]
-async fn nothing_is_published_for_invalid_orders(app: Application) {
+#[laravel::test]
+async fn nothing_is_published_for_invalid_orders() {
     let kafka = kafka::fake();
 
-    app.post("/orders").await.assert_unprocessable();
+    // Place an invalid order...
 
     kafka.assert_nothing_published();
 }
-
-fn main() {}
 ```
 
-Creating a pending message with `kafka::publish` does not publish anything: messages are recorded when they are sent. To assert that nothing was published on one topic only, use [`assert_nothing_published_on`](/testing/assert-not-published).
+Creating a pending message with `kafka::publish` does not publish anything, as messages are recorded when they are sent.
+
+```+parse
+<x-sponsors.request-sponsor/>
+```

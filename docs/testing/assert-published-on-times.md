@@ -3,51 +3,35 @@ title: Assert published on times
 weight: 6
 ---
 
-To assert that messages were published on a given topic a given number of times, use the `assert_published_on_times` method:
+To assert that messages were published on a given topic a given number of times, you can use the `assert_published_on_times` method:
 
-```rust no_run
-use laravel_kafka as kafka;
-use serde_json::json;
+```rust
+use laravel::testing::prelude::*;
 
-#[tokio::test]
-async fn publishes_twice_on_the_topic() {
+#[laravel::test]
+async fn with_specific_topic() -> laravel::Result<()> {
     let kafka = kafka::fake();
 
-    for _ in 0..2 {
-        kafka::publish("some-kafka-topic")
-            .with_headers([("key", "value")])
-            .with_body(json!({ "key": "value" }))
-            .send()
-            .await
-            .unwrap();
-    }
+    kafka::publish("some-kafka-topic")
+        .with_headers([("key", "value")])
+        .with_body(json!({ "key": "value" }))
+        .send()
+        .await?;
+
+    kafka::publish("some-kafka-topic")
+        .with_headers([("key", "value")])
+        .with_body(json!({ "key": "value" }))
+        .send()
+        .await?;
 
     kafka.assert_published_on_times("some-kafka-topic", 2);
+
+    Ok(())
 }
 ```
 
-To count only the messages of the topic that pass a callback, use `assert_published_on_times_where`:
+To count only the messages of the topic that match a callback, use `assert_published_on_times_where`, as in `assert_published_on_times_where("orders", 1, |message| message.body()["total"] == 500)`.
 
-```rust no_run
-use laravel_kafka as kafka;
-use serde_json::json;
-
-#[tokio::test]
-async fn publishes_one_large_order() {
-    let kafka = kafka::fake();
-
-    for total in [10, 500] {
-        kafka::publish("orders")
-            .with_body(json!({ "total": total }))
-            .send()
-            .await
-            .unwrap();
-    }
-
-    kafka
-        .assert_published_on_times("orders", 2)
-        .assert_published_on_times_where("orders", 1, |message| message.body()["total"] == 500);
-}
+```+parse
+<x-sponsors.request-sponsor/>
 ```
-
-Asserting zero messages works too, and reads better as [`assert_nothing_published_on`](/testing/assert-not-published): it passes when nothing was published on the topic, even if other topics received messages.
