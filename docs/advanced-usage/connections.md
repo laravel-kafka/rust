@@ -3,104 +3,60 @@ title: Connections
 weight: 1
 ---
 
-A connection holds everything needed to talk to a Kafka cluster: the brokers, the authentication settings and the librdkafka options used by producers and consumers. Connections live in the `connections` field of the `KafkaConfig` config section, and its `default` field names the one used when you don't specify one.
+A connection holds everything needed to talk to a Kafka cluster: the brokers, the authentication settings and the librdkafka options used by producers and consumers. Connections are defined in the `connections` field of the `KafkaConfig` config section, and its `default` field defines which one is used when you don't specify one.
 
-The `default` connection reads the same environment variables as the PHP package, so an application talking to a single cluster only needs its `.env` file:
+The `default` connection is read from your `.env` file. To add more connections, change the section in the `with_config` callback of your `src/app.rs` file, which receives the environment as its second argument:
 
-```ini
-KAFKA_CONNECTION=default
-KAFKA_BROKERS=kafka-1:9092,kafka-2:9092
-KAFKA_SECURITY_PROTOCOL=PLAINTEXT
-KAFKA_CONSUMER_GROUP_ID=orders
-```
-
-To add more connections, or change a setting in code, change the section in `with_config`. The callback runs after the providers read their sections from the environment, which it receives as its second argument:
-
-```rust no_run
-// src/app.rs
+```rust
 use laravel::Application;
-use laravel::foundation::ApplicationBuilder;
-use laravel_kafka::{ConnectionConfig, KafkaConfig, KafkaServiceProvider, Sasl, SaslMechanism, SecurityProtocol};
+use laravel_kafka::{ConnectionConfig, KafkaConfig, Sasl, SaslMechanism, SecurityProtocol};
 
-pub fn configure() -> ApplicationBuilder {
-    Application::configure()
-        .with_providers(|providers| {
-            providers.add(KafkaServiceProvider::new());
-        })
-        .with_config(|config, env| {
-            let username = env.get::<String>("KAFKA_ANALYTICS_USERNAME").unwrap_or_default();
-            let password = env.get::<String>("KAFKA_ANALYTICS_PASSWORD").unwrap_or_default();
-            let brokers = env.get::<String>("KAFKA_ANALYTICS_BROKERS").unwrap_or_default();
+Application::configure()
+    .with_config(|config, env| {
+        let brokers = env.get::<String>("KAFKA_ANALYTICS_BROKERS").unwrap_or_default();
+        let username = env.get::<String>("KAFKA_ANALYTICS_USERNAME").unwrap_or_default();
+        let password = env.get::<String>("KAFKA_ANALYTICS_PASSWORD").unwrap_or_default();
 
-            config.section_mut::<KafkaConfig>().add_connection(
-                "analytics",
-                ConnectionConfig::new(brokers)
-                    .with_security_protocol(SecurityProtocol::SaslSsl)
-                    .with_sasl(Sasl::new(username, password, SaslMechanism::ScramSha512))
-                    .with_producer_option("enable.idempotence", true)
-                    .with_group_id("analytics"),
-            );
-        })
-}
+        config.section_mut::<KafkaConfig>().add_connection(
+            "analytics",
+            ConnectionConfig::new(brokers)
+                .with_security_protocol(SecurityProtocol::SaslSsl)
+                .with_sasl(Sasl::new(username, password, SaslMechanism::ScramSha512))
+                .with_producer_option("enable.idempotence", true)
+                .with_group_id("analytics"),
+        );
+    });
 ```
 
-`ConnectionConfig::new` starts from the same defaults as the PHP package. Change an existing connection with `connection_mut`, such as `config.section_mut::<KafkaConfig>().connection_mut("default").brokers = "kafka:9092".into()`.
-
-Outside a Laravel application, build the configuration yourself and give it to `kafka::configure`:
-
-```rust no_run
-use laravel_kafka::{self as kafka, ConnectionConfig, KafkaConfig};
-
-fn main() {
-    let mut config = KafkaConfig::from_process_env();
-    config.add_connection("analytics", ConnectionConfig::new("analytics-kafka:9092"));
-
-    kafka::configure(config);
-}
+```+parse
+<x-sponsors.request-sponsor/>
 ```
+
+`ConnectionConfig::new` starts from the same defaults as the `default` connection. To change an existing connection, use `connection_mut`, such as `config.section_mut::<KafkaConfig>().connection_mut("default")`. Outside a Laravel application, build the configuration with `KafkaConfig::from_process_env()` and give it to `kafka::configure`.
 
 ### Using a connection
 
-`kafka::publish`, `kafka::publish_sync` and `kafka::consumer` use the default connection. To use another one, call the same methods on the connection returned by `kafka::connection`:
+The `kafka::publish`, `kafka::publish_sync` and `kafka::consumer` functions use the default connection. To use another one, call them on the connection returned by `kafka::connection`:
 
-```rust no_run
+```rust
 use laravel_kafka::{self as kafka, ConsumerMessage};
 use serde_json::json;
 
-async fn print_page_view(message: ConsumerMessage) {
-    println!("{}", message.body());
-}
+kafka::connection("analytics").publish("page-views").with_body(json!({ "path": "/" })).send().await?;
 
-async fn track_page_views() -> laravel_kafka::Result<()> {
-    let analytics = kafka::connection("analytics");
-
-    analytics.publish("page-views").with_body(json!({ "path": "/" })).send().await?;
-
-    analytics
-        .consumer(["page-views"])
-        .with_handler(print_page_view)
-        .build()?
-        .consume()
-        .await
-}
+kafka::connection("analytics")
+    .consumer(["page-views"])
+    .with_handler(async |message: ConsumerMessage| {
+        // Record the page view...
+    })
+    .build()?
+    .consume()
+    .await?;
 ```
 
-`kafka::default_connection()` returns the default connection. Connections are created on first use and then shared, and `kafka::connection` panics when the connection is not configured, unless Kafka is [faked](/testing/fake).
+`kafka::default_connection()` returns the default connection. Connections are created on first use and then shared, and `kafka::connection` panics when the connection is not configured, unless Kafka is [faked](../testing/fake.md).
 
-[Consumers declared with `#[consumer]`](/consuming-messages/class-structure) use the connection given by their `connection` option, or the default connection:
-
-```rust no_run
-use laravel_kafka::{ConsumerMessage, consumer};
-
-#[consumer(topics = ["page-views"], connection = "analytics")]
-pub async fn record_page_view(message: ConsumerMessage) -> laravel::Result<()> {
-    println!("{}", message.body());
-
-    Ok(())
-}
-
-fn main() {}
-```
+[Consumers declared with `#[consumer]`](../consuming-messages/class-structure.md) use the connection given by their `connection` option, or the default connection.
 
 ### Configuration reference
 
@@ -108,14 +64,14 @@ fn main() {}
 | --- | --- |
 | `brokers` | A comma separated list of brokers. |
 | `security_protocol` | The security protocol: `SecurityProtocol::Plaintext`, `Ssl`, `SaslPlaintext` or `SaslSsl`. |
-| `sasl` | The SASL credentials, see [SASL authentication](/advanced-usage/sasl-authentication). When they are set, the `SASL_SSL` protocol is used when `security_protocol` is `Ssl` or `SaslSsl`, and `SASL_PLAINTEXT` otherwise. |
+| `sasl` | The SASL credentials, see [SASL authentication](sasl-authentication.md). SASL is used when they are set, with the `SASL_SSL` protocol when `security_protocol` is `Ssl` or `SaslSsl`, and `SASL_PLAINTEXT` otherwise. |
 | `options` | librdkafka options applied to both producers and consumers. |
 | `producer.options` | librdkafka options applied only to the producer. |
 | `producer.serializer` | The serializer of the published messages. Defaults to the `MessageSerializer` bound in the container, the JSON serializer. |
-| `producer.flush_timeout_ms` | How long a flush waits for queued messages to be delivered. |
-| `producer.flush_retries` | How many times a flush is retried before giving up. |
+| `producer.flush_timeout_ms` | How long to wait for queued messages to be delivered when flushing the producer. |
+| `producer.flush_retries` | How many times to retry flushing before giving up. |
 | `producer.flush_retry_sleep_ms` | How long to wait between flush retries. |
-| `consumer.group_id` | The default consumer group. |
+| `consumer.group_id` | The default consumer group id. |
 | `consumer.auto_commit` | Whether consumers commit offsets automatically after handling each message. |
 | `consumer.timeout_ms` | How long the consumer waits for a message before polling again. |
 | `consumer.options` | librdkafka options applied only to consumers. |
@@ -137,4 +93,4 @@ The `default` connection reads its fields from these environment variables:
 | `KAFKA_CONSUMER_DEFAULT_TIMEOUT` | `consumer.timeout_ms` | `2000` |
 | `KAFKA_OFFSET_RESET` | `consumer.options`, setting `auto.offset.reset` | `latest` |
 
-The consumer builder methods, such as `with_sasl`, `with_option`, `with_group_id` and `with_auto_commit`, can still be used to override the configuration of the connection for a single consumer.
+The consumer builder methods, such as `with_sasl`, `with_option` and `with_auto_commit`, can still be used to override the connection configuration for a single consumer.
