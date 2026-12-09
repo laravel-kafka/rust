@@ -252,6 +252,87 @@ async fn consumers_stopping_when_empty_wait_for_the_first_fetch() {
     assert_eq!(count.load(Ordering::SeqCst), 3);
 }
 
+fn counting_handler(
+    count: &Arc<AtomicUsize>,
+) -> impl Fn(ConsumerMessage, Consumer) -> std::future::Ready<laravel::Result<()>> + Send + Sync + 'static {
+    let count = count.clone();
+    move |_message, _consumer| {
+        count.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn consumers_stopping_when_empty_replay_from_their_assigned_offsets() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let drained = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .with_option("enable.partition.eof", true)
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(counting_handler(&drained))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+    assert_eq!(drained.load(Ordering::SeqCst), 3);
+
+    // The group committed every offset, but the partition is assigned from its beginning, and
+    // its first fetch is slower than the consumer timeout.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(700))
+        .unwrap();
+
+    let replayed = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .assign_partitions([TopicPartition::new(topic.clone(), 0).with_offset(Offset::Beginning)])
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(counting_handler(&replayed))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(replayed.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn consumers_resolving_their_offsets_stop_when_empty() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    let started = std::time::Instant::now();
+    let count = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .resolve_offsets_using(|partitions: Vec<TopicPartition>| {
+            partitions
+                .into_iter()
+                .map(|partition| partition.with_offset(Offset::Beginning))
+                .collect()
+        })
+        .stop_when_empty()
+        .stop_after_seconds(30)
+        .with_handler(counting_handler(&count))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
 #[tokio::test]
 async fn failed_messages_are_sent_to_the_dead_letter_queue() {
     let cluster = Cluster::new();
