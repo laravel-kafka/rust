@@ -2,8 +2,9 @@
 
 All relevant changes to `laravel-kafka` will be documented here.
 
-## Unreleased v0.1.0
-* The first release of the Rust port of [Laravel Kafka](https://github.com/mateusjunges/laravel-kafka), following the API of the PHP package v3 and the conventions of [Laravel for Rust](https://laravel.com/rust) 0.1.2. It requires Rust 1.99.
+## Unreleased v0.2.0
+* The first release of this crate under the `laravel-kafka` name. Versions 0.1.0 and 0.1.1 on crates.io belong to a different, unrelated package that previously owned the name.
+* The Rust port of [Laravel Kafka](https://github.com/mateusjunges/laravel-kafka), following the API of the PHP package v3 and the conventions of [Laravel for Rust](https://laravel.com/rust) 0.1.2. It requires Rust 1.99.
 * `KafkaServiceProvider` reads the `KafkaConfig` section from the application environment, binds the serializer, deserializer, logger, restart signal store and `Factory` in the container, discovers the consumers of the `app` crate, registers the console commands, and flushes queued messages after each queued job, every second and on shutdown.
 * Named connections, each with its brokers, security protocol, SASL credentials, librdkafka options, producer settings and consumer settings. The `default` connection reads the same `KAFKA_*` variables as the PHP package, and its consumer group defaults to the slug of `APP_NAME`.
 * Publish messages with `kafka::publish(topic)`, which queues them on the producer of the connection, or with `kafka::publish_sync(topic)`, which waits for their delivery. Every message gets its id when it is created.
