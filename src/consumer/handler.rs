@@ -69,7 +69,7 @@ impl HandlerOutput for laravel::Result<()> {
 
 /// An argument a handler function receives after the message: the [`Consumer`], a service
 /// from the container as [`Inject<T>`](laravel::container::Inject), or a config section as
-/// [`Section<T>`](laravel::config::Section).
+/// [`Section<T>`](struct@laravel::config::Section).
 pub trait HandlerArgument: Sized + Send + 'static {
     /// Resolve the argument for the handler named `handler`.
     fn resolve(consumer: Consumer, handler: &'static str) -> impl Future<Output = HandlerResult<Self>> + Send;
