@@ -217,6 +217,42 @@ async fn the_consumer_stops_once_every_partition_is_drained() {
 }
 
 #[tokio::test]
+async fn consumers_stopping_when_empty_wait_for_the_first_fetch() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    // Looking up where the partition starts takes longer than the consumer timeout of 500ms, so
+    // the consumer times out after partitions are assigned, but before it fetched any message.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(700))
+        .unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn failed_messages_are_sent_to_the_dead_letter_queue() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
