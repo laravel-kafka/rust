@@ -7,6 +7,9 @@ description = "The procedural macros of laravel-kafka."
 license = "MIT"
 authors = ["Mateus Junges"]
 repository = "https://github.com/mateusjunges/laravel-kafka-rs"
+readme = "README.md"
+keywords = ["kafka", "laravel", "consumer", "macros"]
+categories = ["development-tools::procedural-macro-helpers"]
 
 [lib]
 proc-macro = true
