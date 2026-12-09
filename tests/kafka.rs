@@ -217,6 +217,153 @@ async fn the_consumer_stops_once_every_partition_is_drained() {
 }
 
 #[tokio::test]
+async fn consumers_stopping_when_empty_wait_for_the_first_fetch() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    // Looking up where the partition starts takes longer than the consumer timeout of 500ms, so
+    // the consumer times out after partitions are assigned, but before it fetched any message.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(700))
+        .unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+fn counting_handler(
+    count: &Arc<AtomicUsize>,
+) -> impl Fn(ConsumerMessage, Consumer) -> std::future::Ready<laravel::Result<()>> + Send + Sync + 'static {
+    let count = count.clone();
+    move |_message, _consumer| {
+        count.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn consumers_stopping_when_empty_replay_from_their_assigned_offsets() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let drained = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .with_option("enable.partition.eof", true)
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(counting_handler(&drained))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+    assert_eq!(drained.load(Ordering::SeqCst), 3);
+
+    // The group committed every offset, but the partition is assigned from its beginning, and
+    // its first fetch is slower than the consumer timeout.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(700))
+        .unwrap();
+
+    let replayed = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .assign_partitions([TopicPartition::new(topic.clone(), 0).with_offset(Offset::Beginning)])
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(counting_handler(&replayed))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(replayed.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn consumers_stopping_when_empty_reset_out_of_range_offsets() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    // The partition ends at offset 3, so offset 100 is out of range, and the consumer starts
+    // from the beginning, as `auto.offset.reset` is `earliest`. Its first fetch is slower than
+    // the consumer timeout.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(700))
+        .unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .assign_partitions([TopicPartition::new(topic.clone(), 0).with_offset(Offset::Offset(100))])
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(counting_handler(&count))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn consumers_resolving_their_offsets_stop_when_empty() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    let started = std::time::Instant::now();
+    let count = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .resolve_offsets_using(|partitions: Vec<TopicPartition>| {
+            partitions
+                .into_iter()
+                .map(|partition| partition.with_offset(Offset::Beginning))
+                .collect()
+        })
+        .stop_when_empty()
+        .stop_after_seconds(30)
+        .with_handler(counting_handler(&count))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
 async fn failed_messages_are_sent_to_the_dead_letter_queue() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
@@ -954,6 +1101,41 @@ async fn partitions_can_be_paused_and_resumed() {
     assert_eq!(ids(&received), vec![0, 1, 2]);
     let paused_at = resumed_at.lock().unwrap().expect("the partitions were paused");
     assert!(paused_at.elapsed() >= Duration::from_millis(1400));
+}
+
+#[tokio::test]
+async fn consumers_stopping_when_empty_stop_when_every_partition_is_paused() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let received = recorder();
+    let handled = received.clone();
+
+    let started = std::time::Instant::now();
+    cluster
+        .consumer([topic.as_str()])
+        .stop_when_empty()
+        .stop_after_seconds(30)
+        .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                consumer.pause(None)?;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    // Messages fetched before the partition was paused may still be handled, but the consumer
+    // stops long before its time limit, with messages left in the paused partition.
+    assert!(!ids(&received).is_empty());
+    assert!(ids(&received).len() < 3, "{:?}", ids(&received));
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 #[tokio::test]

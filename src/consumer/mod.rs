@@ -6,6 +6,7 @@ mod config;
 mod handler;
 pub(crate) mod registry;
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fmt;
 use std::future::Future;
@@ -35,7 +36,7 @@ use crate::events::{
     StartedConsumingMessage, StatisticsReported,
 };
 use crate::factory::Services;
-use crate::message::{ConsumerMessage, Headers, TopicPartition, owned_headers};
+use crate::message::{ConsumerMessage, Headers, Offset, TopicPartition, owned_headers};
 use crate::serializers::MessageDeserializer;
 use crate::support::{AtomicTimestamp, MessageCounter, NativeSleeper, Retryable, Timer, report_failure};
 use handler::Pipeline;
@@ -142,6 +143,13 @@ struct Inner {
     stop_notify: Notify,
     last_restart: AtomicTimestamp,
     state: RwLock<Option<Arc<RunState>>>,
+    /// The partitions paused with [`Consumer::pause`], which a consumer stopping when empty
+    /// treats as read up to their end. librdkafka does not expose whether a partition is paused.
+    paused: Mutex<HashSet<(String, i32)>>,
+    /// The offsets the assigned partitions start from, as given to `assign_partitions` or
+    /// returned by the offset resolver, for a consumer stopping when empty to know where a
+    /// partition it has not fetched from yet starts.
+    starts: Mutex<HashMap<(String, i32), Offset>>,
 }
 
 /// A Kafka consumer. Build one with [`crate::consumer()`].
@@ -200,6 +208,8 @@ impl Consumer {
                 stop_notify: Notify::new(),
                 last_restart: AtomicTimestamp::default(),
                 state: RwLock::new(None),
+                paused: Mutex::new(HashSet::new()),
+                starts: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -230,6 +240,8 @@ impl Consumer {
                 stop_notify: Notify::new(),
                 last_restart: AtomicTimestamp::default(),
                 state: RwLock::new(None),
+                paused: Mutex::new(HashSet::new()),
+                starts: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -422,19 +434,20 @@ impl Consumer {
     /// `None`, until they are resumed. Partitions are resumed when they are revoked, and a
     /// partition assigned again on a rebalance is not paused.
     pub fn pause(&self, partitions: Option<&[TopicPartition]>) -> Result<()> {
-        self.with_partitions(partitions, |consumer, list| consumer.pause(list))
+        self.with_partitions(partitions, |consumer, list| consumer.pause(list), true)
     }
 
     /// Resume fetching messages from the given paused partitions, or from every assigned
     /// partition when `None`.
     pub fn resume(&self, partitions: Option<&[TopicPartition]>) -> Result<()> {
-        self.with_partitions(partitions, |consumer, list| consumer.resume(list))
+        self.with_partitions(partitions, |consumer, list| consumer.resume(list), false)
     }
 
     fn with_partitions(
         &self,
         partitions: Option<&[TopicPartition]>,
         action: impl FnOnce(&KafkaConsumer, &rdkafka::TopicPartitionList) -> KafkaResult<()>,
+        paused: bool,
     ) -> Result<()> {
         // Faked and detached consumers have no partitions to pause or resume.
         if !matches!(self.inner.backend, Backend::Kafka) {
@@ -453,6 +466,17 @@ impl Consumer {
         };
 
         action(&state.consumer, &list)?;
+
+        let mut tracked = self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        for element in list.elements() {
+            let partition = (element.topic().to_owned(), element.partition());
+
+            if paused {
+                tracked.insert(partition);
+            } else {
+                tracked.remove(&partition);
+            }
+        }
 
         Ok(())
     }
@@ -539,6 +563,17 @@ impl Consumer {
         };
 
         self.inner.last_restart.set(self.last_restart(&services).await);
+        self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        *self.inner.starts.lock().unwrap_or_else(PoisonError::into_inner) = config
+            .partition_assignment()
+            .iter()
+            .map(|partition| {
+                (
+                    (partition.topic().to_owned(), partition.partition()),
+                    partition.offset(),
+                )
+            })
+            .collect();
         let mut restart_timer = Timer::start(config.restart_interval);
 
         let _signals = SignalListener::start(self, handle_signals);
@@ -662,6 +697,16 @@ impl Consumer {
         }
     }
 
+    /// Where the assigned partitions start, before the consumer fetched from them.
+    fn start_offsets(&self) -> StartOffsets {
+        // A rebalance callback assigns the partitions itself, from offsets the consumer never sees.
+        if self.inner.callbacks.rebalance.is_some() && !self.inner.config.should_assign_topic_partitions() {
+            return StartOffsets::Unknown;
+        }
+
+        StartOffsets::Known(self.inner.starts.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
     /// Fetch the next message. `None` when no message was received, or the consumer was asked
     /// to stop while waiting.
     async fn receive(&self, state: &RunState) -> Result<Option<OwnedMessage>> {
@@ -686,22 +731,46 @@ impl Consumer {
 
         match received {
             Ok(message) => Ok(Some(message)),
-            Err(error) => self.handle_consumer_error(state, error).map(|()| None),
+            Err(error) => self.handle_consumer_error(state, error).await.map(|()| None),
         }
     }
 
-    fn handle_consumer_error(&self, state: &RunState, error: KafkaError) -> Result<()> {
+    async fn handle_consumer_error(&self, state: &RunState, error: KafkaError) -> Result<()> {
         let code = match &error {
             KafkaError::PartitionEOF(_) => Some(RDKafkaErrorCode::PartitionEOF),
             error => error.rdkafka_error_code(),
         };
 
         if self.inner.config.stop_when_empty {
+            // Joining a consumer group, and then looking up where each partition starts, may take
+            // longer than the consumer timeout, so a timeout before partitions are assigned, or
+            // before their first fetch, does not mean there are no messages left.
             let empty = match code {
-                Some(RDKafkaErrorCode::PartitionEOF) => all_assigned_partitions_reached_eof(&state.consumer),
-                // Joining a consumer group may take longer than the consumer timeout, so a timeout
-                // before partitions are assigned does not mean there are no messages left.
-                Some(RDKafkaErrorCode::OperationTimedOut) => has_assigned_partitions(&state.consumer),
+                Some(RDKafkaErrorCode::PartitionEOF | RDKafkaErrorCode::OperationTimedOut) => {
+                    let consumer = state.consumer.clone();
+                    let options = self.inner.config.consumer_options();
+                    let offset_reset = options.get("auto.offset.reset").cloned();
+                    // librdkafka reads committed messages only by default.
+                    let read_committed = options.get("isolation.level").map(String::as_str) != Some("read_uncommitted");
+                    let timeout = Duration::from_millis(self.inner.config.timeout_ms).max(Duration::from_secs(5));
+                    let paused = self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    let starts = self.start_offsets();
+                    let timed_out = code == Some(RDKafkaErrorCode::OperationTimedOut);
+
+                    tokio::task::spawn_blocking(move || {
+                        all_assigned_partitions_reached_eof(
+                            &consumer,
+                            &paused,
+                            &starts,
+                            offset_reset.as_deref(),
+                            read_committed,
+                            timed_out,
+                            timeout,
+                        )
+                    })
+                    .await
+                    .unwrap_or(false)
+                }
                 _ => false,
             };
 
@@ -989,6 +1058,16 @@ impl ConsumerEvents for ConsumerSignals {
             return;
         };
 
+        if default_assignment {
+            let mut starts = consumer.inner.starts.lock().unwrap_or_else(PoisonError::into_inner);
+            for partition in partitions {
+                starts.insert(
+                    (partition.topic().to_owned(), partition.partition()),
+                    partition.offset(),
+                );
+            }
+        }
+
         if default_assignment && let Some(callback) = &consumer.inner.hooks.partitions_assigned {
             callback(partitions, &consumer);
         }
@@ -1009,6 +1088,19 @@ impl ConsumerEvents for ConsumerSignals {
 
     fn partitions_revoked(&self, partitions: &[TopicPartition]) {
         if let Some(consumer) = self.consumer() {
+            // librdkafka resumes revoked partitions, so they are no longer paused.
+            let mut paused = consumer.inner.paused.lock().unwrap_or_else(PoisonError::into_inner);
+            for partition in partitions {
+                paused.remove(&(partition.topic().to_owned(), partition.partition()));
+            }
+            drop(paused);
+
+            let mut starts = consumer.inner.starts.lock().unwrap_or_else(PoisonError::into_inner);
+            for partition in partitions {
+                starts.remove(&(partition.topic().to_owned(), partition.partition()));
+            }
+            drop(starts);
+
             self.dispatch(PartitionsRevoked {
                 consumer,
                 partitions: partitions.to_vec(),
@@ -1059,15 +1151,26 @@ impl ConsumerEvents for ConsumerSignals {
     }
 }
 
-fn has_assigned_partitions(consumer: &KafkaConsumer) -> bool {
-    consumer.assignment().map(|tpl| tpl.count() > 0).unwrap_or(false)
-}
-
-/// Whether every assigned partition was read up to its high watermark.
+/// Whether every assigned partition was read up to its high watermark. It blocks while it asks
+/// the brokers for offsets, so it runs on a blocking thread.
 ///
 /// librdkafka reports the end of a partition with its number only, so the position of every
-/// assigned partition is compared with the high watermark cached by the consumer.
-fn all_assigned_partitions_reached_eof(consumer: &KafkaConsumer) -> bool {
+/// assigned partition is compared with its high watermark. A partition the consumer has not
+/// fetched from yet has no position: it starts from its committed offset, or from where
+/// `auto.offset.reset` points when nothing was committed, so that offset is compared instead.
+/// Without this, a consumer whose first fetch is slower than its timeout would stop before
+/// reading the messages already waiting in its partitions. Paused partitions fetch nothing, so
+/// they count as read, and a consumer whose partitions are all paused stops. Reading committed
+/// messages only, the end of a partition is its last stable offset instead of its high watermark.
+fn all_assigned_partitions_reached_eof(
+    consumer: &KafkaConsumer,
+    paused: &HashSet<(String, i32)>,
+    starts: &StartOffsets,
+    offset_reset: Option<&str>,
+    read_committed: bool,
+    timed_out: bool,
+    timeout: Duration,
+) -> bool {
     let Ok(positions) = consumer.position() else {
         return false;
     };
@@ -1078,15 +1181,97 @@ fn all_assigned_partitions_reached_eof(consumer: &KafkaConsumer) -> bool {
         return false;
     }
 
+    let mut committed: Option<Option<rdkafka::TopicPartitionList>> = None;
+
     elements.iter().all(|element| {
-        let rdkafka::Offset::Offset(position) = element.offset() else {
+        let (topic, partition) = (element.topic(), element.partition());
+
+        if paused.contains(&(topic.to_owned(), partition)) {
+            return true;
+        }
+
+        // Reading committed messages only, a consumer stops at the last stable offset, which is
+        // below the high watermark while a transaction is open. librdkafka caches the high
+        // watermark only, but the watermarks it fetches respect the isolation level, so they are
+        // fetched when the cached one isn't reached yet.
+        if let rdkafka::Offset::Offset(position) = element.offset()
+            && let Some(high) = cached_high_watermark(consumer, topic, partition)
+            && (position >= high || !read_committed)
+        {
+            return position >= high;
+        }
+
+        let Ok((low, high)) = consumer.fetch_watermarks(topic, partition, timeout) else {
             return false;
         };
 
-        cached_high_watermark(consumer, element.topic(), element.partition())
-            .map(|high| position >= high)
-            .unwrap_or(false)
+        let assigned = match starts {
+            StartOffsets::Known(starts) => starts.get(&(topic.to_owned(), partition)).copied(),
+            // Where the partition starts is unknown until it is fetched from, so a timeout stops
+            // the consumer, as it does when nothing is left to fetch.
+            StartOffsets::Unknown if !matches!(element.offset(), rdkafka::Offset::Offset(_)) => return timed_out,
+            StartOffsets::Unknown => None,
+        }
+        .unwrap_or(Offset::Stored);
+
+        // Where librdkafka starts a partition without a valid offset to start from.
+        let reset = || match offset_reset.unwrap_or("latest") {
+            "earliest" | "smallest" | "beginning" => Some(low),
+            "latest" | "largest" | "end" => Some(high),
+            _ => None,
+        };
+
+        let fetched = matches!(element.offset(), rdkafka::Offset::Offset(_));
+
+        let next = match (element.offset(), assigned) {
+            (rdkafka::Offset::Offset(position), _) => position,
+            (_, Offset::Beginning) => low,
+            (_, Offset::End) => high,
+            (_, Offset::Offset(offset)) => offset,
+            (_, Offset::OffsetTail(count)) => (high - count).max(low),
+            (_, Offset::Stored | Offset::Invalid) => {
+                // A failed lookup says nothing about the committed offset, so the partition is
+                // not considered read until the next check.
+                let Some(committed) = committed.get_or_insert_with(|| consumer.committed(timeout).ok()) else {
+                    return false;
+                };
+
+                match committed
+                    .find_partition(topic, partition)
+                    .map(|element| element.offset())
+                {
+                    Some(rdkafka::Offset::Offset(offset)) => offset,
+                    Some(_) => match reset() {
+                        Some(offset) => offset,
+                        None => return false,
+                    },
+                    None => return false,
+                }
+            }
+        };
+
+        // An offset outside the log, deleted by retention or past its end, is out of range, so
+        // librdkafka starts the partition where `auto.offset.reset` points instead.
+        let next = match next {
+            next if fetched || (low..=high).contains(&next) => next,
+            _ => match reset() {
+                Some(offset) => offset,
+                None => return false,
+            },
+        };
+
+        next >= high
     })
+}
+
+/// Where the assigned partitions start reading, before their first fetch.
+enum StartOffsets {
+    /// The offsets given to `assign_partitions` or returned by the offset resolver. A partition
+    /// without one, or with `Stored` or `Invalid`, starts from the committed offset of the group,
+    /// or from where `auto.offset.reset` points without one.
+    Known(HashMap<(String, i32), Offset>),
+    /// A rebalance callback assigned the partitions.
+    Unknown,
 }
 
 fn cached_high_watermark(consumer: &KafkaConsumer, topic: &str, partition: i32) -> Option<i64> {

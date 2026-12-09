@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use laravel_kafka::{ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig};
 use serde_json::json;
@@ -136,6 +137,89 @@ async fn a_stopped_consumer_leaves_the_failed_message_for_the_next_consumer() {
         .collect();
 
     assert_eq!(ids, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn consumers_stopping_when_empty_stop_at_an_open_transaction() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let mut factory = factory(brokers.clone());
+    let topic = unique("orders");
+
+    for id in 0..2 {
+        factory
+            .publish_sync(&topic)
+            .with_body(json!({ "id": id }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let mut config = factory.config().clone();
+    config.add_connection(
+        "transactional",
+        ConnectionConfig::new(brokers).with_producer_option("transactional.id", unique("tx")),
+    );
+    factory =
+        Factory::new(config).with_restart_signal_store(laravel_kafka::restart::MemoryRestartSignalStore::default());
+
+    // A fresh broker loads its transaction coordinator on the first transaction, and asks for it
+    // to be retried meanwhile.
+    for attempt in 1.. {
+        match factory
+            .connection("transactional")
+            .transaction(1, async |_connection| Ok::<_, Error>(()))
+            .await
+        {
+            Ok(()) => break,
+            Err(Error::TransactionShouldBeRetried(_)) if attempt < 30 => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => panic!("The transaction coordinator is not available: {error}"),
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let received: Received = Arc::new(Mutex::new(Vec::new()));
+    let handled = received.clone();
+
+    factory
+        .connection("transactional")
+        .transaction(1, async |connection| {
+            connection.publish(&topic).with_body(json!({ "id": 2 })).send().await?;
+            connection.flush().await?;
+
+            // The transaction stays open while the consumer runs, so the last stable offset of
+            // the partition is below its high watermark.
+            factory
+                .consumer([topic.as_str()])
+                .with_option("isolation.level", "read_committed")
+                .stop_when_empty()
+                .stop_after_seconds(60)
+                .with_handler({
+                    let handled = handled.clone();
+                    move |message: ConsumerMessage, _consumer: Consumer| {
+                        let handled = handled.clone();
+                        async move {
+                            handled.lock().unwrap().push(message);
+                            Ok(())
+                        }
+                    }
+                })
+                .build()?
+                .consume()
+                .await?;
+
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(received.lock().unwrap().len(), 2);
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
 }
 
 #[tokio::test]

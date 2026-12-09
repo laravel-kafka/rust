@@ -11,7 +11,7 @@ All relevant changes to `laravel-kafka` will be documented here.
 * Consumers declared with `#[consumer]` on a function, or on the `impl` block of a unit struct with `handle`, `failed` and `configure` hooks. Handlers receive services as `Inject<T>`, config sections as `Section<T>` and the `Consumer`.
 * Consumers built in code with `kafka::consumer()`, with names, middlewares, dead letter queues, failed message retries with a backoff list, skipping failed messages, manual commits, partition assignment and callbacks, rebalance strategies, stop limits, and pausing and resuming partitions.
 * Failed messages stop the consumer unless they go to a dead letter queue or failed messages are skipped. With auto commit, offsets are stored after each message and committed in the background.
-* The `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands.
+* The `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands. `kafka:restart-consumers` warns when the default cache store only reaches its own process, such as `memory`, and fails when it keeps nothing, such as `discard`, since running consumers would never receive the signal.
 * Queued consumers, `#[consumer(queued)]`, which push a job to the application queue for each message.
 * The events of the PHP package, dispatched through the application event dispatcher.
 * JSON and raw serializers, and Avro serializers with a Confluent compatible schema registry behind the `avro` feature.

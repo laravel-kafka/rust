@@ -134,6 +134,10 @@ impl RestartConsumers {
     async fn handle(self, console: &mut Console, factory: Inject<Factory>) -> laravel::Result<()> {
         let store = factory.restart_signal_store();
 
+        if let Some(warning) = store.reaches_other_processes()? {
+            console.warn(warning);
+        }
+
         if self.consumers.is_empty() {
             store.signal_restart(None, current_time()).await?;
             console.success("Kafka consumers restart signal sent.");
