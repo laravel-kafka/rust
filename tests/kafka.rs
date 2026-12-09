@@ -306,6 +306,36 @@ async fn consumers_stopping_when_empty_replay_from_their_assigned_offsets() {
 }
 
 #[tokio::test]
+async fn consumers_stopping_when_empty_reset_out_of_range_offsets() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    // The partition ends at offset 3, so offset 100 is out of range, and the consumer starts
+    // from the beginning, as `auto.offset.reset` is `earliest`. Its first fetch is slower than
+    // the consumer timeout.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(700))
+        .unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    cluster
+        .consumer([topic.as_str()])
+        .assign_partitions([TopicPartition::new(topic.clone(), 0).with_offset(Offset::Offset(100))])
+        .stop_when_empty()
+        .stop_after_seconds(60)
+        .with_handler(counting_handler(&count))
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn consumers_resolving_their_offsets_stop_when_empty() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);

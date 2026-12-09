@@ -1214,6 +1214,15 @@ fn all_assigned_partitions_reached_eof(
         }
         .unwrap_or(Offset::Stored);
 
+        // Where librdkafka starts a partition without a valid offset to start from.
+        let reset = || match offset_reset.unwrap_or("latest") {
+            "earliest" | "smallest" | "beginning" => Some(low),
+            "latest" | "largest" | "end" => Some(high),
+            _ => None,
+        };
+
+        let fetched = matches!(element.offset(), rdkafka::Offset::Offset(_));
+
         let next = match (element.offset(), assigned) {
             (rdkafka::Offset::Offset(position), _) => position,
             (_, Offset::Beginning) => low,
@@ -1232,14 +1241,23 @@ fn all_assigned_partitions_reached_eof(
                     .map(|element| element.offset())
                 {
                     Some(rdkafka::Offset::Offset(offset)) => offset,
-                    Some(_) => match offset_reset.unwrap_or("latest") {
-                        "earliest" | "smallest" | "beginning" => low,
-                        "latest" | "largest" | "end" => high,
-                        _ => return false,
+                    Some(_) => match reset() {
+                        Some(offset) => offset,
+                        None => return false,
                     },
                     None => return false,
                 }
             }
+        };
+
+        // An offset outside the log, deleted by retention or past its end, is out of range, so
+        // librdkafka starts the partition where `auto.offset.reset` points instead.
+        let next = match next {
+            next if fetched || (low..=high).contains(&next) => next,
+            _ => match reset() {
+                Some(offset) => offset,
+                None => return false,
+            },
         };
 
         next >= high
