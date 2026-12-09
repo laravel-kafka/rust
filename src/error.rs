@@ -100,7 +100,7 @@ impl fmt::Display for Error {
                 ..
             } => write!(
                 f,
-                "Stopped consuming after the message at offset [{offset}] of topic [{topic}] partition [{partition}] failed. Its offset was not committed."
+                "Stopped consuming after the message at offset [{offset}] of topic [{topic}] partition [{partition}] failed, and its offset was not committed"
             ),
             Error::TransactionShouldBeRetried(error) => {
                 write!(f, "This transaction failed, but can be retried. Reason: {error}")
