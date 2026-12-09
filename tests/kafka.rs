@@ -993,6 +993,41 @@ async fn partitions_can_be_paused_and_resumed() {
 }
 
 #[tokio::test]
+async fn consumers_stopping_when_empty_stop_when_every_partition_is_paused() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let received = recorder();
+    let handled = received.clone();
+
+    let started = std::time::Instant::now();
+    cluster
+        .consumer([topic.as_str()])
+        .stop_when_empty()
+        .stop_after_seconds(30)
+        .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                consumer.pause(None)?;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    // Messages fetched before the partition was paused may still be handled, but the consumer
+    // stops long before its time limit, with messages left in the paused partition.
+    assert!(!ids(&received).is_empty());
+    assert!(ids(&received).len() < 3, "{:?}", ids(&received));
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
 async fn partition_and_commit_events_are_dispatched() {
     let cluster = Cluster::new();
     let topic = cluster.topic(2);

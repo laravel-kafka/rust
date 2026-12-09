@@ -6,6 +6,7 @@ mod config;
 mod handler;
 pub(crate) mod registry;
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fmt;
 use std::future::Future;
@@ -142,6 +143,9 @@ struct Inner {
     stop_notify: Notify,
     last_restart: AtomicTimestamp,
     state: RwLock<Option<Arc<RunState>>>,
+    /// The partitions paused with [`Consumer::pause`], which a consumer stopping when empty
+    /// treats as read up to their end. librdkafka does not expose whether a partition is paused.
+    paused: Mutex<HashSet<(String, i32)>>,
 }
 
 /// A Kafka consumer. Build one with [`crate::consumer()`].
@@ -200,6 +204,7 @@ impl Consumer {
                 stop_notify: Notify::new(),
                 last_restart: AtomicTimestamp::default(),
                 state: RwLock::new(None),
+                paused: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -230,6 +235,7 @@ impl Consumer {
                 stop_notify: Notify::new(),
                 last_restart: AtomicTimestamp::default(),
                 state: RwLock::new(None),
+                paused: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -422,19 +428,20 @@ impl Consumer {
     /// `None`, until they are resumed. Partitions are resumed when they are revoked, and a
     /// partition assigned again on a rebalance is not paused.
     pub fn pause(&self, partitions: Option<&[TopicPartition]>) -> Result<()> {
-        self.with_partitions(partitions, |consumer, list| consumer.pause(list))
+        self.with_partitions(partitions, |consumer, list| consumer.pause(list), true)
     }
 
     /// Resume fetching messages from the given paused partitions, or from every assigned
     /// partition when `None`.
     pub fn resume(&self, partitions: Option<&[TopicPartition]>) -> Result<()> {
-        self.with_partitions(partitions, |consumer, list| consumer.resume(list))
+        self.with_partitions(partitions, |consumer, list| consumer.resume(list), false)
     }
 
     fn with_partitions(
         &self,
         partitions: Option<&[TopicPartition]>,
         action: impl FnOnce(&KafkaConsumer, &rdkafka::TopicPartitionList) -> KafkaResult<()>,
+        paused: bool,
     ) -> Result<()> {
         // Faked and detached consumers have no partitions to pause or resume.
         if !matches!(self.inner.backend, Backend::Kafka) {
@@ -453,6 +460,17 @@ impl Consumer {
         };
 
         action(&state.consumer, &list)?;
+
+        let mut tracked = self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        for element in list.elements() {
+            let partition = (element.topic().to_owned(), element.partition());
+
+            if paused {
+                tracked.insert(partition);
+            } else {
+                tracked.remove(&partition);
+            }
+        }
 
         Ok(())
     }
@@ -539,6 +557,7 @@ impl Consumer {
         };
 
         self.inner.last_restart.set(self.last_restart(&services).await);
+        self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let mut restart_timer = Timer::start(config.restart_interval);
 
         let _signals = SignalListener::start(self, handle_signals);
@@ -705,9 +724,10 @@ impl Consumer {
                     let consumer = state.consumer.clone();
                     let offset_reset = self.inner.config.consumer_options().get("auto.offset.reset").cloned();
                     let timeout = Duration::from_millis(self.inner.config.timeout_ms).max(Duration::from_secs(1));
+                    let paused = self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner).clone();
 
                     tokio::task::spawn_blocking(move || {
-                        all_assigned_partitions_reached_eof(&consumer, offset_reset.as_deref(), timeout)
+                        all_assigned_partitions_reached_eof(&consumer, &paused, offset_reset.as_deref(), timeout)
                     })
                     .await
                     .unwrap_or(false)
@@ -1019,6 +1039,13 @@ impl ConsumerEvents for ConsumerSignals {
 
     fn partitions_revoked(&self, partitions: &[TopicPartition]) {
         if let Some(consumer) = self.consumer() {
+            // librdkafka resumes revoked partitions, so they are no longer paused.
+            let mut paused = consumer.inner.paused.lock().unwrap_or_else(PoisonError::into_inner);
+            for partition in partitions {
+                paused.remove(&(partition.topic().to_owned(), partition.partition()));
+            }
+            drop(paused);
+
             self.dispatch(PartitionsRevoked {
                 consumer,
                 partitions: partitions.to_vec(),
@@ -1077,9 +1104,11 @@ impl ConsumerEvents for ConsumerSignals {
 /// fetched from yet has no position: it starts from its committed offset, or from where
 /// `auto.offset.reset` points when nothing was committed, so that offset is compared instead.
 /// Without this, a consumer whose first fetch is slower than its timeout would stop before
-/// reading the messages already waiting in its partitions.
+/// reading the messages already waiting in its partitions. Paused partitions fetch nothing, so
+/// they count as read, and a consumer whose partitions are all paused stops.
 fn all_assigned_partitions_reached_eof(
     consumer: &KafkaConsumer,
+    paused: &HashSet<(String, i32)>,
     offset_reset: Option<&str>,
     timeout: Duration,
 ) -> bool {
@@ -1097,6 +1126,10 @@ fn all_assigned_partitions_reached_eof(
 
     elements.iter().all(|element| {
         let (topic, partition) = (element.topic(), element.partition());
+
+        if paused.contains(&(topic.to_owned(), partition)) {
+            return true;
+        }
 
         if let rdkafka::Offset::Offset(position) = element.offset()
             && let Some(high) = cached_high_watermark(consumer, topic, partition)
