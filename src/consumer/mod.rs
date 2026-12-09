@@ -748,7 +748,10 @@ impl Consumer {
             let empty = match code {
                 Some(RDKafkaErrorCode::PartitionEOF | RDKafkaErrorCode::OperationTimedOut) => {
                     let consumer = state.consumer.clone();
-                    let offset_reset = self.inner.config.consumer_options().get("auto.offset.reset").cloned();
+                    let options = self.inner.config.consumer_options();
+                    let offset_reset = options.get("auto.offset.reset").cloned();
+                    // librdkafka reads committed messages only by default.
+                    let read_committed = options.get("isolation.level").map(String::as_str) != Some("read_uncommitted");
                     let timeout = Duration::from_millis(self.inner.config.timeout_ms).max(Duration::from_secs(5));
                     let paused = self.inner.paused.lock().unwrap_or_else(PoisonError::into_inner).clone();
                     let starts = self.start_offsets();
@@ -760,6 +763,7 @@ impl Consumer {
                             &paused,
                             &starts,
                             offset_reset.as_deref(),
+                            read_committed,
                             timed_out,
                             timeout,
                         )
@@ -1156,12 +1160,14 @@ impl ConsumerEvents for ConsumerSignals {
 /// `auto.offset.reset` points when nothing was committed, so that offset is compared instead.
 /// Without this, a consumer whose first fetch is slower than its timeout would stop before
 /// reading the messages already waiting in its partitions. Paused partitions fetch nothing, so
-/// they count as read, and a consumer whose partitions are all paused stops.
+/// they count as read, and a consumer whose partitions are all paused stops. Reading committed
+/// messages only, the end of a partition is its last stable offset instead of its high watermark.
 fn all_assigned_partitions_reached_eof(
     consumer: &KafkaConsumer,
     paused: &HashSet<(String, i32)>,
     starts: &StartOffsets,
     offset_reset: Option<&str>,
+    read_committed: bool,
     timed_out: bool,
     timeout: Duration,
 ) -> bool {
@@ -1184,8 +1190,13 @@ fn all_assigned_partitions_reached_eof(
             return true;
         }
 
+        // Reading committed messages only, a consumer stops at the last stable offset, which is
+        // below the high watermark while a transaction is open. librdkafka caches the high
+        // watermark only, but the watermarks it fetches respect the isolation level, so they are
+        // fetched when the cached one isn't reached yet.
         if let rdkafka::Offset::Offset(position) = element.offset()
             && let Some(high) = cached_high_watermark(consumer, topic, partition)
+            && (position >= high || !read_committed)
         {
             return position >= high;
         }
