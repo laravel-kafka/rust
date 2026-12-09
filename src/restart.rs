@@ -45,6 +45,14 @@ pub trait RestartSignalStore: Send + Sync + 'static {
     /// the given name.
     async fn signal_restart(&self, consumer: Option<&str>, time: i64) -> Result<()>;
 
+    /// Check that a signal stored here reaches consumers running in other processes. An error
+    /// means no consumer would ever see it, and a warning that only consumers in this process
+    /// would, so `kafka:restart-consumers` fails or warns instead of reporting a signal nobody
+    /// receives.
+    fn reaches_other_processes(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// The time of the last restart signal a consumer with the given name receives: the latest
     /// of the signal sent to every consumer and the one sent to its name.
     async fn last_restart_of(&self, consumer: &str) -> Result<i64> {
@@ -122,6 +130,12 @@ impl RestartSignalStore for MemoryRestartSignalStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(restart_cache_key(consumer), time);
         Ok(())
+    }
+
+    fn reaches_other_processes(&self) -> Result<Option<String>> {
+        Ok(Some(
+            "The restart signal is kept in memory, so it only reaches consumers in this process.".to_owned(),
+        ))
     }
 }
 

@@ -409,6 +409,60 @@ async fn the_restart_command_stores_the_signal_in_the_cache(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
+async fn the_restart_command_warns_when_the_cache_store_only_reaches_this_process(app: Application) {
+    app.command("kafka:restart-consumers")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("The cache store [memory] only reaches this process")
+        .assert_error_output_contains("Set CACHE_STORE to a shared store");
+}
+
+fn create_with_discarded_cache() -> Application {
+    common::configure().with_env("CACHE_STORE", "discard").create()
+}
+
+#[laravel::test(app = create_with_discarded_cache)]
+async fn the_restart_command_fails_when_the_cache_store_keeps_nothing(app: Application) {
+    app.command("kafka:restart-consumers")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("The default cache store [discard] keeps nothing")
+        .assert_error_output_missing("restart signal sent");
+}
+
+#[derive(Default)]
+struct SharedRestartStore(Mutex<Option<i64>>);
+
+#[async_trait]
+impl RestartSignalStore for SharedRestartStore {
+    async fn last_restart(&self, _consumer: Option<&str>) -> laravel_kafka::Result<i64> {
+        Ok(self.0.lock().unwrap().unwrap_or(0))
+    }
+
+    async fn signal_restart(&self, _consumer: Option<&str>, time: i64) -> laravel_kafka::Result<()> {
+        *self.0.lock().unwrap() = Some(time);
+        Ok(())
+    }
+}
+
+fn create_with_shared_restart_store() -> Application {
+    common::configure()
+        .with_services(|services| {
+            services.instance_as(Arc::new(SharedRestartStore::default()) as Arc<dyn RestartSignalStore>);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_shared_restart_store)]
+async fn the_restart_command_does_not_warn_with_a_custom_restart_store(app: Application) {
+    app.command("kafka:restart-consumers")
+        .await
+        .assert_successful()
+        .assert_error_output_missing("only reaches this process")
+        .assert_error_output_contains("Kafka consumers restart signal sent.");
+}
+
+#[laravel::test(app = common::create)]
 async fn fakes_dispatch_the_package_events() {
     let events = laravel::event::fake();
     let kafka = kafka::fake();

@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
+use laravel::config::cache::StoreConfig;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Inject, Registrar};
 use laravel::event::Event;
@@ -271,5 +272,27 @@ impl RestartSignalStore for CacheRestartSignalStore {
         laravel::cache::put(&restart_cache_key(consumer), time, KEPT_FOR).await?;
 
         Ok(())
+    }
+
+    /// The default `memory` cache store only lives as long as the process that writes to it, so
+    /// a signal sent from `kafka:restart-consumers` never reaches the running consumers. The
+    /// `discard` store keeps nothing at all.
+    fn reaches_other_processes(&self) -> Result<Option<String>> {
+        let config = laravel::config();
+        let cache = &config.cache;
+
+        match cache.stores.get(&cache.default) {
+            Some(StoreConfig::Discard) => Err(crate::error::Error::Laravel(format!(
+                "The default cache store [{}] keeps nothing, so no consumer would receive the restart signal. \
+                 Set CACHE_STORE to a shared store, such as database or redis.",
+                cache.default
+            ))),
+            Some(StoreConfig::Memory) => Ok(Some(format!(
+                "The cache store [{}] only reaches this process, so running consumers will not receive the \
+                 restart signal. Set CACHE_STORE to a shared store, such as database or redis.",
+                cache.default
+            ))),
+            _ => Ok(None),
+        }
     }
 }
