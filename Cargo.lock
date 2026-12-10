@@ -1654,15 +1654,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-kafka"
-version = "0.2.0"
+name = "laravel-kafka-rs"
+version = "0.1.0"
 dependencies = [
  "apache-avro",
  "async-trait",
  "futures",
  "indexmap",
  "inventory",
- "laravel-kafka-macros",
+ "laravel-kafka-rs-macros",
  "laravel-rust",
  "rdkafka",
  "reqwest",
@@ -1676,8 +1676,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "laravel-kafka-macros"
-version = "0.2.0"
+name = "laravel-kafka-rs-macros"
+version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",

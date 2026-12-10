@@ -63,7 +63,7 @@ A consumer struct sets it in its [`configure` function](class-structure.md#confi
 To use the AVRO deserializer on your consumer, enable the `avro` feature of the package:
 
 ```bash
-cargo add laravel-kafka --features avro
+cargo add laravel-kafka-rs --features avro
 ```
 
 Then add the Avro deserializer, which decodes messages encoded in the Confluent wire format, using a Confluent compatible schema registry:

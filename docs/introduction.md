@@ -10,8 +10,8 @@ This package provides a nice way of producing and consuming kafka messages in yo
 ## We have badges!
 
 <section class="article_badges">
-    <a href="https://crates.io/crates/laravel-kafka"><img src="https://img.shields.io/crates/v/laravel-kafka.svg" alt="Latest version on crates.io"></a>
-    <a href="https://docs.rs/laravel-kafka"><img src="https://img.shields.io/docsrs/laravel-kafka" alt="Documentation on docs.rs"></a>
+    <a href="https://crates.io/crates/laravel-kafka-rs"><img src="https://img.shields.io/crates/v/laravel-kafka-rs.svg" alt="Latest version on crates.io"></a>
+    <a href="https://docs.rs/laravel-kafka-rs"><img src="https://img.shields.io/docsrs/laravel-kafka-rs" alt="Documentation on docs.rs"></a>
     <a href="https://github.com/mateusjunges/laravel-kafka-rs/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg?style=flat" alt="License"></a>
 </section>
 

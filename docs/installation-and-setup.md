@@ -6,8 +6,10 @@ weight: 3
 You can install this package using cargo:
 
 ```bash
-cargo add laravel-kafka
+cargo add laravel-kafka-rs
 ```
+
+The crate is published as `laravel-kafka-rs`, but you import it as `laravel_kafka`, like `use laravel_kafka as kafka;`.
 
 Message bodies are [serde_json](https://crates.io/crates/serde_json) values, so you will probably want `serde` and `serde_json` as well:
 
@@ -110,7 +112,7 @@ Every feature is opt in, and none of them is needed to use the package in a Lara
 Every feature but `avro` is forwarded to the rdkafka crate as is:
 
 ```bash
-cargo add laravel-kafka --features avro,ssl
+cargo add laravel-kafka-rs --features avro,ssl
 ```
 
 ### Using the package without the framework

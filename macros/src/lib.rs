@@ -1,4 +1,4 @@
-//! The procedural macros of `laravel-kafka`. Use them through the `laravel_kafka` crate.
+//! The procedural macros of `laravel-kafka-rs`. Use them through the `laravel_kafka` crate.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;

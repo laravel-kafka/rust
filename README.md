@@ -5,8 +5,10 @@ Produce and consume Kafka messages in [Laravel for Rust](https://laravel.com/rus
 ## Installation
 
 ```bash
-cargo add laravel-kafka
+cargo add laravel-kafka-rs
 ```
+
+The crate is published as `laravel-kafka-rs`, but you import it as `laravel_kafka`, like `use laravel_kafka as kafka;`.
 
 The package needs Rust 1.99 or newer and a C toolchain to build librdkafka. Enable the `avro` feature for Avro messages with a Confluent compatible schema registry, and `ssl` to connect to brokers over TLS.
 

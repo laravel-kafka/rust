@@ -56,7 +56,7 @@ To change the serializer used by default, for every connection or for a single o
 The AVRO serializer needs the `avro` feature:
 
 ```bash
-cargo add laravel-kafka --features avro
+cargo add laravel-kafka-rs --features avro
 ```
 
 It encodes messages with the Confluent wire format (a zero magic byte, the schema id, and the Avro datum), using the schemas of a Confluent compatible schema registry. `CachedSchemaRegistry` is a client for the registry REST API that caches the schemas it loads. Map the schemas of each topic on an `AvroSchemaRegistry`, then give it to the serializer:
