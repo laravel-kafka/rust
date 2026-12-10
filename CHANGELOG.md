@@ -2,7 +2,7 @@
 
 All relevant changes to `laravel-kafka-rs` will be documented here.
 
-## [2026-12-10 v0.1.0](https://github.com/mateusjunges/laravel-kafka-rs/releases/tag/v0.1.0)
+## [2026-12-10 v0.1.0](https://github.com/laravel-kafka/rust/releases/tag/v0.1.0)
 * The first release of the Rust port of [Laravel Kafka](https://github.com/mateusjunges/laravel-kafka), following the API of the PHP package v3 and the conventions of [Laravel for Rust](https://laravel.com/rust) 0.1.2. It requires Rust 1.99.
 * `KafkaServiceProvider` reads the `KafkaConfig` section from the application environment, binds the serializer, deserializer, logger, restart signal store and `Factory` in the container, discovers the consumers of the `app` crate, registers the console commands, and flushes queued messages after each queued job, every second and on shutdown.
 * Named connections, each with its brokers, security protocol, SASL credentials, librdkafka options, producer settings and consumer settings. The `default` connection reads the same `KAFKA_*` variables as the PHP package, and its consumer group defaults to the slug of `APP_NAME`.
