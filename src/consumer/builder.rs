@@ -543,7 +543,7 @@ impl ConsumerBuilder {
     /// Handle each message in a fresh context of the application, as the framework's queue
     /// workers handle each job.
     ///
-    /// Values memoized with [`laravel::once`] and values added to the context while handling
+    /// Values memoized with [`laravel::once`](fn@laravel::once) and values added to the context while handling
     /// a message are dropped once the message is handled, so they never leak to the next
     /// message. The `kafka:consume` command does this. Without it, messages are handled in
     /// the context that consumes them.

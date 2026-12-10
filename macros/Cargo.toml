@@ -1,14 +1,18 @@
 [package]
-name = "laravel-kafka-macros"
+name = "laravel-kafka-rs-macros"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "The procedural macros of laravel-kafka."
+description = "The procedural macros of laravel-kafka-rs."
 license = "MIT"
 authors = ["Mateus Junges"]
-repository = "https://github.com/mateusjunges/laravel-kafka-rs"
+repository = "https://github.com/laravel-kafka/rust"
+readme = "README.md"
+keywords = ["kafka", "laravel", "consumer", "macros"]
+categories = ["development-tools::procedural-macro-helpers"]
 
 [lib]
+name = "laravel_kafka_macros"
 proc-macro = true
 
 [dependencies]

@@ -2,18 +2,22 @@
 members = ["macros"]
 
 [package]
-name = "laravel-kafka"
+name = "laravel-kafka-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Produce and consume Kafka messages in Laravel for Rust applications."
 license = "MIT"
 authors = ["Mateus Junges"]
-repository = "https://github.com/mateusjunges/laravel-kafka-rs"
+repository = "https://github.com/laravel-kafka/rust"
 readme = "README.md"
 exclude = ["docs", "docker-compose.yml", ".github"]
 keywords = ["kafka", "laravel", "producer", "consumer", "rdkafka"]
 categories = ["api-bindings", "asynchronous"]
+
+[lib]
+# Imported as `laravel_kafka`, the name of the PHP package. The macros generate paths to it.
+name = "laravel_kafka"
 
 [features]
 default = []
@@ -33,11 +37,11 @@ async-trait = "0.1.92"
 futures = "0.3.34"
 indexmap = { version = "2.14.2", features = ["serde"] }
 inventory = "0.3"
-laravel-kafka-macros = { version = "=0.1.0", path = "macros" }
+laravel-kafka-rs-macros = { version = "=0.1.0", path = "macros" }
 laravel-rust = { version = "0.1.2", default-features = false }
 rdkafka = { version = "0.39.0", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 sha1 = "0.11"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "sync", "signal", "fs", "rt-multi-thread"] }
