@@ -71,13 +71,14 @@ kafka::connection("analytics")
 | `producer.flush_timeout_ms` | How long to wait for queued messages to be delivered when flushing the producer. |
 | `producer.flush_retries` | How many times to retry flushing before giving up. |
 | `producer.flush_retry_sleep_ms` | How long to wait between flush retries. |
+| `producer.transaction_timeout_ms` | How long to wait for Kafka when initializing, committing or aborting a transaction. Defaults to 30 seconds, and must be at least 1 millisecond. |
 | `consumer.group_id` | The default consumer group id. |
 | `consumer.auto_commit` | Whether consumers commit offsets automatically after handling each message. |
 | `consumer.timeout_ms` | How long the consumer waits for a message before polling again. |
 | `consumer.options` | librdkafka options applied only to consumers. |
 | `consumer.deserializer` | The deserializer of the consumed messages. Defaults to the `MessageDeserializer` bound in the container, the JSON deserializer. |
 
-`ConnectionConfig` has a method for most fields: `with_security_protocol`, `with_sasl`, `with_option`, `with_producer_option`, `with_consumer_option`, `with_group_id`, `with_serializer` and `with_deserializer`.
+`ConnectionConfig` has a method for most fields: `with_security_protocol`, `with_sasl`, `with_option`, `with_producer_option`, `with_consumer_option`, `with_group_id`, `with_transaction_timeout`, `with_serializer` and `with_deserializer`.
 
 The `default` connection reads its fields from these environment variables:
 

@@ -46,6 +46,8 @@ Rust has no optional or named arguments, so a PHP method with optional arguments
 
 The transaction exceptions become variants of `laravel_kafka::Error`: `TransactionShouldBeRetriedException` is `Error::TransactionShouldBeRetried`, `TransactionShouldBeAbortedException` is `Error::TransactionShouldBeAborted`, and `TransactionFatalErrorException` is `Error::TransactionFatal`. Other transaction errors, thrown as the original `RdKafka\KafkaErrorException` in PHP, are returned as `Error::Kafka`, and the `LogicException` thrown when nesting transactions on a connection is `Error::InvalidArgument`. As tasks can share a connection, the same error is returned when another task is running a transaction on the connection. The `TransactionRequired` exception, thrown when publishing through a connection with a `transactional.id` outside a transaction, is `Error::TransactionRequired`.
 
+The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransaction()` and `abortTransaction()` methods of the producer is an `Option<Duration>`: `producer.commit_transaction(None)` uses the `producer.transaction_timeout_ms` of the connection, 30 seconds by default, and `producer.commit_transaction(Some(Duration::from_secs(5)))` waits for 5 seconds. A `transaction_timeout_ms` of 0 is rejected with `Error::InvalidArgument` when the producer of the connection is created, instead of an `InvalidArgumentException` when the configuration is read. There is no empty value to fall back from, as the field is a number, and no environment variable, like the other producer settings.
+
 | PHP v3 | Rust |
 | --- | --- |
 | `Kafka::publish('orders')` | `kafka::publish("orders")` |
@@ -80,7 +82,7 @@ There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration
 | `default` | `default` |
 | `connections` | `connections`, changed with `add_connection(name, ConnectionConfig)` and `connection_mut(name)` |
 | `connections.*.brokers`, `security_protocol`, `sasl`, `options` | The `brokers`, `security_protocol`, `sasl` and `options` fields of `ConnectionConfig`, or `ConnectionConfig::new(brokers)` with `with_security_protocol`, `with_sasl` and `with_option`. |
-| `connections.*.producer` | `producer`, a `ProducerSettings`, or `with_producer_option` and `with_serializer`. |
+| `connections.*.producer` | `producer`, a `ProducerSettings`, or `with_producer_option`, `with_transaction_timeout` and `with_serializer`. |
 | `connections.*.consumer` | `consumer`, a `ConsumerSettings`, or `with_consumer_option`, `with_group_id` and `with_deserializer`. |
 | `cache_driver` | Removed, see [the restart signal](#the-restart-signal). |
 | `message_id_key` | `message_id_key` |

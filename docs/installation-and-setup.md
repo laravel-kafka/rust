@@ -73,6 +73,7 @@ This is the default configuration. Each entry of `connections` points to a Kafka
 | `producer.flush_timeout_ms` | | `1000` |
 | `producer.flush_retries` | | `10` |
 | `producer.flush_retry_sleep_ms` | | `100` |
+| `producer.transaction_timeout_ms` | | `30000` |
 | `producer.options` | `KAFKA_COMPRESSION_TYPE` sets `compression.codec` | `compression.codec` set to `snappy` |
 | `producer.serializer` | | the serializer bound in the container |
 | `consumer.group_id` | `KAFKA_CONSUMER_GROUP_ID` | the slug of `APP_NAME`, or `laravel` |
