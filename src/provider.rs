@@ -12,7 +12,7 @@ use laravel::queue::events::JobProcessed;
 use laravel::time::ToSpan;
 
 use crate::config::KafkaConfig;
-use crate::console::{Consume, Consumers, RestartConsumers};
+use crate::console::{Consume, ConsumeCommands, Consumers, RestartConsumers};
 use crate::consumer::{
     ConfigureConsumer, ConsumerBuilder, ConsumerOptions, ConsumerRegistry, Handler, HandlerFn, Middleware,
 };
@@ -176,6 +176,13 @@ impl ServiceProvider for KafkaServiceProvider {
         // regularly while the server, queue workers and consumers run, and when they shut down.
         app.events().listen(flush_after_job);
         app.ticks().every(1.seconds(), flush_producers).run_on_shutdown();
+
+        // `kafka:consume` writes a line for each message from the package events.
+        crate::console::listen(app.events());
+
+        // The error handler passes only the errors it reports to its reporters, which tells the
+        // consumer whether the failure that stops it was reported.
+        app.errors().report_all(crate::support::record_report);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
@@ -213,7 +220,8 @@ async fn flush_producers(factory: Inject<Factory>) -> laravel::Result<()> {
     Ok(())
 }
 
-/// The state the package keeps for each application: its factory, and its fake.
+/// The state the package keeps for each application: its factory, its fake, and the
+/// `kafka:consume` commands it runs.
 ///
 /// It's stored as a config section, because a package can read the configuration of the
 /// current application synchronously, while the container is only available asynchronously.
@@ -221,6 +229,7 @@ async fn flush_producers(factory: Inject<Factory>) -> laravel::Result<()> {
 pub(crate) struct Runtime {
     factory: OnceLock<Factory>,
     fakes: Mutex<Fakes>,
+    consume_commands: Arc<ConsumeCommands>,
 }
 
 impl Runtime {
@@ -242,6 +251,10 @@ impl Runtime {
             Some(factory) => factory.clone(),
             None => Factory::new(config.get::<KafkaConfig>().cloned().unwrap_or_default()),
         })
+    }
+
+    pub(crate) fn consume_commands(&self) -> Arc<ConsumeCommands> {
+        self.consume_commands.clone()
     }
 
     pub(crate) fn with_fakes<T>(&self, callback: impl FnOnce(&mut Fakes) -> T) -> T {

@@ -110,6 +110,21 @@ impl StopReason {
     }
 }
 
+impl StopReason {
+    /// Why the consumer stopped, in words, as the `kafka:consume` command writes it.
+    pub fn description(&self) -> &'static str {
+        match self {
+            StopReason::Requested => "Stop requested",
+            StopReason::Signal => "Received stop signal",
+            StopReason::Restart => "Received restart signal",
+            StopReason::Empty => "No messages left",
+            StopReason::MessageLimit => "Maximum messages reached",
+            StopReason::TimeLimit => "Maximum run time reached",
+            StopReason::Failed => "Consuming failed",
+        }
+    }
+}
+
 impl fmt::Display for StopReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -257,6 +272,11 @@ impl Consumer {
     /// The name of this consumer, which identifies it in events and when restarting it.
     pub fn name(&self) -> String {
         self.inner.config.name()
+    }
+
+    /// Whether both consumers are clones of the same consumer.
+    pub(crate) fn same_as(&self, other: &Consumer) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// The name of the connection this consumer consumes from.
@@ -908,6 +928,7 @@ impl Consumer {
                 partition: message.partition(),
                 offset: message.offset(),
                 source: HandlerError::new(error),
+                reported: false,
             }),
         }
     }
@@ -930,7 +951,7 @@ impl Consumer {
             message: &message,
         };
 
-        report_failure(error.clone(), &context);
+        let reported = report_failure(error.clone(), &context);
 
         crate::events::dispatch(MessageFailed {
             message: message.clone(),
@@ -961,6 +982,7 @@ impl Consumer {
             partition: message.partition(),
             offset: message.offset(),
             source: error,
+            reported,
         })
     }
 

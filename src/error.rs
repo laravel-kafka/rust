@@ -44,6 +44,13 @@ pub enum Error {
         partition: i32,
         offset: i64,
         source: HandlerError,
+        /// Whether the consumer reported the failure to the application's error handler, so it
+        /// must not be reported again. It is `false` when the reporting rules of the application,
+        /// such as `dont_report`, skipped the error of the message, and when the messages its
+        /// handler published were still queued after the flush timeout, which is not reported.
+        /// The `kafka:consume` command reports this error only when it is `false`, so a stopped
+        /// consumer always leaves one report.
+        reported: bool,
     },
     /// The transaction failed, but it can be retried.
     TransactionShouldBeRetried(KafkaError),

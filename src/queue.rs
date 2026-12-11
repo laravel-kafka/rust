@@ -75,7 +75,7 @@ impl HandleMessage {
                 message: &self.message,
             };
 
-            crate::support::report_failure(failure, &context);
+            let _ = crate::support::report_failure(failure, &context);
         }
 
         attempt.fail(error);
