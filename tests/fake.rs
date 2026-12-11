@@ -191,6 +191,86 @@ async fn fake_consumers_handle_the_given_messages() {
 }
 
 #[tokio::test]
+async fn fake_consumers_give_messages_without_an_id_one_like_real_consumers() {
+    let fake = kafka::fake();
+    let config = KafkaConfig {
+        message_id_key: "x-message-id".into(),
+        ..Default::default()
+    };
+    fake.should_receive_messages([
+        ConsumerMessage::new("orders").with_header("tenant", "acme"),
+        ConsumerMessage::new("orders")
+            .with_offset(1)
+            .with_header("x-message-id", "given-id"),
+    ]);
+
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let recorded = handled.clone();
+    let consumer = Factory::new(config)
+        .consumer(["orders"])
+        .with_handler(move |message: ConsumerMessage| {
+            let recorded = recorded.clone();
+            async move {
+                // Handlers can rely on the id, as they do with a real consumer.
+                let id = message.message_identifier("x-message-id")?.to_owned();
+                recorded.lock().unwrap().push((id, message));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+    consumer.consume().await.unwrap();
+
+    let handled = handled.lock().unwrap();
+    assert_eq!(handled.len(), 4);
+    assert!(uuid::Uuid::parse_str(&handled[0].0).is_ok(), "{}", handled[0].0);
+    assert_eq!(handled[0].1.header("tenant"), Some("acme"));
+    assert_eq!(handled[1].0, "given-id");
+    assert_eq!(
+        handled[2].0, handled[0].0,
+        "A message keeps its id when consumed again."
+    );
+    assert_eq!(handled[3].0, "given-id");
+}
+
+#[tokio::test]
+async fn a_message_keeps_its_id_through_retries() {
+    let fake = kafka::fake();
+    fake.should_receive_message(ConsumerMessage::new("orders"));
+
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let recorded = ids.clone();
+    let failed = Arc::new(Mutex::new(None));
+    let failed_id = failed.clone();
+    kafka::consumer(["orders"])
+        .with_handler(move |message: ConsumerMessage| {
+            let recorded = recorded.clone();
+            async move {
+                let id = message.message_identifier(&kafka::config().message_id_key)?.to_owned();
+                recorded.lock().unwrap().push(id);
+                Err(HandlerError::msg("The order is invalid").into())
+            }
+        })
+        .retry_failed_messages(1, std::time::Duration::ZERO)
+        .on_message_failed(move |message, _error| {
+            *failed_id.lock().unwrap() = message.header(&kafka::config().message_id_key).map(str::to_owned);
+        })
+        .skip_failed_messages()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let ids = ids.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(failed.lock().unwrap().as_deref(), Some(ids[0].as_str()));
+}
+
+#[tokio::test]
 async fn fake_consumers_respect_the_max_messages_limit() {
     let fake = kafka::fake();
     fake.should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));

@@ -242,7 +242,7 @@ The PHP assertions take an optional expected message, an optional callback, or b
 | `assertNothingPublishedOn('orders')` | `assert_nothing_published_on("orders")` |
 | `assertNothingPublished()` | `assert_nothing_published()` |
 
-Like in v3, messages are compared without their id, and faked consumers go through the whole failure pipeline: retries, the `failed` hook and the `on_message_failed` callback, then the dead letter queue (which only dispatches the `MessageSentToDlq` event), skipping, or stopping with `Error::StoppedOnFailure`.
+Like in v3, messages are compared without their id, and faked consumers go through the whole failure pipeline: retries, the `failed` hook and the `on_message_failed` callback, then the dead letter queue (which only dispatches the `MessageSentToDlq` event), skipping, or stopping with `Error::StoppedOnFailure`. Like real consumers, they give a message without an id a new one, so `message_identifier` never returns `Error::MessageIdNotSet` in handlers. `ConsumerMessage` already has `with_headers` and `with_header`, which return the changed message, so there is no `withHeaders()` contract method to add.
 
 Inside an application, the fake belongs to that application only, so tests run in parallel. Requests and commands of the application share it, so `app.command("kafka:consume store_order")` consumes the messages given to `should_receive_messages`. The fake dispatches the events of the package, so `laravel::event::fake()` works together with it. Outside an application, the fake belongs to the current thread. See [Kafka fake](testing/fake.md) and [mocking your kafka consumer](testing/mocking-your-kafka-consumer.md).
 

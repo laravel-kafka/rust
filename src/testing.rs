@@ -134,6 +134,12 @@ impl KafkaFake {
     }
 
     /// Set the messages received by consumers built while Kafka is faked.
+    ///
+    /// Like a real consumer, a faked consumer gives each message without an id a new one when
+    /// it's built, in the header named by
+    /// [`KafkaConfig::message_id_key`](crate::KafkaConfig::message_id_key), so handlers can
+    /// read it with [`ConsumerMessage::message_identifier`]. The message keeps that id across
+    /// retries, the dead letter queue and repeated calls to `consume`.
     pub fn should_receive_messages(&self, messages: impl IntoIterator<Item = ConsumerMessage>) -> &Self {
         self.state
             .messages_to_consume
