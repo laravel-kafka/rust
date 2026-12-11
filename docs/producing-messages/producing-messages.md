@@ -29,7 +29,7 @@ Every connection has a single producer, created the first time you publish a mes
 
 - Every second while the HTTP server, a queue worker or `kafka:consume` runs, and once more when they shut down. Your own commands declared with `with_ticks` flush every second as well.
 - After each queued job is processed, so messages published by a job are delivered before the queue worker picks the next one.
-- Before a consumer stores or commits the offset of a message, so messages published while handling it are delivered before it is committed, and are not lost if the consumer crashes in between.
+- Before a consumer stores or commits the offset of a message, so messages published while handling it are delivered before it is committed, and are not lost if the consumer crashes in between. When one of the messages the handler published can't be delivered, the consumed message fails instead of being committed, see [handling failed messages](../consuming-messages/handling-failed-messages.md#messages-published-by-the-handler).
 - When you call `kafka::flush()`, which waits until every message published through every connection is delivered.
 
 A one off command that doesn't run the ticks, or a program that doesn't use the framework, must call `kafka::flush()` before it returns, or publish with [`publish_sync`](#synchronous-publishing):
@@ -42,7 +42,7 @@ kafka::flush().await?;
 
 `kafka::flush()` returns the first error of the flush. When the package flushes after a job, on a tick or before a consumer stores an offset, there is nothing left to return the error to, so it is reported to your exception handler instead. Either way, the `laravel_kafka::events::CouldNotPublishMessage` event is dispatched as well.
 
-A successful flush means every queued message was handled, not that every message was delivered. A message can still fail on its own, for instance when its topic does not exist or it is not acknowledged within the `message.timeout.ms` producer option. For each of those, a `laravel_kafka::events::MessageDeliveryFailed` event is dispatched, with the topic, partition, key, payload, error and id of the message:
+Outside of consumers, a successful flush means every queued message was handled, not that every message was delivered. A message can still fail on its own, for instance when its topic does not exist or it is not acknowledged within the `message.timeout.ms` producer option. For each of those, a `laravel_kafka::events::MessageDeliveryFailed` event is dispatched, with the topic, partition, key, payload, error and id of the message:
 
 ```rust
 use laravel::event::{Event, listener};

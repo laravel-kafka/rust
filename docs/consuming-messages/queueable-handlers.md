@@ -35,6 +35,8 @@ For each message, the consumer pushes a `laravel_kafka::queue::HandleMessage` jo
 
 A queue worker then runs the job. It looks the consumer up by name, so the worker must run the same application, and calls its handler. The handler takes the same arguments as any consumer, services and configuration sections included, but the `Consumer` it receives is detached, as the handler no longer runs inside the consumer: committing, pausing and stopping do nothing.
 
+Like a consumer, the job waits until the messages the handler publishes are delivered, and the handler fails when Kafka does not deliver one of them, or when they are still waiting to be delivered after the flush timeout of their connection. See [messages published by the handler](handling-failed-messages.md#messages-published-by-the-handler).
+
 When the handler fails, the job is released back onto the queue, and runs again after the consumer `backoff`, up to `retries` times. A list of backoffs gives each retry its own delay, as it does for consumers, and each retry is logged as a warning. Once the retries run out, the job calls the `failed` function of the [consumer struct](class-structure.md#consumer-structs), then fails, and is stored with the failed jobs of the queue. The `failed` function can't change what happens to the job, and an error it returns is reported. Messages that fail in the worker are never sent to the dead letter queue.
 
 ```rust
