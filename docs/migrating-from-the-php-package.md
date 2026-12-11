@@ -44,6 +44,8 @@ Message bodies are [serde_json](https://crates.io/crates/serde_json) values inst
 
 Rust has no optional or named arguments, so a PHP method with optional arguments becomes several methods, as the [assertions](#testing) show, and arguments come in a fixed order: `$connection->transaction($callback, attempts: 5)` becomes `connection.transaction(5, callback)`.
 
+The transaction exceptions become variants of `laravel_kafka::Error`: `TransactionShouldBeRetriedException` is `Error::TransactionShouldBeRetried`, `TransactionShouldBeAbortedException` is `Error::TransactionShouldBeAborted`, and `TransactionFatalErrorException` is `Error::TransactionFatal`. Other transaction errors, thrown as the original `RdKafka\KafkaErrorException` in PHP, are returned as `Error::Kafka`, and the `LogicException` thrown when nesting transactions on a connection is `Error::InvalidArgument`. As tasks can share a connection, the same error is returned when another task is running a transaction on the connection.
+
 | PHP v3 | Rust |
 | --- | --- |
 | `Kafka::publish('orders')` | `kafka::publish("orders")` |
@@ -53,6 +55,7 @@ Rust has no optional or named arguments, so a PHP method with optional arguments
 | `Kafka::connection()` | `kafka::default_connection()` |
 | `Kafka::connection()->producer()` | `kafka::default_connection().producer()` |
 | `Kafka::connection('payments')->transaction($callback)` | `kafka::connection("payments").transaction(3, callback)` |
+| `$producer->hasFatalError()` | `producer.has_fatal_error()` |
 | `Kafka::connection()->lag('orders', ['orders'])` | `kafka::default_connection().lag("orders", ["orders"], timeout)`, see [consumer lag](advanced-usage/consumer-lag.md) |
 | `onDeliveryReport()`, `onError()`, `onLog()` and `onStatistics()` on a connection | `on_delivery_report`, `on_error`, `on_log` and `on_statistics` |
 | `withKey()`, `withBody()`, `withHeaders()`, `withHeader()` | `with_key`, `with_body`, `with_headers`, `with_header` |
