@@ -37,6 +37,7 @@ use crate::events::{
 };
 use crate::factory::Services;
 use crate::message::{ConsumerMessage, Headers, Offset, TopicPartition, owned_headers};
+use crate::producer::{HandlingAttempt, Undelivered};
 use crate::serializers::MessageDeserializer;
 use crate::support::{AtomicTimestamp, MessageCounter, NativeSleeper, Retryable, Timer, report_failure};
 use handler::Pipeline;
@@ -382,8 +383,12 @@ impl Consumer {
         self.inner.counter.messages_counted()
     }
 
-    /// Commit offsets synchronously. Messages published while handling the message are flushed
-    /// first. Use with [`ConsumerBuilder::with_manual_commit`].
+    /// Commit offsets synchronously. Use with [`ConsumerBuilder::with_manual_commit`].
+    ///
+    /// Messages published while handling the message are delivered first. When Kafka does not
+    /// deliver one of the messages the handler published, the commit returns an
+    /// [`Error::CouldNotPublishMessage`] without committing, and the message fails even when the
+    /// handler ignores the error.
     ///
     /// ```no_run
     /// # use laravel_kafka::{Consumer, ConsumerMessage, CommitOffsets};
@@ -397,12 +402,13 @@ impl Consumer {
         self.commit_with(offsets.into(), false).await
     }
 
-    /// Commit offsets asynchronously.
+    /// Commit offsets asynchronously. Like [`Consumer::commit`], the messages published while
+    /// handling the message are delivered first.
     pub async fn commit_async(&self, offsets: impl Into<CommitOffsets>) -> Result<()> {
         self.commit_with(offsets.into(), true).await
     }
 
-    /// Messages published by the handler are flushed before committing, and a commit without
+    /// Messages published by the handler are delivered before committing, and a commit without
     /// any offset to commit is not an error. Other errors are returned to the handler without
     /// being logged here: one it does not handle fails the message, which is logged and reported.
     async fn commit_with(&self, offsets: CommitOffsets, asynchronously: bool) -> Result<()> {
@@ -415,6 +421,15 @@ impl Consumer {
                 _ => Ok(()),
             };
         };
+
+        // The messages the handler published are delivered first, and a commit called while
+        // handling a message fails when Kafka did not deliver one of them.
+        if let Some(attempt) = HandlingAttempt::current() {
+            match attempt.deliver().await {
+                Err(Undelivered::NotFlushed(error) | Undelivered::Failed(error)) => return Err(error),
+                Ok(()) => {}
+            }
+        }
 
         self.flush_producers().await;
 
@@ -829,7 +844,7 @@ impl Consumer {
         loop {
             let handled = message.clone().with_attempts(attempt);
 
-            let error = match self.run_pipeline(handled.clone()).await {
+            let error = match self.run_attempt(handled.clone()).await? {
                 Ok(()) => {
                     crate::events::dispatch(MessageConsumed {
                         message: handled,
@@ -866,6 +881,35 @@ impl Consumer {
             }
 
             attempt += 1;
+        }
+    }
+
+    /// Run the pipeline for one attempt. Delivering the messages the handler publishes is part
+    /// of handling a message: when Kafka does not deliver one of them, the attempt fails as if
+    /// the handler had returned the [`Error::CouldNotPublishMessage`], so the message is retried,
+    /// sent to the dead letter queue, skipped or stops the consumer, instead of being committed
+    /// while its output is lost.
+    ///
+    /// Only the messages published by the task running the handler are checked, see [`HandlingAttempt`].
+    /// When they are still queued after the flush timeout of their connection, the problem lies
+    /// with Kafka rather than with the message, and the next message would fail the same way, so
+    /// the consumer stops without committing it, instead of retrying it or handling it as failed.
+    async fn run_attempt(&self, message: ConsumerMessage) -> Result<std::result::Result<(), HandlerError>> {
+        let attempt = Arc::new(HandlingAttempt::default());
+
+        if let Err(error) = attempt.run(self.run_pipeline(message.clone())).await {
+            return Ok(Err(error));
+        }
+
+        match attempt.deliver().await {
+            Ok(()) => Ok(Ok(())),
+            Err(Undelivered::Failed(error)) => Ok(Err(HandlerError::new(error))),
+            Err(Undelivered::NotFlushed(error)) => Err(Error::StoppedOnFailure {
+                topic: message.topic_name().to_owned(),
+                partition: message.partition(),
+                offset: message.offset(),
+                source: HandlerError::new(error),
+            }),
         }
     }
 
@@ -977,7 +1021,9 @@ impl Consumer {
 
     /// Messages published while handling a message are only queued. Flushing them before the
     /// offset is stored, or committed by the handler, makes sure they are delivered before the
-    /// consumed message is committed. A failure is reported instead of stopping the consumer.
+    /// consumed message is committed. The attempt already checked the messages the handler
+    /// published, so a failure here belongs to messages published elsewhere, such as by a
+    /// failure callback or by another task, and is reported instead of stopping the consumer.
     async fn flush_producers(&self) {
         if let Err(error) = crate::factory().flush().await {
             crate::support::report(&error);

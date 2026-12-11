@@ -198,6 +198,7 @@ impl Connection {
             &self.inner.name,
             callbacks.delivery_report.clone(),
             report_only_errors,
+            self.inner.config.is_transactional(),
         ));
         let context = match ProducerSignals::capture(&self.inner.name) {
             Some(signals) => KafkaContext::for_client(callbacks, Arc::new(signals)),

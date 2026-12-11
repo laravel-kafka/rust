@@ -20,6 +20,8 @@
 //! and fails for good. Queued messages never reach the dead letter queue: failed jobs are
 //! stored with the queue's failed jobs instead.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use laravel::container::Inject;
 use laravel::queue::{Attempt, Queueable, job};
@@ -27,6 +29,7 @@ use laravel::queue::{Attempt, Queueable, job};
 use crate::consumer::{Consumer, ConsumerRegistry, Handler, QueueOptions};
 use crate::error::{HandlerError, HandlerResult};
 use crate::message::ConsumerMessage;
+use crate::producer::{HandlingAttempt, Undelivered};
 
 /// The job that runs a queued consumer's handler for one message.
 #[derive(Queueable)]
@@ -51,7 +54,7 @@ impl HandleMessage {
 
         let handler = consumer.handler();
 
-        let Err(error) = handler.handle(self.message.clone(), Consumer::detached()).await else {
+        let Err(error) = handle(handler.as_ref(), self.message.clone()).await else {
             return Ok(());
         };
 
@@ -71,6 +74,20 @@ impl HandleMessage {
         attempt.fail(error);
 
         Ok(())
+    }
+}
+
+/// Run the handler, delivering the messages it publishes, like a consumer does: when Kafka does
+/// not deliver one of them, or they are still queued after the flush timeout of their connection,
+/// the attempt fails, and is retried or fails the job.
+async fn handle(handler: &dyn Handler, message: ConsumerMessage) -> HandlerResult {
+    let attempt = Arc::new(HandlingAttempt::default());
+
+    attempt.run(handler.handle(message, Consumer::detached())).await?;
+
+    match attempt.deliver().await {
+        Ok(()) => Ok(()),
+        Err(Undelivered::Failed(error) | Undelivered::NotFlushed(error)) => Err(HandlerError::new(error)),
     }
 }
 

@@ -5,8 +5,9 @@
 //! kept per message once its delivery is handled.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use futures::FutureExt as _;
 use laravel::context::Context;
@@ -19,6 +20,7 @@ use crate::context::{DeliveryReport, DeliveryReportCallback};
 use crate::error::{Error, Result};
 use crate::events::{MessageDelivered, MessageDeliveryFailed};
 use crate::message::{Headers, Message};
+use crate::producer::Producer;
 
 /// What the producer attaches to each message it sends, given back with its delivery report.
 ///
@@ -31,6 +33,7 @@ pub struct DeliveryOpaque {
     context: Option<Context>,
     waiter: Option<oneshot::Sender<Result<()>>>,
     generation: Option<u64>,
+    attempt: Option<Weak<HandlingAttemptFailure>>,
 }
 
 impl DeliveryOpaque {
@@ -53,6 +56,99 @@ tokio::task_local! {
     /// Set on the tasks dispatching delivery events, so a listener flushing a producer does not
     /// wait for events queued behind its own.
     static DISPATCHING: ();
+
+    /// Set while a consumer handles a message, so the messages its handler publishes are tracked.
+    static ATTEMPT: Arc<HandlingAttempt>;
+}
+
+/// The messages published while a consumer handles a message, whose delivery is part of
+/// handling it.
+///
+/// Messages are attributed to the attempt by the task publishing them: the attempt is set for
+/// the task running the handler, and each message queued from that task, on any connection,
+/// carries a weak reference to its failure, given back with its delivery report. Messages
+/// published by other tasks, including the tasks the handler spawns, are not tracked, even on
+/// the same connection, and neither are the messages published inside a transaction, as
+/// committing the transaction fails when one of them is not delivered.
+#[derive(Default)]
+pub(crate) struct HandlingAttempt {
+    /// The producers the tracked messages were queued on, to flush once the handler returns.
+    producers: Mutex<Vec<Producer>>,
+    failure: Arc<HandlingAttemptFailure>,
+}
+
+/// Why the messages tracked by an attempt were not delivered.
+pub(crate) enum Undelivered {
+    /// The flush failed, usually because the messages were still queued after the flush timeout
+    /// of their connection, so they may still be delivered.
+    NotFlushed(Error),
+    /// Kafka did not deliver one of the messages.
+    Failed(Error),
+}
+
+/// The first delivery failure of a message tracked by an attempt, as the message and code of an
+/// [`Error::CouldNotPublishMessage`]. Delivery reports only hold a weak reference to it, so the
+/// attempt, and the producers it holds, are never dropped on the polling thread of a producer.
+#[derive(Default)]
+pub(crate) struct HandlingAttemptFailure(Mutex<Option<(String, Option<RDKafkaErrorCode>)>>);
+
+impl HandlingAttemptFailure {
+    fn record(&self, error: &Error) {
+        if let Error::CouldNotPublishMessage { message, code } = error {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| (message.clone(), *code));
+        }
+    }
+}
+
+impl HandlingAttempt {
+    /// Run the future with this attempt tracking the messages it publishes.
+    pub(crate) async fn run<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        ATTEMPT.scope(self.clone(), future).await
+    }
+
+    /// The attempt of the current task, if a consumer is handling a message in it.
+    pub(crate) fn current() -> Option<Arc<Self>> {
+        ATTEMPT.try_with(Arc::clone).ok()
+    }
+
+    /// Track a message queued on the given producer, returning what its opaque refers to.
+    pub(crate) fn track(&self, producer: &Producer) -> Weak<HandlingAttemptFailure> {
+        let mut producers = self.producers.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if !producers.iter().any(|tracked| tracked.same_as(producer)) {
+            producers.push(producer.clone());
+        }
+
+        Arc::downgrade(&self.failure)
+    }
+
+    /// The producers the tracked messages were queued on.
+    fn producers(&self) -> Vec<Producer> {
+        self.producers.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Wait until the tracked messages are delivered, flushing the producers they were queued
+    /// on, and return the first of them Kafka did not deliver.
+    pub(crate) async fn deliver(&self) -> std::result::Result<(), Undelivered> {
+        for producer in self.producers() {
+            producer.flush_tracked().await.map_err(Undelivered::NotFlushed)?;
+        }
+
+        self.failure().map_or(Ok(()), |error| Err(Undelivered::Failed(error)))
+    }
+
+    /// The first delivery failure of a tracked message reported so far, if any.
+    fn failure(&self) -> Option<Error> {
+        self.failure
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map(|(message, code)| Error::CouldNotPublishMessage { message, code })
+    }
 }
 
 type FailureSlot = Arc<Mutex<Option<Error>>>;
@@ -121,6 +217,8 @@ pub(crate) struct Deliveries {
     connection: String,
     report: Option<DeliveryReportCallback>,
     report_only_errors: bool,
+    /// Whether the producer has a `transactional.id`, so it only publishes inside transactions.
+    transactional: bool,
     failure: FailureSlot,
     events: Mutex<Option<mpsc::UnboundedSender<Item>>>,
     generations: Mutex<Generations>,
@@ -130,11 +228,20 @@ impl Deliveries {
     /// With `report_only_errors`, like the `delivery.report.only.error` option of librdkafka,
     /// successful deliveries are neither reported nor dispatched. librdkafka must still report
     /// them, so the producer can release what it attached to each message.
-    pub(crate) fn new(connection: &str, report: Option<DeliveryReportCallback>, report_only_errors: bool) -> Self {
+    ///
+    /// The delivery failures of a `transactional` producer are not returned by a flush, as
+    /// committing the transaction fails when one of its messages is not delivered.
+    pub(crate) fn new(
+        connection: &str,
+        report: Option<DeliveryReportCallback>,
+        report_only_errors: bool,
+        transactional: bool,
+    ) -> Self {
         Self {
             connection: connection.to_owned(),
             report,
             report_only_errors,
+            transactional,
             failure: Arc::default(),
             events: Mutex::new(None),
             generations: Mutex::default(),
@@ -142,7 +249,14 @@ impl Deliveries {
     }
 
     /// Delivery events are only dispatched for messages published inside a Laravel application.
-    pub(crate) fn opaque(&self, message: &Message, waiter: Option<oneshot::Sender<Result<()>>>) -> Box<DeliveryOpaque> {
+    ///
+    /// The message is tracked by the given attempt, if any.
+    pub(crate) fn opaque(
+        &self,
+        message: &Message,
+        waiter: Option<oneshot::Sender<Result<()>>>,
+        attempt: Option<Weak<HandlingAttemptFailure>>,
+    ) -> Box<DeliveryOpaque> {
         let context = Context::current().filter(|_| self.start_dispatching());
 
         let generation = {
@@ -157,6 +271,7 @@ impl Deliveries {
             context,
             waiter,
             generation: Some(generation),
+            attempt,
         })
     }
 
@@ -222,6 +337,7 @@ impl Deliveries {
             context,
             waiter,
             generation,
+            attempt,
         } = opaque;
 
         match result {
@@ -259,7 +375,10 @@ impl Deliveries {
                 }
             }
             Err((error, message)) => {
-                let error = super::could_not_publish(error);
+                let error = Error::CouldNotPublishMessage {
+                    message: format!("Delivery to [{}] failed: {error}", message.topic()),
+                    code: error.rdkafka_error_code(),
+                };
                 let error_code = error.kafka_error_code().map(|code| code as i32);
                 let error_text = error.to_string();
 
@@ -272,13 +391,24 @@ impl Deliveries {
 
                 // A message sent synchronously reports its failure to its sender, once its event
                 // is queued. Every other failure is returned by the next flush, except for the
+                // messages published in a transaction, whose commit fails instead, including the
                 // messages a transaction abort purged, and for messages sent directly through
                 // the rdkafka producer, which only the delivery report callback receives.
                 let purged = matches!(
                     error.kafka_error_code(),
                     Some(RDKafkaErrorCode::PurgeQueue | RDKafkaErrorCode::PurgeInflight)
                 );
-                let recorded = generation.is_some() && !purged;
+
+                // The failure of a message published while a consumer handles a message fails
+                // that attempt instead, so it is not returned by a flush, which may run in
+                // another task. When the attempt already ended, it is handled like any other.
+                let attempt = attempt.and_then(|attempt| attempt.upgrade()).filter(|_| !purged);
+
+                if let Some(attempt) = &attempt {
+                    attempt.record(&error);
+                }
+
+                let recorded = generation.is_some() && !purged && !self.transactional && attempt.is_none();
 
                 let (unrecorded, waiter) = match waiter {
                     Some(waiter) => (None, Some((waiter, error))),
@@ -423,4 +553,50 @@ fn headers(message: &impl rdkafka::message::Message) -> Headers {
     }
 
     headers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_attempt_tracks_the_task_running_the_handler_only() {
+        assert!(HandlingAttempt::current().is_none());
+
+        let attempt = Arc::new(HandlingAttempt::default());
+
+        attempt
+            .run(async {
+                assert!(HandlingAttempt::current().is_some());
+
+                // Tasks the handler spawns are not part of the attempt.
+                let spawned = tokio::spawn(async { HandlingAttempt::current().is_some() });
+                assert!(!spawned.await.unwrap());
+            })
+            .await;
+
+        assert!(HandlingAttempt::current().is_none());
+    }
+
+    #[test]
+    fn the_attempt_keeps_the_first_delivery_failure() {
+        let attempt = HandlingAttempt::default();
+        assert!(attempt.failure().is_none());
+
+        let failure = |message: &str| Error::CouldNotPublishMessage {
+            message: message.into(),
+            code: Some(RDKafkaErrorCode::TopicAuthorizationFailed),
+        };
+
+        attempt.failure.record(&failure("first"));
+        attempt.failure.record(&failure("second"));
+
+        match attempt.failure() {
+            Some(Error::CouldNotPublishMessage { message, code }) => {
+                assert_eq!(message, "first");
+                assert_eq!(code, Some(RDKafkaErrorCode::TopicAuthorizationFailed));
+            }
+            failure => panic!("Unexpected failure: {failure:?}"),
+        }
+    }
 }

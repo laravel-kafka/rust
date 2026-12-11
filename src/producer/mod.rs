@@ -11,8 +11,8 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{BaseRecord, Producer as _, ThreadedProducer};
 use tokio::sync::oneshot;
 
-pub(crate) use deliveries::Deliveries;
 pub use deliveries::DeliveryOpaque;
+pub(crate) use deliveries::{Deliveries, HandlingAttempt, Undelivered};
 pub use pending::PendingMessage;
 
 use crate::config::ProducerSettings;
@@ -229,6 +229,13 @@ impl Producer {
                     .serialize(&message)
                     .await?;
 
+                // Messages published inside a transaction are not tracked by the attempt of a
+                // consumer, as committing the transaction fails when one of them is not delivered.
+                let attempt = match self.inner.transactional {
+                    true => None,
+                    false => HandlingAttempt::current().map(|attempt| attempt.track(self)),
+                };
+
                 let queued = enqueue(
                     producer,
                     deliveries,
@@ -237,6 +244,7 @@ impl Producer {
                     serialized.key.as_deref(),
                     serialized.payload.as_deref(),
                     waiter,
+                    attempt,
                 )
                 .await;
 
@@ -263,16 +271,16 @@ impl Producer {
     /// the delivery report callback of the connection, as soon as Kafka acknowledges it. Once
     /// every message is settled and its events dispatched, the first delivery failure since the
     /// last flush is returned.
+    ///
+    /// The delivery failures of messages published by a consumer's handler fail the consumed
+    /// message instead, and the failures of messages published in a transaction fail its commit,
+    /// so neither is returned by a flush.
     pub async fn flush(&self) -> Result<()> {
         let ProducerBackend::Kafka(_, deliveries) = &self.inner.backend else {
             return Ok(());
         };
 
-        let generation = deliveries.begin_flush();
-        let pending = deliveries.clone();
-        let flushed = self.flush_until(move || pending.flushed(generation)).await;
-
-        let taken = deliveries.settle(true).await;
+        let (flushed, taken) = self.wait_for_deliveries(deliveries, true).await;
 
         if let Some(error) = taken.error().or(flushed.as_ref().err()) {
             self.could_not_publish(error).await;
@@ -282,6 +290,38 @@ impl Producer {
             None => Ok(()),
             Some(error) => Err(error),
         }
+    }
+
+    /// Wait until every message queued so far is delivered, without taking the delivery
+    /// failures left for the next flush, which may belong to other tasks. Only a flush that
+    /// failed, such as one timing out, is returned. Consumers use it for the messages their
+    /// handlers publish, whose failures are tracked by the attempt instead.
+    pub(crate) async fn flush_tracked(&self) -> Result<()> {
+        let ProducerBackend::Kafka(_, deliveries) = &self.inner.backend else {
+            return Ok(());
+        };
+
+        let (flushed, _) = self.wait_for_deliveries(deliveries, false).await;
+
+        if let Err(error) = &flushed {
+            self.could_not_publish(error).await;
+        }
+
+        flushed
+    }
+
+    /// Wait for the messages queued so far, and for their delivery events, taking the first
+    /// delivery failure left for the next flush when asked.
+    async fn wait_for_deliveries(
+        &self,
+        deliveries: &Arc<Deliveries>,
+        take: bool,
+    ) -> (Result<()>, deliveries::TakenFailure) {
+        let generation = deliveries.begin_flush();
+        let pending = deliveries.clone();
+        let flushed = self.flush_until(move || pending.flushed(generation)).await;
+
+        (flushed, deliveries.settle(take).await)
     }
 
     async fn flush_until(&self, done: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
@@ -568,6 +608,7 @@ fn flush_until(
 
 /// Enqueue a message, waiting while the producer queue is full, like the RD_KAFKA_MSG_F_BLOCK
 /// flag used by the PHP package.
+#[allow(clippy::too_many_arguments)]
 async fn enqueue(
     producer: &ThreadedProducer<KafkaContext>,
     deliveries: &Deliveries,
@@ -576,11 +617,12 @@ async fn enqueue(
     key: Option<&[u8]>,
     payload: Option<&[u8]>,
     waiter: Option<oneshot::Sender<Result<()>>>,
+    attempt: Option<std::sync::Weak<deliveries::HandlingAttemptFailure>>,
 ) -> Result<()> {
     // The message counts as pending from here, until librdkafka accepts it and reports its
     // delivery. It stops counting when it is refused, or when the caller stops waiting while the
     // queue is full.
-    let opaque = deliveries.opaque(message, waiter);
+    let opaque = deliveries.opaque(message, waiter, attempt);
     let mut unsent = Unsent {
         deliveries,
         generation: opaque.generation(),
