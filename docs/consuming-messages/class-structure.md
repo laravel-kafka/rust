@@ -142,9 +142,11 @@ The command accepts the following options:
 
 | Option | Description |
 | --- | --- |
-| `--max-messages` | Stop after handling the given number of messages. |
-| `--max-time` | Stop after the given number of seconds. |
+| `--max-messages` | Stop after handling the given number of messages, at least 1. |
+| `--max-time` | Stop after the given number of seconds, at least 1. |
 | `--stop-when-empty` | Stop once there are no messages left in the assigned partitions. |
+
+An invalid limit, such as `--max-messages=0` or `--max-time=1.5`, fails before the consumer is built, with an error naming the option and the value given, and the command exits with status `2`, like for any invalid argument.
 
 Like a queue worker, the command handles each message in a fresh application context, so values memoized with `laravel::once` or added to the context while handling a message never leak into the next one. It stops on Ctrl+C and `SIGTERM` after the message being handled, and fails when the consumer stops because of an error, for instance a [failed message](handling-failed-messages.md).
 

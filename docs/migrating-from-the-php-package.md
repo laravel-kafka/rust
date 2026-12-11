@@ -146,6 +146,8 @@ php artisan kafka:consume OrdersConsumer
 laravel kafka:consume store_order
 ```
 
+As in v3, `--max-messages` and `--max-time` must be whole numbers of at least 1. An invalid value fails with an error naming the option and the value given, without reporting it to the error handler, as clap rejects it before the command runs, so the command exits with status `2` for invalid arguments instead of `1`. Likewise, `stop_after_messages` and `stop_after_seconds` reject 0. They take a `u64`, so negative numbers can't be given, and as builder methods return the builder, `build` returns the `Error::InvalidArgument` instead of the methods throwing an `InvalidArgumentException`. `ConsumerConfig::max_messages()` and `max_time()`, the `getMaxMessages()` and `getMaxTime()` of the PHP `Config`, return `None` when there is no limit. The limits and `consumed_messages_count()` are counted again on each call to `consume()`.
+
 A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware` or `using_middleware`:
 
 ```rust
