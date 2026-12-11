@@ -75,7 +75,7 @@ impl Orders {
     }
 }
 
-#[consumer(topics = ["orders"], group = "orders", dlq, retries = 3, backoff = [1.seconds(), 5.seconds()])]
+#[consumer(topics = ["orders"], group = "orders", dlq = "orders-dlq", tries = 4, backoff = [1.seconds(), 5.seconds()])]
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(message.body()).await
 }
@@ -89,7 +89,7 @@ laravel kafka:consume store_order
 
 The command handles each message in a fresh application context, the way queue workers handle jobs, and stops cleanly on Ctrl+C and `SIGTERM`. It also takes `--max-messages`, `--max-time` and `--stop-when-empty`. Run `kafka:restart-consumers` after a deploy to stop every running consumer once it finishes its current message, or `kafka:restart-consumers store_order` to restart only that one.
 
-A message that still fails after its retries goes to the dead letter queue when the consumer has one. Without one, the consumer stops, and the message is consumed again once it is restarted. Add `skip_failed_messages` to skip failed messages instead.
+A message that still fails after its retries goes to the dead letter queue when the consumer has one. Without one, the consumer stops, and the message is consumed again once it is restarted. Add `skip_failed_messages` to skip failed messages instead, or a `should_skip_failed_message` function to a consumer struct to decide per error.
 
 Slow work can run on your queue instead: `#[consumer(topics = ["orders"], queued, queue = "kafka")]` pushes a job for each message, and a queue worker runs the consumer.
 

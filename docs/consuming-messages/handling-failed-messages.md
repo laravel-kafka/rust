@@ -82,9 +82,9 @@ let consumer = kafka::consumer(["orders"])
     .build()?;
 ```
 
-A consumer declared with `#[consumer]` uses its `retries` and `backoff` options instead, as in `#[consumer(topics = ["orders"], retries = 3, backoff = 1.seconds())]`.
+A consumer declared with `#[consumer]` uses its `tries` and `backoff` options instead, which follow the conventions of queued jobs: `tries` is the total number of attempts, including the first one, so `#[consumer(topics = ["orders"], tries = 4, backoff = 1.seconds())]` is the same as `retry_failed_messages(3, 1.seconds())`. It defaults to `1`, which does not retry failed messages, and must be at least `1`. To retry only some errors with `retry_failed_messages_when`, described below, call it from the [`configure` function](class-structure.md#configuring-the-consumer-builder) of a consumer struct. It replaces the `tries` and `backoff` options, and takes the number of retries rather than tries.
 
-When the handler returns an error, it is called again with the same message, up to the given number of times. Middlewares run again on every attempt. The `attempts` method of the message returns how many times the handler was called with it, including the current call:
+When the handler returns an error, it is called again with the same message, up to the given number of times. Middlewares run again on every attempt. The `attempts` method of the message returns how many times the handler was called with it, including the current call, so with the `tries` option, the last attempt is the one where `attempts` equals `tries`:
 
 ```rust
 use laravel_kafka::ConsumerMessage;
@@ -137,11 +137,13 @@ The consumer waits during the backoff, so no other message is consumed while a m
 
 ## Sending failed messages to a dead letter queue
 
-When a dead letter queue is configured with `with_dlq`, `with_dlq_topic` or the `dlq` option, failed messages are published to the dead letter queue topic before their offsets are committed, and the consumer moves on to the next message instead of stopping. See [configuring a dead letter queue](configuring-consumer-options.md#configuring-a-dead-letter-queue) for details.
+When a dead letter queue is configured with `with_dlq`, `with_dlq_topic` or the `dlq = "orders-dlq"` option, failed messages are published to the dead letter queue topic before their offsets are committed, and the consumer moves on to the next message instead of stopping. See [configuring a dead letter queue](configuring-consumer-options.md#configuring-a-dead-letter-queue) for details.
+
+A consumer declared with `#[consumer]` names the dead letter queue topic with the `dlq` option, as in `#[consumer(topics = ["orders"], dlq = "orders-dlq")]`, or calls `with_dlq()` from the `configure` function of a consumer struct to name it after the first topic. A blank topic is rejected: the attribute doesn't compile with `dlq = ""`, and `with_dlq_topic` and `ConsumerOptions::dlq_topic` make `build` return `Error::InvalidArgument`.
 
 ## Skipping failed messages
 
-If losing a failed message is acceptable, use the `skip_failed_messages` method, or the `skip_failed_messages` option of `#[consumer]`. The consumer then commits the offset of the failed message and moves on to the next one, so **the failed message is not consumed again**:
+If losing a failed message is acceptable, use the `skip_failed_messages` method, or the `skip_failed_messages` option of a `#[consumer]` function. The consumer then commits the offset of the failed message and moves on to the next one, so **the failed message is not consumed again**:
 
 ```rust
 use laravel_kafka::{self as kafka, ConsumerMessage};
@@ -190,11 +192,34 @@ let consumer = kafka::consumer(["orders"])
     .build()?;
 ```
 
-When the closure returns `false`, the consumer stops, as it would without `skip_failed_messages`. The closure receives the error returned while processing the message, not an error returned by a failure callback, and it is not called when the message is sent to a dead letter queue.
+When the closure returns `false`, the consumer stops, as it would without `skip_failed_messages`. The closure is called once per failed message, after its retries are used. It receives the error returned while processing the message, not an error returned by a failure callback, and it is not called when the message is sent to a dead letter queue.
+
+[Consumer structs](class-structure.md#consumer-structs) decide it with their `should_skip_failed_message` function, which receives the error the same way, and is passed to `skip_failed_messages_when`. Without it, failed messages are not skipped:
+
+```rust
+use laravel_kafka::{ConsumerMessage, Error, HandlerError, consumer};
+
+pub struct StoreOrder;
+
+#[consumer(topics = ["orders"])]
+impl StoreOrder {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        // Store the order...
+
+        Ok(())
+    }
+
+    fn should_skip_failed_message(error: &HandlerError) -> bool {
+        matches!(error.downcast_ref::<Error>(), Some(Error::Deserialization(_)))
+    }
+}
+```
+
+Return `true` to skip every failed message, like `skip_failed_messages()`. Consumer structs don't take the `skip_failed_messages` option of the attribute, so the function is the one place that decides it.
 
 ## Being notified of failed messages
 
-To run some code when a message is handled as failed, once its retries are used, add a `failed` function to a [consumer struct](class-structure.md#consumer-structs):
+To run some code when a message is handled as failed, once its tries are used, add a `failed` function to a [consumer struct](class-structure.md#consumer-structs):
 
 ```rust
 use laravel_kafka::{ConsumerMessage, HandlerError};

@@ -287,6 +287,84 @@ async fn fake_consumers_respect_the_max_messages_limit() {
 }
 
 #[tokio::test]
+async fn fake_consumers_count_the_message_limit_again_on_each_call_to_consume() {
+    let fake = kafka::fake();
+    fake.should_receive_messages((0..2).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
+
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let recorded = handled.clone();
+
+    let consumer = kafka::consumer(["orders"])
+        .stop_after_messages(1)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let recorded = recorded.clone();
+            async move {
+                recorded.lock().unwrap().push(message.offset());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+    consumer.consume().await.unwrap();
+
+    // Faked consumers replay their messages from the first one on each run.
+    assert_eq!(*handled.lock().unwrap(), vec![0, 0]);
+    assert_eq!(consumer.consumed_messages_count(), 1);
+}
+
+#[test]
+fn consumers_have_no_limits_by_default() {
+    let _fake = kafka::fake();
+
+    let consumer = kafka::consumer(["orders"]).build().unwrap();
+
+    assert_eq!(consumer.config().max_messages(), None);
+    assert_eq!(consumer.config().max_time(), None);
+}
+
+#[test]
+fn consumers_can_stop_after_a_number_of_messages_or_seconds() {
+    let _fake = kafka::fake();
+
+    let consumer = kafka::consumer(["orders"])
+        .stop_after_messages(2)
+        .stop_after_seconds(30)
+        .build()
+        .unwrap();
+
+    assert_eq!(consumer.config().max_messages(), Some(2));
+    assert_eq!(consumer.config().max_time(), Some(30));
+}
+
+#[test]
+fn consumers_reject_a_message_limit_of_zero() {
+    let _fake = kafka::fake();
+
+    let error = kafka::consumer(["orders"]).stop_after_messages(0).build().unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        error.to_string(),
+        "The consumer can only stop after at least 1 message, [0] given."
+    );
+}
+
+#[test]
+fn consumers_reject_a_time_limit_of_zero_seconds() {
+    let _fake = kafka::fake();
+
+    let error = kafka::consumer(["orders"]).stop_after_seconds(0).build().unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        error.to_string(),
+        "The consumer can only stop after at least 1 second, [0] given."
+    );
+}
+
+#[tokio::test]
 async fn handlers_can_stop_the_consumer() {
     let fake = kafka::fake();
     fake.should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
@@ -365,7 +443,7 @@ async fn handler_errors_are_returned_by_fake_consumers() {
     fake.should_receive_message(ConsumerMessage::new("orders"));
 
     let consumer = kafka::consumer(["orders"])
-        .using_middleware(RejectEverything)
+        .with_middleware(RejectEverything)
         .build()
         .unwrap();
 
@@ -376,6 +454,63 @@ async fn handler_errors_are_returned_by_fake_consumers() {
     };
     assert_eq!(source.message(), "rejected");
     assert_eq!(topic, "orders");
+}
+
+#[tokio::test]
+async fn middleware_closures_and_types_are_given_the_same_way() {
+    let fake = kafka::fake();
+    fake.should_receive_message(ConsumerMessage::new("orders"));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (global, shared, handler) = (calls.clone(), calls.clone(), calls.clone());
+
+    // Closures are middlewares, so they can be global or shared like middleware types.
+    let shared_middleware: Arc<dyn Middleware> = Arc::new(move |message: ConsumerMessage, next: Next| {
+        let calls = shared.clone();
+        async move {
+            calls.lock().unwrap().push("shared");
+            next.run(message).await
+        }
+    });
+
+    let consumer = Factory::new(KafkaConfig::default())
+        .with_consumer_middleware(move |message: ConsumerMessage, next: Next| {
+            let calls = global.clone();
+            async move {
+                calls.lock().unwrap().push("global");
+                next.run(message).await
+            }
+        })
+        .consumer(["orders"])
+        .with_shared_middleware(shared_middleware)
+        .with_handler(move |_message: ConsumerMessage| {
+            let calls = handler.clone();
+            async move {
+                calls.lock().unwrap().push("handler");
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+
+    assert_eq!(*calls.lock().unwrap(), vec!["global", "shared", "handler"]);
+}
+
+#[test]
+fn auto_commit_can_be_changed_for_a_single_consumer() {
+    let consumer = kafka::consumer(["orders"]).with_auto_commit(false).build().unwrap();
+    assert!(!consumer.config().is_auto_commit());
+
+    // It overrides the auto_commit field of the connection both ways.
+    let mut config = KafkaConfig::default();
+    config.connection_mut("default").consumer.auto_commit = false;
+    let consumer = Factory::new(config)
+        .consumer(["orders"])
+        .with_auto_commit(true)
+        .build()
+        .unwrap();
+    assert!(consumer.config().is_auto_commit());
 }
 
 struct CountOrders(Arc<AtomicUsize>);
@@ -395,7 +530,7 @@ async fn handler_types_can_be_used() {
 
     let count = Arc::new(AtomicUsize::new(0));
     let consumer = kafka::consumer(["orders"])
-        .using_handler(CountOrders(count.clone()))
+        .with_handler(CountOrders(count.clone()))
         .build()
         .unwrap();
 
@@ -435,6 +570,157 @@ fn the_dlq_may_be_set_before_subscribing() {
         .unwrap();
 
     assert_eq!(assigned.config().dlq(), Some("refunds-dlq"));
+}
+
+#[test]
+fn a_blank_dlq_topic_is_rejected() {
+    for topic in ["", "  "] {
+        let error = kafka::consumer(["orders"]).with_dlq_topic(topic).build().err().unwrap();
+
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "The dead letter queue topic can not be blank. Call with_dlq() to name it after the first consumed topic."
+        );
+
+        let error = ConsumerOptions::new()
+            .dlq_topic(topic)
+            .apply(kafka::consumer(["orders"]))
+            .build()
+            .err()
+            .unwrap();
+
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    }
+}
+
+#[test]
+fn consumer_options_set_the_dlq_topic() {
+    let consumer = ConsumerOptions::new()
+        .dlq_topic("orders-failed")
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .unwrap();
+
+    assert_eq!(consumer.config().dlq(), Some("orders-failed"));
+}
+
+#[test]
+fn consumer_options_count_every_try_including_the_first() {
+    let consumer = ConsumerOptions::new()
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .unwrap();
+    assert_eq!(
+        consumer.config().failed_message_retries(),
+        0,
+        "a message is tried once by default"
+    );
+
+    let consumer = ConsumerOptions::new()
+        .tries(4)
+        .backoff([std::time::Duration::from_secs(1), std::time::Duration::from_secs(5)])
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .unwrap();
+    assert_eq!(consumer.config().failed_message_retries(), 3);
+    assert_eq!(
+        consumer.config().failed_message_retry_backoff().durations(),
+        [std::time::Duration::from_secs(1), std::time::Duration::from_secs(5)]
+    );
+}
+
+#[test]
+fn consumer_options_try_each_message_at_least_once() {
+    let error = ConsumerOptions::new()
+        .tries(0)
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .err()
+        .unwrap();
+
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "The consumer must try each message at least once, [0] given. Messages can't be retried forever, as they \
+         block their partition."
+    );
+}
+
+#[tokio::test]
+async fn consumer_options_call_the_handler_as_many_times_as_the_tries() {
+    let fake = kafka::fake();
+    fake.should_receive_messages([ConsumerMessage::new("orders").with_body(json!({"fail": true}))]);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+
+    let recorded = attempts.clone();
+    ConsumerOptions::new()
+        .tries(3)
+        .skip_failed_messages()
+        .apply(kafka::consumer(["orders"]))
+        .with_handler(move |message: ConsumerMessage| {
+            recorded.lock().unwrap().push(message.attempts());
+            std::future::ready(laravel::Result::<()>::Err(
+                HandlerError::msg("The order is invalid").into(),
+            ))
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(*attempts.lock().unwrap(), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn consumer_options_decide_which_failed_messages_are_skipped() {
+    let skipped = Arc::new(Mutex::new(Vec::new()));
+    let consume = |skip_when: &'static str| {
+        let fake = kafka::fake();
+        fake.should_receive_messages(orders());
+        let recorded = skipped.clone();
+
+        let consumer = ConsumerOptions::new()
+            .skip_failed_messages_when(move |error| {
+                recorded.lock().unwrap().push(error.message());
+                error.message().contains(skip_when)
+            })
+            .apply(kafka::consumer(["orders"]))
+            .with_handler(failing_handler(&Calls::default()))
+            .build()
+            .unwrap();
+
+        async move {
+            let _fake = fake;
+            consumer.consume().await
+        }
+    };
+
+    assert!(consume("invalid").await.is_ok());
+    assert!(consume("timeout").await.is_err());
+    assert_eq!(
+        *skipped.lock().unwrap(),
+        ["The order is invalid", "The order is invalid"]
+    );
+}
+
+#[tokio::test]
+async fn configure_replaces_the_skipping_of_the_consumer_options() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+
+    let consumed = ConsumerOptions::new()
+        .skip_failed_messages_when(|_| false)
+        .configure(|builder| builder.skip_failed_messages())
+        .apply(kafka::consumer(["orders"]))
+        .with_handler(failing_handler(&Calls::default()))
+        .build()
+        .unwrap()
+        .consume()
+        .await;
+
+    assert!(consumed.is_ok(), "{consumed:?}");
 }
 
 #[test]
@@ -530,7 +816,7 @@ async fn a_failed_message_stops_the_consumer_by_default() {
     let calls = Calls::default();
 
     let error = kafka::consumer(["orders"])
-        .using_handler(Failing(calls.clone()))
+        .with_handler(Failing(calls.clone()))
         .build()
         .unwrap()
         .consume()
@@ -557,7 +843,7 @@ async fn failures_are_logged_once_with_the_message_as_context_outside_an_applica
     let (consumed, logs) = logs::Logs::record(
         kafka::consumer(["orders"])
             .with_name("orders-consumer")
-            .using_handler(Failing(calls.clone()))
+            .with_handler(Failing(calls.clone()))
             .retry_failed_messages(2, std::time::Duration::ZERO)
             .skip_failed_messages()
             .build()
@@ -595,7 +881,7 @@ async fn failed_messages_are_skipped_when_asked() {
     let calls = Calls::default();
 
     kafka::consumer(["orders"])
-        .using_handler(Failing(calls.clone()))
+        .with_handler(Failing(calls.clone()))
         .skip_failed_messages()
         .build()
         .unwrap()
@@ -806,6 +1092,73 @@ async fn transactions_can_not_be_nested() {
         .await
         .unwrap();
     assert_eq!(done, "done");
+}
+
+#[tokio::test]
+async fn the_factory_runs_transactions_on_the_default_connection() {
+    let fake = kafka::fake();
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "payments",
+        ConnectionConfig::new("localhost:9092").with_producer_option("transactional.id", "app"),
+    );
+    config.default = "payments".into();
+    let factory = Factory::new(config);
+
+    let name = factory
+        .transaction(1, async |connection| {
+            connection
+                .publish("ledger")
+                .with_body(json!({"amount": 10}))
+                .send()
+                .await?;
+
+            Ok::<_, Error>(connection.name().to_owned())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(name, "payments");
+    fake.assert_published_on_times("ledger", 1);
+
+    // Failing callbacks abort the transaction and return their error.
+    let error = factory
+        .transaction(1, async |_connection| {
+            Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "rolled back");
+}
+
+#[tokio::test]
+async fn the_factory_requires_a_transactional_default_connection() {
+    let _fake = kafka::fake();
+
+    let error = Factory::new(KafkaConfig::default())
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Transactions require a [transactional.id] in the producer options of the [default] Kafka connection."
+    );
+}
+
+#[tokio::test]
+async fn faked_connections_have_no_lag() {
+    let _fake = kafka::fake();
+    // No broker listens on the port, so measuring the lag would fail if it connected to Kafka.
+    let mut config = KafkaConfig::default();
+    config.add_connection("default", ConnectionConfig::new("127.0.0.1:1"));
+    let factory = Factory::new(config);
+
+    let lag = factory
+        .lag("orders", ["orders"], std::time::Duration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(lag.is_empty());
 }
 
 #[tokio::test]

@@ -73,7 +73,7 @@ impl StoreOrder {
 }
 ```
 
-When building a consumer yourself, use the `with_middleware` method for closures, and the `using_middleware` method for `Middleware` types, once for each middleware:
+When building a consumer yourself, use the `with_middleware` method, which takes a closure or a `Middleware` type, once for each middleware:
 
 ```rust
 use laravel_kafka::{self as kafka, ConsumerMessage, HandlerResult, Middleware, Next, async_trait};
@@ -90,7 +90,7 @@ impl Middleware for LogMessages {
 }
 
 let consumer = kafka::consumer(["orders"])
-    .using_middleware(LogMessages)
+    .with_middleware(LogMessages)
     .with_middleware(|message: ConsumerMessage, next: Next| async move {
         next.run(message.with_header("x-received-by", "orders-service")).await
     });
@@ -100,7 +100,7 @@ Middlewares run in the order they are registered, so the first one wraps all the
 
 ### Global middlewares
 
-To run middlewares for every consumer, register them with the `consumer_middleware` method of the `KafkaServiceProvider`, in your `src/app.rs` file:
+To run middlewares for every consumer, register them with the `consumer_middleware` method of the `KafkaServiceProvider`, in your `src/app.rs` file. Like `with_middleware`, it takes a closure or a `Middleware` type:
 
 ```rust
 use laravel::Application;

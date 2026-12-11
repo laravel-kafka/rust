@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use crate::consumer::{Consumer, ConsumerRegistry, StopReason};
 use crate::error::Error;
 use crate::events::{
-    ConsumerStopped, MessageConsumed, MessageSentToDlq, MessageSkipped, RetryingMessage, StartedConsumingMessage,
+    ConsumerStopped, ConsumingMessage, MessageConsumed, MessageSentToDlq, MessageSkipped, RetryingMessage,
 };
 use crate::factory::Factory;
 use crate::message::ConsumerMessage;
@@ -40,11 +40,11 @@ pub struct Consume {
     pub consumer: String,
 
     /// Stop after handling the given number of messages
-    #[arg(long)]
+    #[arg(long, value_parser = at_least_one, allow_hyphen_values = true)]
     pub max_messages: Option<u64>,
 
     /// Stop after the given number of seconds
-    #[arg(long)]
+    #[arg(long, value_parser = at_least_one, allow_hyphen_values = true)]
     pub max_time: Option<u64>,
 
     /// Stop once there are no messages left in the assigned partitions
@@ -67,10 +67,10 @@ impl Consume {
 
         let consumer = consumer
             .to_builder(&factory)
-            .when(self.max_messages.is_some_and(|max| max > 0), |builder| {
+            .when(self.max_messages.is_some(), |builder| {
                 builder.stop_after_messages(self.max_messages.unwrap_or_default())
             })
-            .when(self.max_time.is_some_and(|max| max > 0), |builder| {
+            .when(self.max_time.is_some(), |builder| {
                 builder.stop_after_seconds(self.max_time.unwrap_or_default())
             })
             .when(self.stop_when_empty, |builder| builder.stop_when_empty())
@@ -120,6 +120,17 @@ impl Consume {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Parse a message or time limit, which must be a whole number of at least 1. Negative numbers
+/// reach it too, as the options allow values starting with a hyphen, so they are rejected with
+/// the same error instead of being taken for another option.
+fn at_least_one(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|limit| *limit >= 1)
+        .ok_or_else(|| "must be a whole number of at least 1".to_owned())
 }
 
 /// Say what the command consumes, like `queue:work` says which queues it works.
@@ -264,7 +275,7 @@ impl Drop for ConsumeOutput {
 /// Register the listeners writing the lines of `kafka:consume`.
 pub(crate) fn listen(events: &mut Dispatcher) {
     events
-        .listen(started_consuming)
+        .listen(consuming)
         .listen(consumed)
         .listen(retrying)
         .listen(sent_to_dlq)
@@ -284,7 +295,7 @@ fn finished(consumer: &Consumer, message: &ConsumerMessage, outcome: Outcome) {
     });
 }
 
-async fn started_consuming(event: Event<StartedConsumingMessage>) {
+async fn consuming(event: Event<ConsumingMessage>) {
     send(&event.consumer, || Line::Started {
         message: name(&event.message),
         at: Instant::now(),

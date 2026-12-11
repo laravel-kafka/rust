@@ -48,7 +48,7 @@
 //!     }
 //! }
 //!
-//! #[consumer(topics = ["orders"], group = "orders", dlq)]
+//! #[consumer(topics = ["orders"], group = "orders", dlq = "orders-dlq")]
 //! pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
 //!     orders.store(message.body()).await
 //! }
@@ -97,8 +97,8 @@ pub use consumer::{
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};
 pub use facade::{
-    config, configure, connection, consumer, consumer_for, create_consumer, default_connection, factory, flush,
-    publish, publish_sync, swap,
+    config, configure, connection, consumer, consumer_for, create_consumer, default_connection, factory, flush, lag,
+    publish, publish_sync, swap, transaction,
 };
 pub use factory::Factory;
 pub use message::{ConsumerMessage, Headers, Message, Offset, TopicPartition};
@@ -127,7 +127,7 @@ pub use testing::{KafkaFake, fake};
 ///     }
 /// }
 ///
-/// #[consumer(topics = ["orders"], group = "orders", dlq, retries = 3, backoff = [1.seconds(), 5.seconds()])]
+/// #[consumer(topics = ["orders"], group = "orders", dlq = "orders-dlq", tries = 4, backoff = [1.seconds(), 5.seconds()])]
 /// pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
 ///     orders.store(message.body()).await
 /// }
@@ -143,17 +143,19 @@ pub use testing::{KafkaFake, fake};
 /// | `topics = ["orders"]` | The topics to subscribe to |
 /// | `connection = "analytics"` | The connection to consume from. Defaults to the default connection |
 /// | `group = "orders"` | The consumer group. Defaults to the group of the connection |
-/// | `retries = 3` | Retry a failed message three times before it fails |
+/// | `tries = 4` | Handle a failing message up to four times, the first attempt included, before it fails. Defaults to 1 and must be at least 1 |
 /// | `backoff = 1.seconds()`, `backoff = [1.seconds(), 5.seconds()]` | Wait before each retry, the last duration repeating |
-/// | `dlq`, `dlq = "orders-dlq"` | Send failed messages to the dead letter queue, by default the first topic followed by `-dlq` |
-/// | `skip_failed_messages` | Skip failed messages without a dead letter queue, instead of stopping |
+/// | `dlq = "orders-dlq"` | Send failed messages to the given dead letter queue topic |
+/// | `skip_failed_messages` | Skip failed messages without a dead letter queue, instead of stopping. Consumer functions only |
 /// | `queued`, `queue = "kafka"`, `queue_connection = "redis"` | Handle each message on the application's queue |
 ///
 /// For more than that, put it on the `impl` block of a unit struct. The functions take no
 /// `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a
-/// message is handled as failed, once its retries are used, before it is sent to the dead letter
-/// queue, skipped, or stops the consumer, and `configure` receives the consumer builder for
-/// everything the options don't cover, such as middlewares, manual commits or callbacks. `failed`
+/// message is handled as failed, once its tries are used, before it is sent to the dead letter
+/// queue, skipped, or stops the consumer, `should_skip_failed_message` decides whether a failed
+/// message is skipped when there is no dead letter queue, and `configure` receives the consumer
+/// builder for everything the options don't cover, such as middlewares, manual commits or
+/// callbacks, or a dead letter queue named after the first topic with `with_dlq()`. `failed`
 /// can't change what happens to the message, and an error it returns is reported.
 ///
 /// ```no_run
@@ -161,7 +163,7 @@ pub use testing::{KafkaFake, fake};
 ///
 /// pub struct StoreOrder;
 ///
-/// #[consumer(topics = ["orders"], dlq)]
+/// #[consumer(topics = ["orders"], tries = 3)]
 /// impl StoreOrder {
 ///     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
 ///         Ok(())
@@ -171,13 +173,73 @@ pub use testing::{KafkaFake, fake};
 ///         tracing::warn!(offset = message.offset(), %error, "Couldn't store the order");
 ///     }
 ///
+///     fn should_skip_failed_message(error: &HandlerError) -> bool {
+///         error.code() == 422
+///     }
+///
 ///     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
-///         builder.with_manual_commit().with_option("fetch.min.bytes", 1024)
+///         builder.with_auto_commit(false).with_option("fetch.min.bytes", 1024)
 ///     }
 /// }
 /// # fn main() {}
 /// ```
 pub use laravel_kafka_macros::consumer;
+
+/// The options `#[consumer]` rejects, checked by compiling them.
+///
+/// ```compile_fail
+/// use laravel_kafka::{ConsumerMessage, consumer};
+///
+/// #[consumer(topics = ["orders"], tries = 0)]
+/// pub async fn store_order(message: ConsumerMessage) {}
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail
+/// use laravel_kafka::{ConsumerMessage, consumer};
+///
+/// #[consumer(topics = ["orders"], retries = 3)]
+/// pub async fn store_order(message: ConsumerMessage) {}
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail
+/// use laravel_kafka::{ConsumerMessage, consumer};
+///
+/// #[consumer(topics = ["orders"], dlq)]
+/// pub async fn store_order(message: ConsumerMessage) {}
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail
+/// use laravel_kafka::{ConsumerMessage, consumer};
+///
+/// pub struct StoreOrder;
+///
+/// #[consumer(topics = ["orders"], skip_failed_messages)]
+/// impl StoreOrder {
+///     async fn handle(message: ConsumerMessage) {}
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail
+/// use laravel_kafka::{ConsumerMessage, HandlerError, consumer};
+///
+/// pub struct StoreOrder;
+///
+/// #[consumer(topics = ["orders"])]
+/// impl StoreOrder {
+///     async fn handle(message: ConsumerMessage) {}
+///
+///     fn should_skip_failed_message(error: HandlerError) -> bool {
+///         true
+///     }
+/// }
+/// # fn main() {}
+/// ```
+#[cfg(doctest)]
+pub struct ConsumerCompileErrors;
 
 #[doc(hidden)]
 pub mod __private {

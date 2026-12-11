@@ -8,7 +8,7 @@ A consumer handles one message at a time, so a slow handler holds up every later
 ```rust
 use laravel_kafka::{ConsumerMessage, consumer};
 
-#[consumer(topics = ["orders"], queued, queue = "kafka", retries = 3, backoff = 30.seconds())]
+#[consumer(topics = ["orders"], queued, queue = "kafka", tries = 3, backoff = 30.seconds())]
 pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
     // Email the receipt...
 
@@ -31,20 +31,20 @@ The `queue` option chooses the queue of the jobs, and `queue_connection` their q
 
 ## How queued messages are handled
 
-For each message, the consumer pushes a `laravel_kafka::queue::HandleMessage` job, which holds the name of the consumer and the message. The message counts as handled once the job is on the queue, so its offset is committed. When the job can't be pushed, the message fails in the consumer: pushing it is retried with the consumer `retries` and `backoff`, then the message goes to the dead letter queue when the consumer has one, is skipped with `skip_failed_messages`, or stops the consumer.
+For each message, the consumer pushes a `laravel_kafka::queue::HandleMessage` job, which holds the name of the consumer and the message. The message counts as handled once the job is on the queue, so its offset is committed. When the job can't be pushed, the message fails in the consumer: pushing it is retried with the consumer `tries` and `backoff`, then the message goes to the dead letter queue when the consumer has one, is skipped with the `skip_failed_messages` option or the `should_skip_failed_message` function of a consumer struct, or stops the consumer.
 
 A queue worker then runs the job. It looks the consumer up by name, so the worker must run the same application, and calls its handler. The handler takes the same arguments as any consumer, services and configuration sections included, but the `Consumer` it receives is detached, as the handler no longer runs inside the consumer: committing, pausing and stopping do nothing.
 
 Like a consumer, the job waits until the messages the handler publishes are delivered, and the handler fails when Kafka does not deliver one of them, or when they are still waiting to be delivered after the flush timeout of their connection. See [messages published by the handler](handling-failed-messages.md#messages-published-by-the-handler).
 
-When the handler fails, the job is released back onto the queue, and runs again after the consumer `backoff`, up to `retries` times. A list of backoffs gives each retry its own delay, as it does for consumers, and each retry is logged as a warning. Once the retries run out, the job calls the `failed` function of the [consumer struct](class-structure.md#consumer-structs), then fails, and is stored with the failed jobs of the queue. The `failed` function can't change what happens to the job, and an error it returns is reported. Messages that fail in the worker are never sent to the dead letter queue.
+When the handler fails, the job is released back onto the queue, and runs again after the consumer `backoff`, until it has run `tries` times, the first attempt included, like the tries of any job. The attempt number of the job is the one `message.attempts()` would count in a consumer, so the last attempt is attempt `tries`. A list of backoffs gives each retry its own delay, as it does for consumers, and each retry is logged as a warning. Once the tries run out, the job calls the `failed` function of the [consumer struct](class-structure.md#consumer-structs), then fails, and is stored with the failed jobs of the queue. The `failed` function can't change what happens to the job, and an error it returns is reported. Messages that fail in the worker are never sent to the dead letter queue, and `should_skip_failed_message` is not asked about them.
 
 ```rust
 use laravel_kafka::{ConsumerMessage, HandlerError, consumer};
 
 pub struct SendReceipt;
 
-#[consumer(topics = ["orders"], queued, queue = "kafka", retries = 3, backoff = [1.minutes(), 5.minutes()])]
+#[consumer(topics = ["orders"], queued, queue = "kafka", tries = 3, backoff = [1.minutes(), 5.minutes()])]
 impl SendReceipt {
     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
         // Email the receipt...

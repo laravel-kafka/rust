@@ -72,9 +72,10 @@ pub struct MessagePublished {
 /// Dispatched when flushing the producer of a connection failed, because queued messages
 /// could not be delivered in time.
 #[derive(Clone, Debug, laravel::event::Event)]
-pub struct CouldNotPublishMessage {
+pub struct PublishingFailed {
     pub error_code: Option<i32>,
-    pub message: String,
+    /// The message of the error publishing failed with.
+    pub error: String,
     /// The name of the connection that could not publish.
     pub connection: String,
 }
@@ -129,7 +130,7 @@ pub struct ConsumerStopped {
 /// Dispatched when a message was received, before it is deserialized and handled. The message
 /// has its raw body.
 #[derive(Clone, Debug, laravel::event::Event)]
-pub struct StartedConsumingMessage {
+pub struct ConsumingMessage {
     pub message: ConsumerMessage,
     pub consumer: Consumer,
 }
@@ -247,7 +248,8 @@ pub struct StatisticsReported {
 #[derive(Clone, Debug, laravel::event::Event)]
 pub struct KafkaErrorOccurred {
     pub error_code: Option<i32>,
-    pub reason: String,
+    /// The description of the error, as librdkafka reports it.
+    pub error: String,
     pub connection: String,
     /// The consumer that reported the error, or `None` when the producer of the connection
     /// reported it.
@@ -256,20 +258,17 @@ pub struct KafkaErrorOccurred {
 
 event!(PublishingMessage, "Junges\\Kafka\\Events\\PublishingMessage");
 event!(MessagePublished, "Junges\\Kafka\\Events\\MessagePublished");
-event!(CouldNotPublishMessage, "Junges\\Kafka\\Events\\CouldNotPublishMessage");
+event!(PublishingFailed, "Junges\\Kafka\\Events\\PublishingFailed");
 event!(MessageDelivered, "Junges\\Kafka\\Events\\MessageDelivered");
 event!(MessageDeliveryFailed, "Junges\\Kafka\\Events\\MessageDeliveryFailed");
 event!(ConsumerStarting, "Junges\\Kafka\\Events\\ConsumerStarting");
 event!(ConsumerStopped, "Junges\\Kafka\\Events\\ConsumerStopped");
-event!(
-    StartedConsumingMessage,
-    "Junges\\Kafka\\Events\\StartedConsumingMessage"
-);
+event!(ConsumingMessage, "Junges\\Kafka\\Events\\ConsumingMessage");
 event!(MessageConsumed, "Junges\\Kafka\\Events\\MessageConsumed");
 event!(RetryingMessage, "Junges\\Kafka\\Events\\RetryingMessage");
 event!(MessageFailed, "Junges\\Kafka\\Events\\MessageFailed");
 event!(MessageSkipped, "Junges\\Kafka\\Events\\MessageSkipped");
-event!(MessageSentToDlq, "Junges\\Kafka\\Events\\MessageSentToDLQ");
+event!(MessageSentToDlq, "Junges\\Kafka\\Events\\MessageSentToDlq");
 event!(PartitionsAssigned, "Junges\\Kafka\\Events\\PartitionsAssigned");
 event!(PartitionsRevoked, "Junges\\Kafka\\Events\\PartitionsRevoked");
 event!(OffsetsCommitted, "Junges\\Kafka\\Events\\OffsetsCommitted");

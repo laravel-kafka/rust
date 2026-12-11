@@ -120,13 +120,13 @@ impl<'a> Retryable<'a> {
 /// Counts consumed messages.
 #[derive(Debug)]
 pub struct MessageCounter {
-    max_messages: i64,
+    max_messages: Option<u64>,
     count: AtomicU64,
 }
 
 impl MessageCounter {
-    /// A counter without a limit when `max_messages` is negative.
-    pub fn new(max_messages: i64) -> Self {
+    /// A counter reaching its limit after `max_messages` messages, or never when it is `None`.
+    pub fn new(max_messages: Option<u64>) -> Self {
         Self {
             max_messages,
             count: AtomicU64::new(0),
@@ -137,12 +137,17 @@ impl MessageCounter {
         self.count.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Count from zero again, when the consumer starts consuming.
+    pub fn reset(&self) {
+        self.count.store(0, Ordering::SeqCst);
+    }
+
     pub fn messages_counted(&self) -> u64 {
         self.count.load(Ordering::SeqCst)
     }
 
     pub fn max_messages_limit_reached(&self) -> bool {
-        self.max_messages >= 0 && self.messages_counted() as i64 == self.max_messages
+        self.max_messages.is_some_and(|max| self.messages_counted() >= max)
     }
 }
 
@@ -374,15 +379,31 @@ mod tests {
     }
 
     #[test]
-    fn the_message_counter_detects_the_limit() {
-        let counter = MessageCounter::new(2);
+    fn the_message_counter_limit_stays_reached_once_more_messages_are_counted() {
+        let counter = MessageCounter::new(Some(2));
         counter.add();
         assert!(!counter.max_messages_limit_reached());
         counter.add();
         assert!(counter.max_messages_limit_reached());
+        counter.add();
+        assert!(counter.max_messages_limit_reached());
+    }
 
-        let unlimited = MessageCounter::new(-1);
+    #[test]
+    fn the_message_counter_has_no_limit_without_a_maximum() {
+        let unlimited = MessageCounter::new(None);
+        assert!(!unlimited.max_messages_limit_reached());
         unlimited.add();
         assert!(!unlimited.max_messages_limit_reached());
+    }
+
+    #[test]
+    fn the_message_counter_can_be_reset() {
+        let counter = MessageCounter::new(Some(1));
+        counter.add();
+        counter.reset();
+
+        assert_eq!(counter.messages_counted(), 0);
+        assert!(!counter.max_messages_limit_reached());
     }
 }

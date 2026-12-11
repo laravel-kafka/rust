@@ -7,7 +7,7 @@
 //! ```no_run
 //! use laravel_kafka::{ConsumerMessage, consumer};
 //!
-//! #[consumer(topics = ["orders"], queued, queue = "kafka", retries = 3)]
+//! #[consumer(topics = ["orders"], queued, queue = "kafka", tries = 3)]
 //! pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
 //!     // Email the receipt...
 //!     Ok(())
@@ -15,9 +15,9 @@
 //! # fn main() {}
 //! ```
 //!
-//! The job retries a failed message as many times as the consumer's `retries`, waiting its
-//! `backoff` between attempts. Once the retries run out, it runs the consumer's `failed` hook,
-//! and fails for good. Queued messages never reach the dead letter queue: failed jobs are
+//! The job tries each message as many times as the consumer's `tries`, the first attempt
+//! included, waiting its `backoff` between attempts. Once the tries run out, it runs the
+//! consumer's `failed` hook, and fails for good. Queued messages never reach the dead letter queue: failed jobs are
 //! stored with the queue's failed jobs instead.
 
 use std::sync::Arc;
@@ -40,8 +40,8 @@ pub struct HandleMessage {
     pub message: ConsumerMessage,
 }
 
-// The job controls its own retries from the consumer's options, so it allows more tries than
-// any consumer retries.
+// The job controls its own retries from the consumer's tries, so it allows more tries than any
+// consumer is expected to declare. Its attempt number counts from 1, like the consumer's tries.
 #[job(name = "laravel_kafka::handle_message", tries = 10000)]
 impl HandleMessage {
     async fn handle(self, attempt: &Attempt, consumers: Inject<ConsumerRegistry>) -> laravel::Result<()> {
@@ -60,7 +60,7 @@ impl HandleMessage {
 
         let options = consumer.options();
 
-        if attempt.number() <= options.retries {
+        if attempt.number() < options.tries {
             tracing::warn!(target: "laravel_kafka", consumer = self.consumer, %error, "Retrying a queued Kafka message");
             attempt.release(options.backoff.before_retry(attempt.number()));
             return Ok(());

@@ -65,7 +65,7 @@ use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, TopicPartition};
 
 let consumer = kafka::consumer(["my-topic"])
     .with_group_id("my-group")
-    .with_manual_commit()
+    .with_auto_commit(false)
     .on_partitions_revoked(|partitions: &[TopicPartition], consumer: &Consumer| {
         if let Some(kafka) = consumer.kafka_consumer()
             && let Err(error) = kafka.commit_consumer_state(CommitMode::Sync)

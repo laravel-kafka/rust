@@ -25,4 +25,4 @@ let consumer = kafka::create_consumer()
 
 This pattern will match any topics that starts with `myPfx_`. A consumer declared with `#[consumer]` takes the pattern in its `topics` option, as in `#[consumer(topics = ["^myPfx_.*"])]`.
 
-The `with_dlq` method and the `dlq` option name the dead letter queue after the first subscribed topic, which would be the pattern itself. Give the dead letter queue a name of your own instead, with `with_dlq_topic` or `dlq = "my-prefix-dlq"`.
+The `with_dlq` method names the dead letter queue after the first subscribed topic, which would be the pattern itself. Give the dead letter queue a name of your own instead, with `with_dlq_topic` or `dlq = "my-prefix-dlq"`.

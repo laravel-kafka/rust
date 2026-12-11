@@ -37,14 +37,14 @@ impl MessageSerializer for EnvelopeSerializer {
 }
 ```
 
-A `payload` of `None` publishes a message without a payload (a tombstone), and a `key` of `None` publishes it without a key. Then tell the producer to use it with the `using_serializer` method:
+A `payload` of `None` publishes a message without a payload (a tombstone), and a `key` of `None` publishes it without a key. Then tell the producer to use it with the `with_serializer` method:
 
 ```rust
 use laravel_kafka as kafka;
 use laravel_kafka::serializers::RawSerializer;
 
 kafka::publish("topic")
-    .using_serializer(RawSerializer)
+    .with_serializer(RawSerializer)
     .with_body("a plain text payload")
     .send()
     .await?;
@@ -77,7 +77,7 @@ registry.add_key_schema_mapping_for_topic("test-topic", KafkaAvroSchema::new("ke
 
 let serializer = AvroSerializer::new(Arc::new(registry));
 
-kafka::publish("test-topic").using_serializer(serializer);
+kafka::publish("test-topic").with_serializer(serializer);
 ```
 
 Bodies of topics without a body schema are encoded as JSON, and keys of topics without a key schema are sent as they are. If the registry needs credentials, use `CachedSchemaRegistry::new(url).with_basic_auth(username, password)`.

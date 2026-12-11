@@ -54,7 +54,7 @@ Only the topic name and the body of the messages are usually relevant. `Consumer
 
 Handlers that take services with `Inject<T>` or config sections with `Section<T>` need an application, so test them in a test that takes an `Application`, see [testing consumer classes](#testing-consumer-classes). Outside an application, such a handler fails the message with an error saying it must run inside a Laravel application.
 
-The fake consumer handles the messages in order, runs the `before_consuming` and `after_consuming` callbacks, and respects `stop_after_messages` and `stop_consuming`. Once the messages run out, it stops as if its partitions were empty, runs the `on_stop_consuming` callback, and `consume` returns. The consumer [events](../advanced-usage/events.md), such as `ConsumerStarting`, `StartedConsumingMessage`, `MessageConsumed`, `MessageFailed` and `ConsumerStopped`, are dispatched for fake messages too. Commits and the rebalance callbacks only apply to consumers connected to Kafka.
+The fake consumer handles the messages in order, runs the `before_consuming` and `after_consuming` callbacks, and respects `stop_after_messages` and `stop_consuming`. Once the messages run out, it stops as if its partitions were empty, runs the `on_stop_consuming` callback, and `consume` returns. The consumer [events](../advanced-usage/events.md), such as `ConsumerStarting`, `ConsumingMessage`, `MessageConsumed`, `MessageFailed` and `ConsumerStopped`, are dispatched for fake messages too. Commits and the rebalance callbacks only apply to consumers connected to Kafka.
 
 ### Failed messages
 
@@ -174,4 +174,4 @@ async fn the_job_sends_the_receipt(app: Application) {
 }
 ```
 
-The job retries a failing message as many times as the `retries` of the consumer, so `app.job(..).attempt(n)` together with `assert_released_after` and `assert_failed` test the retries too.
+The job tries a failing message as many times as the `tries` of the consumer, so `app.job(..).attempt(n)` together with `assert_released_after` and `assert_failed` test the retries too.

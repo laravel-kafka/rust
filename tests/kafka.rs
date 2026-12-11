@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use laravel_kafka::error::MessageNotDelivered;
 use laravel_kafka::events::{
-    ConsumerStopped, CouldNotPublishMessage, MessageConsumed, MessageDelivered, MessageDeliveryFailed,
-    MessagePublished, MessageSentToDlq, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, PublishingMessage,
-    StartedConsumingMessage,
+    ConsumerStopped, ConsumingMessage, MessageConsumed, MessageDelivered, MessageDeliveryFailed, MessagePublished,
+    MessageSentToDlq, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, PublishingFailed, PublishingMessage,
 };
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
@@ -239,6 +238,36 @@ async fn the_consumer_stops_after_the_max_messages_limit() {
 
     assert_eq!(ids(&received), vec![0, 1, 2]);
     assert_eq!(consumer.consumed_messages_count(), 3);
+}
+
+#[tokio::test]
+async fn the_consumer_counts_the_message_limit_again_on_each_call_to_consume() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let received = recorder();
+    let handled = received.clone();
+
+    let consumer = cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+    consumer.consume().await.unwrap();
+
+    assert_eq!(ids(&received), vec![0, 1]);
+    assert_eq!(consumer.consumed_messages_count(), 1);
 }
 
 #[tokio::test]
@@ -634,7 +663,7 @@ async fn messages_can_be_committed_manually() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .with_manual_commit()
+        .with_auto_commit(false)
         .stop_after_messages(2)
         .stop_after_seconds(20)
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
@@ -651,7 +680,7 @@ async fn messages_can_be_committed_manually() {
 
     cluster
         .consumer([topic.as_str()])
-        .with_manual_commit()
+        .with_auto_commit(false)
         .with_option("enable.partition.eof", true)
         .stop_when_empty()
         .stop_after_seconds(20)
@@ -788,7 +817,7 @@ async fn events_are_dispatched_to_the_application() {
             .assert_dispatched_where::<MessagePublished>(|event| {
                 event.message.header("laravel-kafka::message-id").is_some()
             })
-            .assert_dispatched_times::<StartedConsumingMessage>(1)
+            .assert_dispatched_times::<ConsumingMessage>(1)
             .assert_dispatched_where::<MessageConsumed>(|event| event.message.body() == &json!({"id": 0}));
     })
     .await;
@@ -878,7 +907,7 @@ async fn flush_reports_each_message_kafka_does_not_deliver_once() {
                     && event.headers.get("x-source").map(String::as_str) == Some("checkout")
                     && event.message_identifier == failure.message_id
             })
-            .assert_not_dispatched::<CouldNotPublishMessage>();
+            .assert_not_dispatched::<PublishingFailed>();
 
         // Each failure is reported once.
         cluster.factory.flush().await.unwrap();
@@ -912,6 +941,8 @@ async fn a_connection_that_fails_to_flush_does_not_keep_the_others_from_being_fl
     let (app, reports) = reporting_application();
 
     app.scope(async || {
+        let events = laravel::event::fake();
+
         // The unreachable connection is flushed first, and times out.
         cluster
             .factory
@@ -937,6 +968,12 @@ async fn a_connection_that_fails_to_flush_does_not_keep_the_others_from_being_fl
         let undelivered = reports.undelivered();
         assert_eq!(undelivered.len(), 1);
         assert_eq!(undelivered[0].connection, "billing");
+
+        events.assert_dispatched_where::<PublishingFailed>(|event| {
+            event.connection == "unreachable"
+                && event.error_code == Some(RDKafkaErrorCode::OperationTimedOut as i32)
+                && event.error == error.to_string()
+        });
     })
     .await;
 }
@@ -1311,7 +1348,7 @@ async fn the_lag_of_a_consumer_group_is_measured() {
         .with_group_id(group.clone())
         .stop_after_messages(4)
         .stop_after_seconds(20)
-        .with_manual_commit()
+        .with_auto_commit(false)
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
             if message.body()["id"] == 0 {
                 consumer.commit(&message).await?;
@@ -1341,6 +1378,55 @@ async fn the_lag_of_a_consumer_group_is_measured() {
 }
 
 #[tokio::test]
+async fn the_factory_measures_the_lag_on_the_default_connection() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(2);
+    cluster.publish(&topic, 3).await;
+
+    let lag = cluster
+        .factory
+        .lag("not-consuming", [topic.as_str()], Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert_eq!(lag.len(), 2);
+    assert_eq!(lag.iter().map(|partition| partition.high_watermark).sum::<i64>(), 3);
+    assert!(
+        lag.iter()
+            .all(|partition| partition.topic == topic && partition.lag.is_none())
+    );
+}
+
+#[tokio::test]
+async fn the_factory_runs_transactions_on_the_default_connection() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let mut config = cluster.factory.config().clone();
+    config.default = "transactional".into();
+    let factory = Factory::new(config);
+
+    let committed = factory
+        .transaction(3, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+            connection.publish(&topic).with_body(json!({"id": 1})).send().await?;
+
+            Ok::<_, Error>(connection.name().to_owned())
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, "transactional");
+
+    let lag = factory
+        .lag("not-consuming", [topic.as_str()], Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // The two messages, and the commit marker of the transaction on a real cluster, which the mock
+    // cluster does not write.
+    assert!(lag[0].high_watermark >= 2, "{lag:?}");
+}
+
+#[tokio::test]
 async fn messages_purged_by_an_aborted_transaction_do_not_fail_the_next_flush() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
@@ -1362,7 +1448,7 @@ async fn messages_purged_by_an_aborted_transaction_do_not_fail_the_next_flush() 
             .unwrap_err();
 
         connection.flush().await.unwrap();
-        events.assert_not_dispatched::<CouldNotPublishMessage>();
+        events.assert_not_dispatched::<PublishingFailed>();
     })
     .await;
 }
@@ -2272,7 +2358,7 @@ async fn committing_returns_the_delivery_failure_of_a_published_message() {
 
     let error = cluster
         .consumer([topic.as_str()])
-        .with_manual_commit()
+        .with_auto_commit(false)
         .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
             let factory = factory.clone();

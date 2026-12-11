@@ -105,7 +105,7 @@ impl PendingMessage {
     }
 
     /// Serialize this message with the given serializer instead of the serializer of the connection.
-    pub fn using_serializer(mut self, serializer: impl MessageSerializer) -> Self {
+    pub fn with_serializer(mut self, serializer: impl MessageSerializer) -> Self {
         self.serializer = Some(Arc::new(serializer));
         self
     }

@@ -31,9 +31,9 @@ use crate::connection::Connection;
 use crate::context::{ConfigCallbacks, ConsumerEvents, KafkaContext};
 use crate::error::{Error, HandlerError, Result};
 use crate::events::{
-    ConsumerStarting, ConsumerStopped, KafkaErrorOccurred, MessageConsumed, MessageFailed, MessageSentToDlq,
-    MessageSkipped, OffsetCommitFailed, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, RetryingMessage,
-    StartedConsumingMessage, StatisticsReported,
+    ConsumerStarting, ConsumerStopped, ConsumingMessage, KafkaErrorOccurred, MessageConsumed, MessageFailed,
+    MessageSentToDlq, MessageSkipped, OffsetCommitFailed, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked,
+    RetryingMessage, StatisticsReported,
 };
 use crate::factory::Services;
 use crate::message::{ConsumerMessage, Headers, Offset, TopicPartition, owned_headers};
@@ -252,7 +252,7 @@ impl Consumer {
                 handle_signals: false,
                 application: None,
                 backend: Backend::Detached,
-                counter: Arc::new(MessageCounter::new(-1)),
+                counter: Arc::new(MessageCounter::new(None)),
                 stop_requested: AtomicBool::new(false),
                 stop_reason: Mutex::new(None),
                 stop_notify: Notify::new(),
@@ -338,6 +338,7 @@ impl Consumer {
 
     async fn consume_with(&self, handle_signals: bool) -> Result<()> {
         self.cancel_stop_consume();
+        self.inner.counter.reset();
 
         crate::events::dispatch(ConsumerStarting { consumer: self.clone() }).await;
 
@@ -400,12 +401,12 @@ impl Consumer {
         *self.inner.stop_reason.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The number of messages consumed by this consumer.
+    /// The number of messages handled since [`Consumer::consume`] was last called.
     pub fn consumed_messages_count(&self) -> u64 {
         self.inner.counter.messages_counted()
     }
 
-    /// Commit offsets synchronously. Use with [`ConsumerBuilder::with_manual_commit`].
+    /// Commit offsets synchronously. Use with [`ConsumerBuilder::with_auto_commit`]`(false)`.
     ///
     /// Messages published while handling the message are delivered first. When Kafka does not
     /// deliver one of the messages the handler published, the commit returns an
@@ -567,7 +568,7 @@ impl Consumer {
             self.run_before_callbacks();
             self.inner.counter.add();
 
-            crate::events::dispatch(StartedConsumingMessage {
+            crate::events::dispatch(ConsumingMessage {
                 message: message.clone(),
                 consumer: self.clone(),
             })
@@ -596,8 +597,8 @@ impl Consumer {
         let services = self.services();
         let config = &self.inner.config;
         let stop_timer = match config.max_time {
-            0 => Timer::infinite(),
-            seconds => Timer::start(Duration::from_secs(seconds)),
+            None => Timer::infinite(),
+            Some(seconds) => Timer::start(Duration::from_secs(seconds)),
         };
 
         self.inner.last_restart.set(self.last_restart(&services).await);
@@ -834,7 +835,7 @@ impl Consumer {
         let message = ConsumerMessage::from_kafka(kafka_message, &services.config.message_id_key);
 
         // Listeners are told that a message was received, before it is deserialized and handled.
-        crate::events::dispatch(StartedConsumingMessage {
+        crate::events::dispatch(ConsumingMessage {
             message: message.clone(),
             consumer: self.clone(),
         })
@@ -1218,7 +1219,7 @@ impl ConsumerEvents for ConsumerSignals {
         if let Some(consumer) = self.consumer() {
             self.dispatch(KafkaErrorOccurred {
                 error_code: error.rdkafka_error_code().map(|code| code as i32),
-                reason: reason.to_owned(),
+                error: reason.to_owned(),
                 connection: consumer.connection_name().to_owned(),
                 consumer: Some(consumer),
             });

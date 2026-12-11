@@ -312,7 +312,7 @@ async fn avro_messages_round_trip_through_the_schema_registry() {
 
     factory
         .publish_sync(&topic)
-        .using_serializer(AvroSerializer::new(registry.clone()))
+        .with_serializer(AvroSerializer::new(registry.clone()))
         .with_body(json!({"id": 1, "customer": "Mateus"}))
         .send()
         .await
@@ -323,7 +323,7 @@ async fn avro_messages_round_trip_through_the_schema_registry() {
 
     factory
         .consumer([topic.as_str()])
-        .using_deserializer(AvroDeserializer::new(registry))
+        .with_deserializer(AvroDeserializer::new(registry))
         .with_option("enable.partition.eof", true)
         .stop_when_empty()
         .stop_after_seconds(60)

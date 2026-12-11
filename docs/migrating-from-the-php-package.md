@@ -57,14 +57,20 @@ The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransa
 | `Kafka::connection()` | `kafka::default_connection()` |
 | `Kafka::connection()->producer()` | `kafka::default_connection().producer()` |
 | `Kafka::connection('payments')->transaction($callback)` | `kafka::connection("payments").transaction(3, callback)` |
+| `Kafka::transaction($callback)` | `kafka::transaction(3, callback)`, on the default connection |
 | `$producer->hasFatalError()` | `producer.has_fatal_error()` |
 | `Kafka::connection()->lag('orders', ['orders'])` | `kafka::default_connection().lag("orders", ["orders"], timeout)`, see [consumer lag](advanced-usage/consumer-lag.md) |
+| `Kafka::lag('orders', ['orders'])` | `kafka::lag("orders", ["orders"], timeout)` |
 | `onDeliveryReport()`, `onError()`, `onLog()` and `onStatistics()` on a connection | `on_delivery_report`, `on_error`, `on_log` and `on_statistics` |
 | `withKey()`, `withBody()`, `withHeaders()`, `withHeader()` | `with_key`, `with_body`, `with_headers`, `with_header` |
-| `withMessage($message)`, `usingSerializer($serializer)` | `with_message(message)`, `using_serializer(serializer)` |
+| `withMessage($message)`, `withSerializer($serializer)` | `with_message(message)`, `with_serializer(serializer)` |
 | `new Message(...)` | `Message::new()` and its `with_*` methods |
 | `Kafka::consumer(['orders'])` | `kafka::consumer(["orders"])` |
 | `Kafka::connection('analytics')->consumer(['page-views'])` | `kafka::connection("analytics").consumer(["page-views"])` |
+| `withHandler($handler)` | `with_handler(handler)`, which takes a function, a closure or a `Handler` type |
+| `withMiddleware($middleware)` | `with_middleware(middleware)`, which takes a closure or a `Middleware` type. Call it once for each middleware instead of giving a list. |
+| `withDeserializer($deserializer)`, `withCommitterFactory($factory)` | `with_deserializer(deserializer)`, `with_committer_factory(factory)` |
+| `withAutoCommit(false)` | `with_auto_commit(false)` |
 | `Kafka::consumerFor(OrdersConsumer::class)` | `kafka::consumer_for("orders_consumer")?` |
 | `Kafka::consumerMiddleware(...)` | `KafkaServiceProvider::new().consumer_middleware(...)` |
 | `Kafka::configureConsumersUsing(...)` | `KafkaServiceProvider::new().configure_consumers_using(...)` |
@@ -95,7 +101,7 @@ Outside a Laravel application, the crate uses a global factory built with `Kafka
 
 `kafka::publish` queues the message on the producer of the connection, like `Kafka::publish()` does in v3, and `kafka::publish_sync` waits for its delivery. Queued messages are flushed after each queued job, before a consumer stores the offset of a message, and when you call `kafka::flush()`, like in the PHP package. Instead of flushing when each request terminates, the package flushes every second while the server, queue workers and consumers run, and once more when they shut down. A one off command that doesn't run the application's ticks must call `kafka::flush()` before it returns, or publish with `publish_sync`. See [producing messages](producing-messages/producing-messages.md).
 
-Like in v3, flushing reports each queued message Kafka did not deliver to the application's error handler, as a `laravel_kafka::error::MessageNotDelivered` error, the `MessageNotDelivered` exception of PHP. It is a type of its own rather than a variant of `Error`, so `errors.dont_report::<MessageNotDelivered>()` stops reporting only those, and its fields replace the context of the PHP exception. `publish_sync`, consumers and `commit` return it as `Error::MessageNotDelivered`, which takes the place of the `CouldNotPublishMessage` exception PHP throws for a delivery failure. `Error::CouldNotPublishMessage` remains for flushes that fail, such as one that times out. `kafka::flush()`, `Connection::flush` and `Producer::flush` all report the undelivered messages of the producers they flush, and only return the first flush that failed, while `Connection::flush()` of PHP leaves them for the next `Kafka::flush()`. As the producer reports them itself, the `pullFailedDeliveries()` method of the PHP producer contract has no equivalent.
+Like in v3, flushing reports each queued message Kafka did not deliver to the application's error handler, as a `laravel_kafka::error::MessageNotDelivered` error, the `MessageNotDelivered` exception of PHP. It is a type of its own rather than a variant of `Error`, so `errors.dont_report::<MessageNotDelivered>()` stops reporting only those, and its fields replace the context of the PHP exception. `publish_sync`, consumers and `commit` return it as `Error::MessageNotDelivered`, which takes the place of the `CouldNotPublishMessage` exception PHP throws for a delivery failure. `Error::CouldNotPublishMessage` remains for flushes that fail, such as one that times out. `kafka::flush()`, `Connection::flush` and `Producer::flush` all report the undelivered messages of the producers they flush, and only return the first flush that failed, while `Connection::flush()` of PHP leaves them for the next `Kafka::flush()`. As the producer reports them itself, the internal `pullFailedDeliveries()` method of the PHP producer has no equivalent.
 
 The `getMessage()` method of a pending message becomes `message()`, which consumes the pending message, so it can't be sent afterwards. To know the id of a message before publishing it, build a `Message` and give it to `with_message`, see [message ids](producing-messages/configuring-message-payload.md#message-ids).
 
@@ -109,10 +115,12 @@ A PHP consumer class extends `KafkaConsumer`, and its methods configure the cons
 | `topics()` | `topics = ["orders"]` |
 | `connection()` | `connection = "analytics"` |
 | `group()` | `group = "orders"` |
-| `retries()` | `retries = 3` |
+| `tries()` | `tries = 3`, which counts the first attempt too, defaults to `1` and must be at least `1` |
 | `backoff()` | `backoff = 1.seconds()`, or `backoff = [1.seconds(), 5.seconds()]` |
-| `dlq()` | `dlq`, or `dlq = "orders-dlq"` |
-| `skipFailedMessages()` | `skip_failed_messages` |
+| `dlq()` | `dlq = "orders-dlq"` |
+| `shouldSkipFailedMessage(Throwable $exception)` | `skip_failed_messages` on a function, or a `should_skip_failed_message` function on a consumer struct |
+
+The `backoff()` method of the PHP class returns seconds, while the `backoff` option takes durations, such as `1.seconds()` or `500.milliseconds()`, so it has no unit to convert, and a backoff below a second needs no `configure` function. The `dlq()` method returns the topic, and the option takes it the same way. To name the dead letter queue after the first topic followed by `-dlq`, call `with_dlq()` from the `configure` function of a consumer struct, as PHP consumer classes call `$builder->withDlq()` from `configure`. A function can't receive the error like `shouldSkipFailedMessage` does, so it takes the `skip_failed_messages` flag, which skips every failed message like returning `true`, and a consumer struct decides per error with its `should_skip_failed_message` function.
 
 The function takes the `ConsumerMessage`, followed by services as `Inject<T>`, config sections as `Section<T>` or the `Consumer`, in any order, and returns `()` or `laravel::Result<()>`. Where the PHP class receives its dependencies in its constructor, the function takes them as arguments:
 
@@ -130,7 +138,7 @@ impl Orders {
     }
 }
 
-#[consumer(topics = ["orders"], group = "orders", dlq, retries = 3, backoff = [1.seconds(), 5.seconds()])]
+#[consumer(topics = ["orders"], group = "orders", dlq = "orders-dlq", tries = 4, backoff = [1.seconds(), 5.seconds()])]
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(message.body()).await
 }
@@ -146,14 +154,16 @@ php artisan kafka:consume OrdersConsumer
 laravel kafka:consume store_order
 ```
 
-A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware` or `using_middleware`:
+As in v3, `--max-messages` and `--max-time` must be whole numbers of at least 1. An invalid value fails with an error naming the option and the value given, without reporting it to the error handler, as clap rejects it before the command runs, so the command exits with status `2` for invalid arguments instead of `1`. Likewise, `stop_after_messages` and `stop_after_seconds` reject 0. They take a `u64`, so negative numbers can't be given, and as builder methods return the builder, `build` returns the `Error::InvalidArgument` instead of the methods throwing an `InvalidArgumentException`. `ConsumerConfig::max_messages()` and `max_time()`, the `getMaxMessages()` and `getMaxTime()` of the PHP `Config`, return `None` when there is no limit. The limits and `consumed_messages_count()` are counted again on each call to `consume()`.
+
+A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, `should_skip_failed_message` receives the error of a failed message, like `shouldSkipFailedMessage`, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware`:
 
 ```rust
 use laravel_kafka::{ConsumerBuilder, ConsumerMessage, HandlerError, Next, consumer};
 
 pub struct StorePayment;
 
-#[consumer(topics = ["payments"], dlq)]
+#[consumer(topics = ["payments"], tries = 3)]
 impl StorePayment {
     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
         // Store the payment...
@@ -165,8 +175,13 @@ impl StorePayment {
         tracing::warn!(offset = message.offset(), %error, "Couldn't store the payment");
     }
 
+    fn should_skip_failed_message(error: &HandlerError) -> bool {
+        error.code() == 422
+    }
+
     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
         builder
+            .with_dlq()
             .with_option("max.poll.interval.ms", 600000)
             .with_middleware(|message: ConsumerMessage, next: Next| async move {
                 tracing::info!(offset = message.offset(), "Handling a payment");
@@ -181,12 +196,12 @@ There is no `make:kafka-consumer` command: declare the function, or the struct, 
 
 ### Queued consumers
 
-Queued consumers have no PHP equivalent. A consumer with the `queued` option pushes a `laravel_kafka::queue::HandleMessage` job to the application's queue for each message, and stores the offset of the message once the job is on the queue. Your queue workers (`laravel queue:work`) run the consumer, retrying a failing message as many times as its `retries`, waiting its `backoff` between attempts:
+Queued consumers have no PHP equivalent. A consumer with the `queued` option pushes a `laravel_kafka::queue::HandleMessage` job to the application's queue for each message, and stores the offset of the message once the job is on the queue. Your queue workers (`laravel queue:work`) run the consumer, trying a failing message as many times as its `tries`, the first attempt included, waiting its `backoff` between attempts:
 
 ```rust
 use laravel_kafka::{ConsumerMessage, consumer};
 
-#[consumer(topics = ["orders"], queued, queue_connection = "redis", queue = "kafka", retries = 3)]
+#[consumer(topics = ["orders"], queued, queue_connection = "redis", queue = "kafka", tries = 3)]
 pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
     // Send the receipt...
 
@@ -200,7 +215,7 @@ pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
 
 Like in v3, there is no consumer logger, so the `Logger` contract has no equivalent. A failed message, and an error returned by the `failed` function of its handler, are only reported through the application's error handler, once, as the error the handler returned, so `dont_report` still applies to it. PHP adds the failed message to the `kafka` key of the log context. Here, the error is reported in a `kafka` tracing span holding the consumer, connection, group, topic, partition, offset and attempts, without the payload, since the log context of Laravel for Rust belongs to the whole task rather than to one report. Retries dispatch the `RetryingMessage` event and are not logged. Outside an application, the error is logged once with [tracing](https://crates.io/crates/tracing), under the `laravel_kafka` target, with the same fields. Errors received from Kafka are returned by `consume()` as `Error::Consumer`, without being logged first. Unlike PHP, they don't carry the topic and partition, since the rdkafka crate drops them from consumer errors. Like in v3, a failed message stops the consumer unless it goes to a dead letter queue or the consumer skips failed messages, and `consume()` returns `Error::StoppedOnFailure`. PHP marks the `ConsumerException` it throws then as reported, so the exception handler skips it wherever it is caught. The error handler of Laravel for Rust only skips errors by type or status, with no way for one error to say it was reported, so `Error::StoppedOnFailure` has a `reported` field instead, which `kafka:consume` checks: it only reports the stop when the reporting rules of the application skipped the error of the message. The consumer knows whether that error was reported from a reporter the service provider registers, since the error handler only passes the errors it reports to its reporters. See [handling failed messages](consuming-messages/handling-failed-messages.md).
 
-Like in v3, delivering the messages a handler publishes is part of handling a message: when Kafka does not deliver one of them, the message fails with an `Error::MessageNotDelivered`, the `MessageNotDelivered` exception of PHP, so it is retried, sent to the dead letter queue, skipped or stops the consumer, and `commit` and `commit_async` return that error. Messages stuck in the producer after the flush timeout stop the consumer with `Error::StoppedOnFailure`, which replaces the `ConsumerException` of PHP. The PHP package tells the messages queued during the handler by their position in the producer, which is enough for a single threaded process. As tasks share the producers of a Rust application, the messages are told by the task publishing them instead, so the messages other tasks publish meanwhile don't fail the message, and neither do the messages published by tasks the handler spawns. The `producedMessages()` method of the PHP producer contract has no equivalent, and the failures of the messages the handler published are never reported, even when the producers are flushed while it runs. The jobs of queued consumers deliver the messages their handler publishes the same way, so a message Kafka does not deliver fails the job. A flush, including the one after a transaction is committed, does not report the delivery failures of messages published in a transaction, as committing the transaction already fails.
+Like in v3, delivering the messages a handler publishes is part of handling a message: when Kafka does not deliver one of them, the message fails with an `Error::MessageNotDelivered`, the `MessageNotDelivered` exception of PHP, so it is retried, sent to the dead letter queue, skipped or stops the consumer, and `commit` and `commit_async` return that error. Messages stuck in the producer after the flush timeout stop the consumer with `Error::StoppedOnFailure`, which replaces the `ConsumerException` of PHP. The PHP package tells the messages queued during the handler by their position in the producer, which is enough for a single threaded process. As tasks share the producers of a Rust application, the messages are told by the task publishing them instead, so the messages other tasks publish meanwhile don't fail the message, and neither do the messages published by tasks the handler spawns. The internal `producedMessages()` method of the PHP producer has no equivalent, and the failures of the messages the handler published are never reported, even when the producers are flushed while it runs. The jobs of queued consumers deliver the messages their handler publishes the same way, so a message Kafka does not deliver fails the job. A flush, including the one after a transaction is committed, does not report the delivery failures of messages published in a transaction, as committing the transaction already fails.
 
 ### The restart signal
 
@@ -248,7 +263,7 @@ Inside an application, the fake belongs to that application only, so tests run i
 
 ### Events
 
-Events are dispatched through the framework's event dispatcher. The event types live in `laravel_kafka::events` and keep the PHP names, with `MessageSentToDLQ` written `MessageSentToDlq`. Listen for them with `#[listener]` functions, or with `events.listen` in `with_events`:
+Events are dispatched through the framework's event dispatcher. The event types live in `laravel_kafka::events` and follow the names of v3, which renamed three v2 events: `CouldNotPublishMessage` became `PublishingFailed`, so it no longer shares its name with `Error::CouldNotPublishMessage`, `StartedConsumingMessage` became `ConsumingMessage`, and `MessageSentToDLQ` became `MessageSentToDlq`. Their fields are written in snake case, and where a PHP event has a `throwable` property, the Rust event has an `error` field, holding a `HandlerError` or the error message, with an `error_code` field when the error comes from librdkafka. Listen for them with `#[listener]` functions, or with `events.listen` in `with_events`:
 
 ```rust
 use laravel::event::{Event, listener};

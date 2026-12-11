@@ -1,11 +1,13 @@
 //! The functions that produce and consume messages with the current application's factory.
 
+use std::future::Future;
 use std::sync::RwLock;
+use std::time::Duration;
 
 use crate::config::KafkaConfig;
-use crate::connection::Connection;
+use crate::connection::{Connection, PartitionLag};
 use crate::consumer::ConsumerBuilder;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::factory::Factory;
 use crate::producer::PendingMessage;
 use crate::provider::Runtime;
@@ -183,6 +185,74 @@ pub fn consumer_for(name: &str) -> Result<ConsumerBuilder> {
 #[track_caller]
 pub fn create_consumer() -> ConsumerBuilder {
     factory().create_consumer()
+}
+
+/// Run the callback in a transaction of the default connection, so the messages it publishes
+/// through that connection are delivered all together, or not at all, like `DB::transaction`
+/// does for databases. The callback receives the default connection, whose producer options must
+/// set a `transactional.id`. Use [`connection`] to run a transaction on another connection.
+///
+/// See [`Connection::transaction`] for the retries and the errors.
+///
+/// ```no_run
+/// use laravel_kafka as kafka;
+///
+/// # async fn run() -> laravel_kafka::Result<()> {
+/// kafka::transaction(3, async |connection| {
+///     connection.publish("ledger").with_body("debit").send().await?;
+///     connection.publish("ledger").with_body("credit").send().await?;
+///
+///     Ok::<_, laravel_kafka::Error>(())
+/// })
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[track_caller]
+pub fn transaction<T, E, F, Fut>(attempts: u32, callback: F) -> impl Future<Output = std::result::Result<T, E>>
+where
+    F: Fn(Connection) -> Fut,
+    Fut: Future<Output = std::result::Result<T, E>>,
+    E: From<Error>,
+{
+    let connection = default_connection();
+
+    async move { connection.transaction(attempts, callback).await }
+}
+
+/// How far behind a consumer group is on the given topics of the default connection, for each
+/// of their partitions. Use [`connection`] to measure it on another connection. While Kafka is
+/// faked, consumer groups have no lag. See [`Connection::lag`].
+///
+/// ```no_run
+/// use std::time::Duration;
+///
+/// use laravel_kafka as kafka;
+///
+/// # async fn run() -> laravel_kafka::Result<()> {
+/// let lag = kafka::lag("orders", ["orders"], Duration::from_secs(10)).await?;
+///
+/// for partition in lag {
+///     println!("{}[{}]: {:?}", partition.topic, partition.partition, partition.lag);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[track_caller]
+pub fn lag<I, S>(
+    group_id: impl Into<String>,
+    topics: I,
+    timeout: Duration,
+) -> impl Future<Output = Result<Vec<PartitionLag>>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let connection = default_connection();
+    let group_id = group_id.into();
+    let topics: Vec<String> = topics.into_iter().map(Into::into).collect();
+
+    async move { connection.lag(group_id, topics, timeout).await }
 }
 
 /// Wait until every message published through every connection is delivered.

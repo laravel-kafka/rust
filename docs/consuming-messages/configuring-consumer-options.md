@@ -147,7 +147,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
 }
 
 let consumer = kafka::consumer(["orders"])
-    .with_manual_commit()
+    .with_auto_commit(false)
     .with_handler(handle);
 ```
 
@@ -166,7 +166,9 @@ let consumer = kafka::consumer(["orders"]).stop_after_messages(100);
 let consumer = kafka::consumer(["orders"]).stop_after_seconds(3600);
 ```
 
-The consumer checks both limits after each message, or after each poll that received nothing, so it stops after the message it is handling. The `kafka:consume` command sets them with its `--max-messages` and `--max-time` options.
+Both must be at least 1: given 0, `build` returns an `Error::InvalidArgument`. The messages and the time are counted again each time `consume` is called, as is the number returned by `consumed_messages_count`.
+
+The consumer checks both limits after each message, or after each poll that received nothing, so it stops after the message it is handling. The `kafka:consume` command sets them with its `--max-messages` and `--max-time` options, which must be whole numbers of at least 1.
 
 To stop once there are no messages left, see [stopping the consumer when there are no messages left](../advanced-usage/stop-consumer-after-last-message.md).
 

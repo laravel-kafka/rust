@@ -1,11 +1,13 @@
 //! The factory behind the crate's functions, such as [`crate::publish()`], and the services it uses.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use indexmap::IndexMap;
 
 use crate::config::{ConnectionConfig, KafkaConfig};
-use crate::connection::Connection;
+use crate::connection::{Connection, PartitionLag};
 use crate::consumer::registry::ConfigureConsumer;
 use crate::consumer::{ConsumerBuilder, ConsumerRegistry, Middleware};
 use crate::error::{Error, Result};
@@ -251,6 +253,33 @@ impl Factory {
     #[track_caller]
     pub fn create_consumer(&self) -> ConsumerBuilder {
         self.consumer(Vec::<String>::new())
+    }
+
+    /// Run the callback in a transaction of the default connection, so the messages it publishes
+    /// through that connection are delivered all together, or not at all. The callback receives
+    /// the default connection. See [`Connection::transaction`].
+    pub async fn transaction<T, E, F, Fut>(&self, attempts: u32, callback: F) -> std::result::Result<T, E>
+    where
+        F: Fn(Connection) -> Fut,
+        Fut: Future<Output = std::result::Result<T, E>>,
+        E: From<Error>,
+    {
+        self.default_connection().transaction(attempts, callback).await
+    }
+
+    /// How far behind a consumer group is on the given topics of the default connection, for
+    /// each of their partitions. See [`Connection::lag`].
+    pub async fn lag<I, S>(
+        &self,
+        group_id: impl Into<String>,
+        topics: I,
+        timeout: Duration,
+    ) -> Result<Vec<PartitionLag>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.default_connection().lag(group_id, topics, timeout).await
     }
 
     /// Wait until every message published through the connections of this factory is delivered.
