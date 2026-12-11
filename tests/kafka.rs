@@ -1227,6 +1227,152 @@ async fn transaction_errors_that_are_not_fatal_keep_the_producer() {
         .unwrap();
 }
 
+fn assert_requires_transaction(result: Result<(), Error>, when: &str) {
+    match result {
+        Err(error @ Error::TransactionRequired { .. }) => assert!(
+            error
+                .to_string()
+                .starts_with("The [transactional] Kafka connection has a [transactional.id]"),
+            "{error}"
+        ),
+        other => panic!("A message was published outside a transaction {when}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn messages_of_a_transactional_connection_can_only_be_published_inside_a_transaction() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let app = application();
+
+    app.scope(async || {
+        let events = laravel::event::fake();
+        let connection = cluster.factory.connection("transactional");
+        let publish = |id: i64| connection.publish(&topic).with_body(json!({ "id": id })).send();
+
+        assert_requires_transaction(publish(0).await, "before the first transaction");
+        assert_requires_transaction(
+            connection.publish_sync(&topic).with_body(json!({"id": 0})).send().await,
+            "synchronously",
+        );
+        events.assert_not_dispatched::<PublishingMessage>();
+
+        connection
+            .transaction(1, async |connection| {
+                connection.publish(&topic).with_body(json!({"id": 1})).send().await
+            })
+            .await
+            .unwrap();
+        assert_requires_transaction(publish(2).await, "after a committed transaction");
+
+        connection
+            .transaction(1, async |connection| {
+                connection.publish(&topic).with_body(json!({"id": 3})).send().await?;
+
+                Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+            })
+            .await
+            .unwrap_err();
+        assert_requires_transaction(publish(4).await, "after an aborted transaction");
+
+        // Transactions begun on the producer itself work as well.
+        let producer = connection.producer().unwrap();
+        producer.begin_transaction(Duration::from_secs(5)).await.unwrap();
+        publish(5).await.unwrap();
+        producer.commit_transaction(Duration::from_secs(5)).await.unwrap();
+        assert_requires_transaction(publish(6).await, "after committing on the producer");
+
+        events.assert_dispatched_times::<PublishingMessage>(3);
+    })
+    .await;
+}
+
+fn connection_with(
+    cluster: &Cluster,
+    configure: impl FnOnce(ConnectionConfig) -> ConnectionConfig,
+) -> laravel_kafka::Connection {
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "transactional",
+        configure(ConnectionConfig::new(cluster.cluster.bootstrap_servers())),
+    );
+
+    Factory::new(config).connection("transactional")
+}
+
+#[tokio::test]
+async fn a_transactional_id_in_the_connection_options_also_requires_a_transaction() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = connection_with(&cluster, |connection| {
+        connection.with_option("transactional.id", format!("tx-{}", uuid()))
+    });
+
+    assert_requires_transaction(
+        connection.publish(&topic).with_body(json!({"id": 0})).send().await,
+        "with the id in the connection options",
+    );
+}
+
+#[tokio::test]
+async fn a_blank_transactional_id_does_not_make_the_connection_transactional() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    for id in ["", " "] {
+        let connection = connection_with(&cluster, |connection| {
+            connection.with_producer_option("transactional.id", id)
+        });
+
+        connection
+            .publish_sync(&topic)
+            .with_body(json!({"id": 0}))
+            .send()
+            .await
+            .unwrap();
+
+        let error = connection
+            .transaction(1, async |_connection| Ok::<_, Error>(()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("require a [transactional.id]"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn messages_can_not_be_published_once_the_transaction_is_being_aborted_even_if_the_abort_fails() {
+    use laravel_kafka::rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = cluster.factory.connection("transactional");
+    let producer = connection.producer().unwrap();
+    let timeout = Duration::from_secs(5);
+
+    producer.begin_transaction(timeout).await.unwrap();
+    connection
+        .publish(&topic)
+        .with_body(json!({"id": 0}))
+        .send()
+        .await
+        .unwrap();
+    connection.flush().await.unwrap();
+
+    let loading = [RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS; 15];
+    cluster.cluster.request_errors(RDKafkaApiKey::EndTxn, &loading);
+
+    let error = producer
+        .abort_transaction(Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TransactionShouldBeRetried(_)), "{error:?}");
+
+    assert_requires_transaction(
+        connection.publish(&topic).with_body(json!({"id": 1})).send().await,
+        "after a failed abort",
+    );
+}
+
 #[tokio::test]
 async fn retriable_errors_aborting_a_transaction_are_retried() {
     use laravel_kafka::rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};

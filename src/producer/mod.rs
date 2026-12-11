@@ -38,6 +38,10 @@ struct Inner {
     flush_retries: u32,
     flush_retry_sleep: Duration,
     transaction_initialized: AtomicBool,
+    /// Whether the producer has a `transactional.id`, so it only publishes inside transactions.
+    transactional: bool,
+    /// Whether a transaction was begun, and its commit or abort not started yet.
+    in_transaction: Arc<AtomicBool>,
     fatal_error: AtomicBool,
 }
 
@@ -73,7 +77,13 @@ impl Producer {
         backend: ProducerBackend,
         serializer: Arc<dyn MessageSerializer>,
         settings: &ProducerSettings,
+        transactional: bool,
     ) -> Self {
+        let in_transaction = match &backend {
+            ProducerBackend::Fake(fake) => fake.transaction_state(connection),
+            ProducerBackend::Kafka(..) => Arc::default(),
+        };
+
         Self {
             inner: Arc::new(Inner {
                 connection: connection.to_owned(),
@@ -83,6 +93,8 @@ impl Producer {
                 flush_retries: settings.flush_retries,
                 flush_retry_sleep: Duration::from_millis(settings.flush_retry_sleep_ms),
                 transaction_initialized: AtomicBool::new(false),
+                transactional,
+                in_transaction,
                 fatal_error: AtomicBool::new(false),
             }),
         }
@@ -113,6 +125,9 @@ impl Producer {
 
     /// Queue a message on the producer. It is delivered in the background, and [`Producer::flush`]
     /// waits for its delivery. The serializer of the connection is used, unless one is given.
+    ///
+    /// A producer with a `transactional.id` returns [`Error::TransactionRequired`] outside of a
+    /// transaction, as Kafka only accepts its messages inside one.
     pub async fn produce(&self, message: Message, serializer: Option<Arc<dyn MessageSerializer>>) -> Result<()> {
         self.queue(message, serializer, None).await
     }
@@ -169,6 +184,13 @@ impl Producer {
         serializer: Option<Arc<dyn MessageSerializer>>,
         waiter: Option<oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
+        // Checked before the publishing event, so no event claims the message is being published.
+        if self.inner.transactional && !self.inner.in_transaction.load(Ordering::SeqCst) {
+            return Err(Error::TransactionRequired {
+                connection: self.inner.connection.clone(),
+            });
+        }
+
         let connection = self.inner.connection.clone();
         let topic = message
             .topic_name()
@@ -284,7 +306,8 @@ impl Producer {
 
     /// Begin a transaction, initializing transactions on the first call. The connection must
     /// set a `transactional.id` in its producer options. Prefer
-    /// [`Connection::transaction`](crate::Connection::transaction).
+    /// [`Connection::transaction`](crate::Connection::transaction). Messages can be published
+    /// once the transaction began, until its commit or abort starts.
     ///
     /// The transaction methods return [`Error::TransactionShouldBeRetried`],
     /// [`Error::TransactionShouldBeAborted`] or [`Error::TransactionFatal`] as Kafka requires.
@@ -292,6 +315,7 @@ impl Producer {
     /// as [`Error::Kafka`], as the producer can still be used.
     pub async fn begin_transaction(&self, timeout: Duration) -> Result<()> {
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {
+            self.inner.in_transaction.store(true, Ordering::SeqCst);
             return Ok(());
         };
 
@@ -309,11 +333,19 @@ impl Producer {
 
         run_blocking(move || producer.begin_transaction())
             .await
-            .map_err(|error| self.transaction_error(error))
+            .map_err(|error| self.transaction_error(error))?;
+
+        self.inner.in_transaction.store(true, Ordering::SeqCst);
+
+        Ok(())
     }
 
     /// Commit the current transaction.
     pub async fn commit_transaction(&self, timeout: Duration) -> Result<()> {
+        // librdkafka stops accepting messages once the transaction is being committed or
+        // aborted, even when that fails.
+        self.inner.in_transaction.store(false, Ordering::SeqCst);
+
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {
             return Ok(());
         };
@@ -331,6 +363,8 @@ impl Producer {
 
     /// Abort the current transaction.
     pub async fn abort_transaction(&self, timeout: Duration) -> Result<()> {
+        self.inner.in_transaction.store(false, Ordering::SeqCst);
+
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {
             return Ok(());
         };
@@ -363,6 +397,7 @@ impl Producer {
 
         self.inner.fatal_error.store(true, Ordering::SeqCst);
         self.inner.transaction_initialized.store(false, Ordering::SeqCst);
+        self.inner.in_transaction.store(false, Ordering::SeqCst);
 
         Error::TransactionFatal(error)
     }

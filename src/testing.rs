@@ -33,6 +33,8 @@
 //! current thread.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::message::{ConsumerMessage, Message};
@@ -87,6 +89,9 @@ pub fn fake() -> KafkaFake {
 pub(crate) struct FakeState {
     published: Mutex<Vec<Message>>,
     messages_to_consume: Mutex<Vec<ConsumerMessage>>,
+    /// Whether a transaction is running on each connection. A faked producer is created each
+    /// time one is needed, so the state of the transaction is kept here.
+    transactions: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 /// Records published messages and provides the messages consumed by fake consumers.
@@ -107,6 +112,17 @@ impl KafkaFake {
             .lock()
             .expect("the fake lock is poisoned")
             .push(message);
+    }
+
+    /// Whether a transaction is running on the producer of the given connection.
+    pub(crate) fn transaction_state(&self, connection: &str) -> Arc<AtomicBool> {
+        self.state
+            .transactions
+            .lock()
+            .expect("the fake lock is poisoned")
+            .entry(connection.to_owned())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn messages_to_consume(&self) -> Vec<ConsumerMessage> {

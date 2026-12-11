@@ -151,6 +151,7 @@ impl Connection {
                 ProducerBackend::Fake(fake),
                 serializer,
                 settings,
+                self.inner.config.is_transactional(),
             ));
         }
 
@@ -199,6 +200,7 @@ impl Connection {
             ProducerBackend::Kafka(Arc::new(kafka), deliveries),
             serializer,
             settings,
+            self.inner.config.is_transactional(),
         );
 
         *producer = Some(created.clone());
