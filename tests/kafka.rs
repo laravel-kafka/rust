@@ -42,6 +42,13 @@ impl Cluster {
             "transactional",
             connection().with_producer_option("transactional.id", format!("tx-{}", uuid())),
         );
+        config.add_connection("billing", connection());
+
+        // No broker listens on the port, so messages stay queued until their flush times out.
+        let mut unreachable = ConnectionConfig::new("127.0.0.1:1");
+        unreachable.producer.flush_timeout_ms = 100;
+        unreachable.producer.flush_retries = 1;
+        config.add_connection("unreachable", unreachable);
 
         let factory = Factory::new(config).with_restart_signal_store(MemoryRestartSignalStore::default());
 
@@ -62,6 +69,18 @@ impl Cluster {
         self.cluster
             .create_topic(&topic, partitions, 1)
             .expect("the topic could not be created");
+        topic
+    }
+
+    /// A topic Kafka rejects every message of, as when the application may not write to it.
+    fn rejecting_topic(&self) -> String {
+        let topic = format!("rejecting-{}", uuid());
+        self.cluster
+            .topic_error(
+                &topic,
+                laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+            )
+            .unwrap();
         topic
     }
 
@@ -1849,4 +1868,353 @@ async fn partition_and_commit_events_are_dispatched() {
         })
         .assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::MessageLimit);
     assert!(consumer.assigned_partitions().is_empty());
+}
+
+/// The delivery failure a handler error holds.
+fn delivery_failure(error: &HandlerError) -> (&str, Option<laravel_kafka::rdkafka::error::RDKafkaErrorCode>) {
+    match error.downcast_ref::<Error>() {
+        Some(Error::CouldNotPublishMessage { message, code }) => (message.as_str(), *code),
+        _ => panic!("Unexpected error: {}", error.message()),
+    }
+}
+
+#[tokio::test]
+async fn a_message_whose_published_message_is_not_delivered_stops_the_consumer_without_being_committed() {
+    use laravel_kafka::rdkafka::error::RDKafkaErrorCode;
+
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    cluster.publish(&topic, 1).await;
+
+    let factory = cluster.factory.clone();
+    let published_to = invoices.clone();
+    let error = cluster
+        .consumer([topic.as_str()])
+        .stop_after_seconds(20)
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let factory = factory.clone();
+            let invoices = published_to.clone();
+            async move {
+                factory.publish(&invoices).with_body(json!({"order": 1})).send().await?;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
+
+    let Error::StoppedOnFailure { offset: 0, source, .. } = &error else {
+        panic!("Unexpected error: {error}");
+    };
+    let (message, code) = delivery_failure(source);
+    assert_eq!(code, Some(RDKafkaErrorCode::TopicAuthorizationFailed));
+    assert!(message.contains(&format!("[{invoices}]")), "{message}");
+    assert_eq!(source.code(), RDKafkaErrorCode::TopicAuthorizationFailed as i64);
+
+    // The message was not committed, so the next consumer of the group receives it again.
+    let received = recorder();
+    let handled = received.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .with_option("enable.partition.eof", true)
+        .stop_when_empty()
+        .stop_after_seconds(20)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(ids(&received), vec![0]);
+}
+
+#[tokio::test]
+async fn the_handler_is_retried_when_its_published_message_is_not_delivered() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    let receipts = cluster.topic(1);
+    cluster.publish(&topic, 1).await;
+
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = attempts.clone();
+    let factory = cluster.factory.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
+        .retry_failed_messages(1, Duration::ZERO)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let factory = factory.clone();
+            let recorded = recorded.clone();
+            // The first attempt publishes to a topic Kafka rejects, and the retry does not.
+            let target = match message.attempts() {
+                1 => invoices.clone(),
+                _ => receipts.clone(),
+            };
+            async move {
+                recorded.lock().unwrap().push(message.attempts());
+                factory.publish(&target).with_body(json!({"order": 1})).send().await?;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(*attempts.lock().unwrap(), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn a_message_not_delivered_on_another_connection_fails_the_message() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let audit = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    cluster.publish(&topic, 1).await;
+
+    let skipped = Arc::new(Mutex::new(Vec::new()));
+    let recorded = skipped.clone();
+    let factory = cluster.factory.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
+        .skip_failed_messages_when(move |error| {
+            let (message, _) = delivery_failure(error);
+            recorded.lock().unwrap().push(message.to_owned());
+            true
+        })
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let factory = factory.clone();
+            let audit = audit.clone();
+            let invoices = invoices.clone();
+            async move {
+                factory.publish(&audit).with_body(json!({"order": 1})).send().await?;
+                factory
+                    .connection("billing")
+                    .publish(&invoices)
+                    .with_body(json!({"order": 1}))
+                    .send()
+                    .await?;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let skipped = skipped.lock().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0].contains("rejecting-"), "{}", skipped[0]);
+}
+
+#[tokio::test]
+async fn the_consumer_stops_without_retrying_when_published_messages_are_not_delivered_in_time() {
+    use laravel_kafka::events::{MessageFailed, MessageSkipped};
+    use laravel_kafka::rdkafka::error::RDKafkaErrorCode;
+
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 1).await;
+    let app = application();
+
+    app.scope(async || {
+        let events = laravel::event::fake();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = attempts.clone();
+        let factory = cluster.factory.clone();
+
+        let error = cluster
+            .consumer([topic.as_str()])
+            .stop_after_seconds(20)
+            .retry_failed_messages(2, Duration::ZERO)
+            .skip_failed_messages()
+            .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+                let factory = factory.clone();
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    factory
+                        .connection("unreachable")
+                        .publish("invoices")
+                        .with_body(json!({"order": 1}))
+                        .send()
+                        .await?;
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap()
+            .consume()
+            .await
+            .unwrap_err();
+
+        let Error::StoppedOnFailure { source, .. } = &error else {
+            panic!("Unexpected error: {error}");
+        };
+        assert_eq!(delivery_failure(source).1, Some(RDKafkaErrorCode::OperationTimedOut));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        events
+            .assert_not_dispatched::<MessageFailed>()
+            .assert_not_dispatched::<MessageSkipped>();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn committing_returns_the_delivery_failure_of_a_published_message() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    cluster.publish(&topic, 1).await;
+
+    let committed = Arc::new(Mutex::new(None));
+    let result = committed.clone();
+    let factory = cluster.factory.clone();
+
+    let error = cluster
+        .consumer([topic.as_str()])
+        .with_manual_commit()
+        .stop_after_seconds(20)
+        .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
+            let factory = factory.clone();
+            let invoices = invoices.clone();
+            let result = result.clone();
+            async move {
+                factory.publish(&invoices).with_body(json!({"order": 1})).send().await?;
+                let commit = consumer.commit(&message).await;
+                *result.lock().unwrap() = Some(commit.map_err(|error| error.to_string()));
+
+                // Ignoring the error does not keep the message from failing.
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::StoppedOnFailure { .. }), "{error}");
+
+    let commit = committed.lock().unwrap().clone().expect("the handler committed");
+    assert!(commit.unwrap_err().contains("rejecting-"));
+}
+
+#[tokio::test]
+async fn delivery_failures_of_messages_the_handler_did_not_publish_do_not_fail_the_message() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let audit = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    cluster.publish(&topic, 1).await;
+
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counted = handled.clone();
+    let factory = cluster.factory.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let factory = factory.clone();
+            let audit = audit.clone();
+            let invoices = invoices.clone();
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+
+                // Another task publishes on the same connection while the message is handled. Its
+                // message is delivered while the handler's messages are, but is not the handler's.
+                let other = factory.clone();
+                tokio::spawn(async move {
+                    other
+                        .publish(&invoices)
+                        .with_body(json!({"order": 0}))
+                        .send()
+                        .await
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+
+                factory.publish(&audit).with_body(json!({"order": 1})).send().await?;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn messages_published_in_a_transaction_do_not_fail_the_message() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    let receipts = cluster.topic(1);
+    cluster.publish(&topic, 1).await;
+
+    let failed_transactions = Arc::new(AtomicUsize::new(0));
+    let counted = failed_transactions.clone();
+    let factory = cluster.factory.clone();
+
+    cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(1)
+        .stop_after_seconds(30)
+        .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+            let connection = factory.connection("transactional");
+            let invoices = invoices.clone();
+            let receipts = receipts.clone();
+            let counted = counted.clone();
+            async move {
+                // The transaction itself fails when one of its messages is not delivered, so the
+                // handler decides what to do, here running another transaction.
+                for target in [&invoices, &receipts] {
+                    let published = connection
+                        .transaction(1, async |connection| {
+                            connection.publish(target).with_body(json!({"order": 1})).send().await
+                        })
+                        .await;
+
+                    if published.is_err() {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(failed_transactions.load(Ordering::SeqCst), 1);
 }

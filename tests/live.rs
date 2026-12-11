@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel_kafka::{
-    Connection, ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig, Message,
+    Conditionable, Connection, ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig,
+    Message,
 };
 use serde_json::json;
 
@@ -482,6 +483,11 @@ async fn begin_waiting_for_the_transaction_coordinator(connection: &Connection) 
 
 /// Create a topic with the given number of partitions.
 async fn create_topic(brokers: &str, topic: &str, partitions: i32) {
+    create_topic_with(brokers, topic, partitions, &[]).await;
+}
+
+/// Create a topic with the given number of partitions and topic configs.
+async fn create_topic_with(brokers: &str, topic: &str, partitions: i32, configs: &[(&str, &str)]) {
     use laravel_kafka::rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
     use laravel_kafka::rdkafka::client::DefaultClientContext;
 
@@ -492,7 +498,10 @@ async fn create_topic(brokers: &str, topic: &str, partitions: i32) {
 
     for result in admin
         .create_topics(
-            &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
+            &[configs.iter().fold(
+                NewTopic::new(topic, partitions, TopicReplication::Fixed(1)),
+                |new_topic, (name, value)| new_topic.set(name, value),
+            )],
             &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
         )
         .await
@@ -592,4 +601,115 @@ async fn a_connection_whose_transaction_timed_out_commits_the_next_one_with_a_ne
         .map(|message| message.body()["id"].as_i64().unwrap())
         .collect();
     assert_eq!(ids.iter().filter(|id| **id == 1).count(), 1, "{ids:?}");
+}
+
+/// A consumer of the topic whose handler publishes each message to the topic its body names.
+async fn consume_publishing(factory: &Factory, topic: &str, skip: bool) -> Result<(), Error> {
+    let publisher = factory.clone();
+
+    factory
+        .consumer([topic])
+        .stop_after_messages(1)
+        .stop_after_seconds(60)
+        .when(skip, |consumer| consumer.skip_failed_messages())
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let publisher = publisher.clone();
+            async move {
+                let target = message.body()["to"].as_str().unwrap().to_owned();
+                // Random, so compression does not shrink it.
+                let padding: String = std::iter::repeat_with(|| uuid::Uuid::new_v4().simple().to_string())
+                    .take(message.body()["size"].as_u64().unwrap_or(0) as usize / 32)
+                    .collect();
+
+                publisher
+                    .publish(target)
+                    .with_body(json!({ "padding": padding }))
+                    .send()
+                    .await?;
+
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+}
+
+#[tokio::test]
+async fn a_message_whose_handler_publishes_a_record_too_large_for_its_topic_is_not_committed() {
+    use laravel_kafka::rdkafka::error::RDKafkaErrorCode;
+
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers.clone());
+    let topic = unique("orders");
+    let invoices = unique("invoices");
+
+    // The broker accepts records of up to 1 KiB on the topic, while the producer accepts larger ones.
+    create_topic_with(&brokers, &invoices, 1, &[("max.message.bytes", "1024")]).await;
+
+    factory
+        .publish_sync(&topic)
+        .with_body(json!({ "id": 0, "to": invoices, "size": 4096 }))
+        .send()
+        .await
+        .unwrap();
+
+    let error = consume_publishing(&factory, &topic, false).await.unwrap_err();
+
+    let Error::StoppedOnFailure { offset: 0, source, .. } = &error else {
+        panic!("Unexpected error: {error}");
+    };
+    assert_eq!(
+        source.downcast_ref::<Error>().and_then(Error::kafka_error_code),
+        Some(RDKafkaErrorCode::MessageSizeTooLarge),
+        "{}",
+        source.message()
+    );
+
+    // The message was not committed, so the next consumer of the group receives it again.
+    assert_eq!(drain(&factory, &topic).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_message_whose_handler_publishes_to_an_invalid_topic_can_be_skipped() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers);
+    let topic = unique("orders");
+
+    for id in 0..2 {
+        factory
+            .publish_sync(&topic)
+            .with_body(json!({ "id": id, "to": "an invalid topic name!" }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let error = consume_publishing(&factory, &topic, false).await.unwrap_err();
+
+    let Error::StoppedOnFailure { offset: 0, source, .. } = &error else {
+        panic!("Unexpected error: {error}");
+    };
+    // The message is queued, and its delivery fails.
+    assert!(
+        matches!(source.downcast_ref::<Error>(), Some(Error::CouldNotPublishMessage { message, .. }) if message.starts_with("Delivery to [an invalid topic name!]")),
+        "{}",
+        source.message()
+    );
+
+    // Skipping the message commits it, so the next consumer starts from the second message.
+    consume_publishing(&factory, &topic, true).await.unwrap();
+
+    let messages = drain(&factory, &topic).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].body()["id"], 1);
 }

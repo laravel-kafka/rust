@@ -694,6 +694,44 @@ async fn queued_messages_are_retried_then_fail(app: Application) {
     app.job(failing()).attempt(3).await.assert_failed();
 }
 
+/// Copies each receipt to the topic its body names.
+#[consumer(topics = ["receipt-copies"], queued, retries = 1, backoff = 0.seconds())]
+pub async fn copy_receipt(message: ConsumerMessage) -> laravel::Result<()> {
+    let topic = message.body()["to"].as_str().unwrap().to_owned();
+
+    kafka::publish(topic).with_body(json!({ "copy": true })).send().await?;
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn queued_messages_whose_published_messages_are_not_delivered_are_retried_then_fail() {
+    let cluster = Cluster::new();
+    let copies = cluster.topic();
+    let rejecting = format!("rejecting-{}", uuid::Uuid::new_v4());
+    cluster
+        .cluster
+        .topic_error(
+            &rejecting,
+            laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+        )
+        .unwrap();
+    let app = cluster.application();
+
+    let job = |to: &str| HandleMessage {
+        consumer: "copy_receipt".into(),
+        message: ConsumerMessage::new("receipt-copies").with_body(json!({ "to": to })),
+    };
+
+    app.job(job(&copies)).await.assert_succeeded();
+
+    app.job(job(&rejecting))
+        .attempt(1)
+        .await
+        .assert_released_after(0.seconds());
+    app.job(job(&rejecting)).attempt(2).await.assert_failed();
+}
+
 fn failing_order(offset: i64) -> ConsumerMessage {
     ConsumerMessage::new("orders")
         .with_offset(offset)
