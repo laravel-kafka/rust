@@ -1,6 +1,7 @@
 //! Connections to Kafka clusters.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ struct Inner {
     services: Arc<Services>,
     callbacks: Mutex<ConfigCallbacks>,
     producer: Mutex<Option<Producer>>,
+    in_transaction: AtomicBool,
 }
 
 /// A connection to a Kafka cluster, configured by a [`ConnectionConfig`]. Get one with
@@ -76,6 +78,7 @@ impl Connection {
                 services,
                 callbacks: Mutex::new(ConfigCallbacks::default()),
                 producer: Mutex::new(None),
+                in_transaction: AtomicBool::new(false),
             }),
         }
     }
@@ -131,6 +134,10 @@ impl Connection {
 
     /// The producer of this connection. While Kafka is faked, a producer recording the
     /// messages in the fake.
+    ///
+    /// librdkafka can't use a producer after a fatal error, such as being fenced off by a newer
+    /// producer using the same `transactional.id`, so a producer with a fatal error is replaced
+    /// by a new one.
     pub fn producer(&self) -> Result<Producer> {
         let settings = &self.inner.config.producer;
         let serializer = settings
@@ -149,8 +156,16 @@ impl Connection {
 
         let mut producer = self.inner.producer.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if let Some(producer) = producer.as_ref() {
-            return Ok(producer.clone());
+        match producer.take() {
+            Some(current) if !current.has_fatal_error() => {
+                *producer = Some(current.clone());
+                return Ok(current);
+            }
+            Some(fenced) => {
+                tracing::warn!(target: "laravel_kafka", connection = self.name(), "Replacing a Kafka producer after a fatal error");
+                discard(fenced);
+            }
+            None => {}
         }
 
         let callbacks = self.callbacks();
@@ -209,10 +224,16 @@ impl Connection {
     /// Run the callback in a transaction, so the messages it publishes through this connection
     /// are delivered all together, or not at all.
     ///
-    /// Retriable commit errors are retried, and when Kafka requires the transaction to be
-    /// aborted, it is aborted and the callback runs again, up to the given number of attempts.
-    /// When the callback fails, the transaction is aborted. The producer options of the
-    /// connection must set a `transactional.id`.
+    /// Retriable errors beginning or committing the transaction are retried, and when Kafka
+    /// requires the transaction to be aborted, it is aborted and the callback runs again, up to
+    /// the given number of attempts. When the callback fails, the transaction is aborted. After
+    /// a fatal error, such as the producer being fenced off by a newer one using the same
+    /// `transactional.id`, the error is returned without aborting, as the producer can't be used
+    /// anymore, and the next message or transaction on this connection uses a new producer.
+    ///
+    /// The producer options of the connection must set a `transactional.id`. Transactions can't
+    /// be nested, nor run concurrently on the same connection: calling this while another
+    /// transaction is running on the connection returns an [`Error::InvalidArgument`].
     ///
     /// ```no_run
     /// use laravel_kafka as kafka;
@@ -246,44 +267,59 @@ impl Connection {
             .into());
         }
 
-        let producer = self.producer()?;
-        let attempts = attempts.max(1);
+        let Some(_running) = RunningTransaction::start(&self.inner.in_transaction) else {
+            return Err(Error::InvalidArgument(format!(
+                "A transaction is already running on the [{}] Kafka connection.",
+                self.name()
+            ))
+            .into());
+        };
 
+        self.run_transaction(&self.producer()?, attempts.max(1), callback).await
+    }
+
+    async fn run_transaction<T, E, F, Fut>(
+        &self,
+        producer: &Producer,
+        attempts: u32,
+        callback: F,
+    ) -> std::result::Result<T, E>
+    where
+        F: Fn(Connection) -> Fut,
+        Fut: Future<Output = std::result::Result<T, E>>,
+        E: From<Error>,
+    {
         for attempt in 1.. {
-            producer.begin_transaction(TRANSACTION_TIMEOUT).await?;
+            // The first transaction also initializes the producer transactions, which fails with a
+            // retriable error while the transaction coordinator is not available yet, for instance
+            // on a new cluster.
+            retrying(attempts, || producer.begin_transaction(TRANSACTION_TIMEOUT)).await?;
 
             let result = match callback(self.clone()).await {
                 Ok(result) => result,
                 Err(error) => {
-                    Self::abort(&producer).await;
+                    // After a fatal error, there is no transaction left to abort.
+                    if !producer.has_fatal_error() {
+                        Self::abort(producer).await;
+                    }
+
                     return Err(error);
                 }
             };
 
-            let mut commit = producer.commit_transaction(TRANSACTION_TIMEOUT).await;
-
-            for _ in 1..attempts {
-                match commit {
-                    Err(Error::TransactionShouldBeRetried(_)) => {
-                        commit = producer.commit_transaction(TRANSACTION_TIMEOUT).await;
-                    }
-                    _ => break,
-                }
-            }
-
-            match commit {
+            match retrying(attempts, || producer.commit_transaction(TRANSACTION_TIMEOUT)).await {
                 Ok(()) => {
                     // The commit delivered the messages, which settles the pending deliveries.
                     producer.flush().await?;
                     return Ok(result);
                 }
-                Err(error @ Error::TransactionFatal(_)) => return Err(error.into()),
+                Err(error) if producer.has_fatal_error() => return Err(error.into()),
                 Err(error @ Error::TransactionShouldBeAborted(_)) if attempt < attempts => {
                     tracing::warn!(target: "laravel_kafka", connection = self.name(), %error, "Retrying an aborted Kafka transaction");
-                    Self::abort(&producer).await;
+                    Self::abort(producer).await;
                 }
                 Err(error) => {
-                    Self::abort(&producer).await;
+                    Self::abort(producer).await;
                     return Err(error.into());
                 }
             }
@@ -453,6 +489,54 @@ impl Connection {
     }
 }
 
+/// Marks a transaction as running on a connection, until dropped, even when the future running
+/// the transaction is cancelled.
+struct RunningTransaction<'a>(&'a AtomicBool);
+
+impl<'a> RunningTransaction<'a> {
+    fn start(running: &'a AtomicBool) -> Option<Self> {
+        running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(running))
+    }
+}
+
+impl Drop for RunningTransaction<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Run the operation, again while it fails with a retriable transaction error, up to the given
+/// number of attempts.
+async fn retrying<F, Fut>(attempts: u32, operation: F) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut result = operation().await;
+
+    for _ in 1..attempts {
+        match result {
+            Err(Error::TransactionShouldBeRetried(_)) => result = operation().await,
+            _ => break,
+        }
+    }
+
+    result
+}
+
+/// Drop a producer the connection replaced. Destroying a librdkafka producer joins its
+/// threads, which blocks, so it is done on a blocking thread when running on a runtime. Clones
+/// still in use keep the producer alive until they are dropped.
+fn discard(producer: Producer) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(producer))),
+        Err(_) => drop(producer),
+    }
+}
+
 /// Dispatches the statistics and errors librdkafka reports for the producer of a connection.
 /// librdkafka reports them outside the task publishing, so the events are dispatched on the
 /// runtime, in the context the producer was created in.
@@ -510,5 +594,81 @@ impl ConsumerEvents for ProducerSignals {
                 consumer: None,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+
+    use rdkafka::producer::Producer as _;
+
+    use super::*;
+    use crate::config::KafkaConfig;
+
+    fn connection() -> Connection {
+        let config = ConnectionConfig::new("localhost:1");
+
+        Connection::new("default", config, Arc::new(Services::new(KafkaConfig::default())))
+    }
+
+    /// Raise a fatal error in librdkafka, like being fenced off by a newer producer.
+    fn fence(producer: &Producer) {
+        let kafka = producer.kafka_producer().unwrap();
+
+        // SAFETY: the pointer is the live producer handle owned by `kafka`.
+        let error = unsafe {
+            rdkafka::bindings::rd_kafka_test_fatal_error(
+                kafka.client().native_ptr(),
+                rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR__FENCED,
+                c"Fenced by a newer producer".as_ptr(),
+            )
+        };
+
+        assert_eq!(error, rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    #[tokio::test]
+    async fn the_producer_is_kept_until_it_hits_a_fatal_error() {
+        let connection = connection();
+        let producer = connection.producer().unwrap();
+
+        assert!(!producer.has_fatal_error());
+        assert!(Weak::ptr_eq(
+            &producer.downgrade(),
+            &connection.producer().unwrap().downgrade()
+        ));
+
+        fence(&producer);
+        assert!(producer.has_fatal_error());
+
+        let replaced = connection.producer().unwrap();
+        assert!(!replaced.has_fatal_error());
+        assert!(!Weak::ptr_eq(&producer.downgrade(), &replaced.downgrade()));
+        assert!(Weak::ptr_eq(
+            &replaced.downgrade(),
+            &connection.producer().unwrap().downgrade()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_producer_is_freed_once_nothing_uses_it() {
+        let connection = connection();
+        let producer = connection.producer().unwrap();
+        let freed = producer.downgrade();
+
+        fence(&producer);
+        drop(producer);
+        connection.producer().unwrap();
+
+        for _ in 0..200 {
+            if freed.strong_count() == 0 {
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("The replaced producer was not freed.");
     }
 }

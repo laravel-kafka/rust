@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use laravel_kafka::{self as kafka, prelude::*};
+use laravel_kafka::{self as kafka, ConnectionConfig, Error, Factory, prelude::*};
 use serde_json::json;
 
 #[tokio::test]
@@ -650,4 +650,34 @@ fn a_rebalance_callback_can_not_be_combined_with_the_partition_callbacks() {
         .unwrap();
 
     assert!(error.to_string().contains("can not be combined"), "{error}");
+}
+
+#[tokio::test]
+async fn transactions_can_not_be_nested() {
+    let _fake = kafka::fake();
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "default",
+        ConnectionConfig::new("localhost:9092").with_producer_option("transactional.id", "app"),
+    );
+    let connection = Factory::new(config).default_connection();
+
+    let error = connection
+        .transaction(1, async |connection| {
+            connection.transaction(1, async |_connection| Ok::<_, Error>(())).await
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        error.to_string(),
+        "A transaction is already running on the [default] Kafka connection."
+    );
+
+    let done = connection
+        .transaction(1, async |_connection| Ok::<_, Error>("done"))
+        .await
+        .unwrap();
+    assert_eq!(done, "done");
 }

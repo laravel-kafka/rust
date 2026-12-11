@@ -43,7 +43,8 @@ pub enum Error {
     TransactionShouldBeRetried(KafkaError),
     /// The transaction failed and must be aborted.
     TransactionShouldBeAborted(KafkaError),
-    /// The transaction failed with a fatal error. The producer can not be used anymore.
+    /// The transaction failed with a fatal error. The producer can not be used anymore, so its
+    /// connection replaces it with a new one.
     TransactionFatal(KafkaError),
     /// The message could not be serialized.
     Serialization(String),
@@ -109,7 +110,10 @@ impl fmt::Display for Error {
                 write!(f, "This transaction should be aborted. Reason: {error}")
             }
             Error::TransactionFatal(error) => {
-                write!(f, "This transaction failed with a fatal error. Reason: {error}")
+                write!(
+                    f,
+                    "This transaction failed with a fatal error, so its producer can not be used anymore. Reason: {error}"
+                )
             }
             Error::Serialization(message) => write!(f, "Unable to serialize the message: {message}"),
             Error::Deserialization(message) => write!(f, "Unable to deserialize the message: {message}"),
