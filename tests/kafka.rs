@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel_kafka::events::{
-    ConsumerStopped, MessageConsumed, MessagePublished, MessageSentToDlq, OffsetsCommitted, PartitionsAssigned,
-    PartitionsRevoked, PublishingMessage, StartedConsumingMessage,
+    ConsumerStopped, CouldNotPublishMessage, MessageConsumed, MessageDelivered, MessageDeliveryFailed,
+    MessagePublished, MessageSentToDlq, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, PublishingMessage,
+    StartedConsumingMessage,
 };
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
@@ -735,6 +736,104 @@ async fn events_are_dispatched_to_the_application() {
             .assert_dispatched_where::<MessageConsumed>(|event| event.message.body() == &json!({"id": 0}));
     })
     .await;
+}
+
+#[tokio::test]
+async fn delivery_events_are_dispatched_by_the_time_flush_returns() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let app = application();
+
+    app.scope(async || {
+        let events = laravel::event::fake();
+
+        cluster.publish(&topic, 3).await;
+
+        events
+            .assert_dispatched_times::<MessageDelivered>(3)
+            .assert_dispatched_where::<MessageDelivered>(|event| {
+                event.topic == topic
+                    && event.partition == 0
+                    && event.offset == 2
+                    && event.key.as_deref() == Some(b"key-2".as_slice())
+                    && event.message_identifier.is_some()
+            })
+            .assert_not_dispatched::<MessageDeliveryFailed>();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn flush_returns_the_first_delivery_failure_once() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let app = application();
+
+    app.scope(async || {
+        let events = laravel::event::fake();
+        cluster.cluster.request_errors(
+            laravel_kafka::rdkafka::types::RDKafkaApiKey::Produce,
+            &[laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_RECORD],
+        );
+
+        cluster
+            .factory
+            .publish(&topic)
+            .with_key("order-1")
+            .with_header("x-source", "checkout")
+            .with_body(json!({"id": 1}))
+            .send()
+            .await
+            .unwrap();
+
+        let error = cluster.factory.flush().await.unwrap_err();
+        assert!(matches!(error, Error::CouldNotPublishMessage { .. }), "{error}");
+
+        events
+            .assert_dispatched_where::<MessageDeliveryFailed>(|event| {
+                event.topic == topic
+                    && event.key.as_deref() == Some(b"order-1".as_slice())
+                    && event.payload.is_some()
+                    && event.headers.get("x-source").map(String::as_str) == Some("checkout")
+                    && event.message_identifier.is_some()
+            })
+            .assert_dispatched_times::<CouldNotPublishMessage>(1);
+
+        // The failure was returned, so the next flush succeeds.
+        cluster.factory.flush().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn messages_published_synchronously_return_their_own_delivery_failure() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    cluster.cluster.request_errors(
+        laravel_kafka::rdkafka::types::RDKafkaApiKey::Produce,
+        &[laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_RECORD],
+    );
+
+    let error = cluster
+        .factory
+        .publish_sync(&topic)
+        .with_body(json!({"id": 1}))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::CouldNotPublishMessage { .. }), "{error}");
+
+    // The failure was returned to the sender, not to the next flush.
+    cluster.factory.flush().await.unwrap();
+
+    cluster
+        .factory
+        .publish_sync(&topic)
+        .with_body(json!({"id": 2}))
+        .send()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
