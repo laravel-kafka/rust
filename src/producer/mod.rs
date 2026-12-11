@@ -38,13 +38,17 @@ struct Inner {
     flush_retries: u32,
     flush_retry_sleep: Duration,
     transaction_initialized: AtomicBool,
+    fatal_error: AtomicBool,
 }
 
 impl Drop for Inner {
     /// Messages are usually flushed at the flush points of the application. This is a last
     /// resort for producers dropped with messages still queued.
     fn drop(&mut self) {
+        // librdkafka can't deliver anything after a fatal error, so there is nothing to wait for.
         if let ProducerBackend::Kafka(producer, _) = &self.backend
+            && !self.fatal_error.load(Ordering::SeqCst)
+            && producer.client().fatal_error().is_none()
             && producer.in_flight_count() > 0
             && let Err(error) = flush_until(producer, self.flush_timeout * self.flush_retries.max(1), || false)
         {
@@ -79,6 +83,7 @@ impl Producer {
                 flush_retries: settings.flush_retries,
                 flush_retry_sleep: Duration::from_millis(settings.flush_retry_sleep_ms),
                 transaction_initialized: AtomicBool::new(false),
+                fatal_error: AtomicBool::new(false),
             }),
         }
     }
@@ -86,6 +91,24 @@ impl Producer {
     /// The name of the connection of this producer.
     pub fn connection_name(&self) -> &str {
         &self.inner.connection
+    }
+
+    /// Whether the producer hit a fatal error, such as being fenced off by a newer producer
+    /// using the same `transactional.id`, after which librdkafka can't use it anymore. The
+    /// connection then replaces it with a new producer, the next time
+    /// [`Connection::producer`](crate::Connection::producer) is called.
+    pub fn has_fatal_error(&self) -> bool {
+        match &self.inner.backend {
+            ProducerBackend::Kafka(producer, _) => {
+                self.inner.fatal_error.load(Ordering::SeqCst) || producer.client().fatal_error().is_some()
+            }
+            ProducerBackend::Fake(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<impl Sized + use<>> {
+        Arc::downgrade(&self.inner)
     }
 
     /// Queue a message on the producer. It is delivered in the background, and [`Producer::flush`]
@@ -170,7 +193,7 @@ impl Producer {
                     .serialize(&message)
                     .await?;
 
-                enqueue(
+                let queued = enqueue(
                     producer,
                     deliveries,
                     &topic,
@@ -179,7 +202,15 @@ impl Producer {
                     serialized.payload.as_deref(),
                     waiter,
                 )
-                .await?;
+                .await;
+
+                if let Err(error) = queued {
+                    if error.has_code(RDKafkaErrorCode::Fatal) {
+                        self.inner.fatal_error.store(true, Ordering::SeqCst);
+                    }
+
+                    return Err(error);
+                }
             }
         }
 
@@ -254,28 +285,31 @@ impl Producer {
     /// Begin a transaction, initializing transactions on the first call. The connection must
     /// set a `transactional.id` in its producer options. Prefer
     /// [`Connection::transaction`](crate::Connection::transaction).
+    ///
+    /// The transaction methods return [`Error::TransactionShouldBeRetried`],
+    /// [`Error::TransactionShouldBeAborted`] or [`Error::TransactionFatal`] as Kafka requires.
+    /// Other errors, such as beginning a transaction while another one is running, are returned
+    /// as [`Error::Kafka`], as the producer can still be used.
     pub async fn begin_transaction(&self, timeout: Duration) -> Result<()> {
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {
             return Ok(());
         };
 
-        let producer = producer.clone();
-        let initialize = !self.inner.transaction_initialized.load(Ordering::SeqCst);
+        if !self.inner.transaction_initialized.load(Ordering::SeqCst) {
+            let producer = producer.clone();
 
-        let result = run_blocking(move || {
-            if initialize {
-                producer.init_transactions(timeout)?;
-            }
+            run_blocking(move || producer.init_transactions(timeout))
+                .await
+                .map_err(|error| self.transaction_error(error))?;
 
-            producer.begin_transaction()
-        })
-        .await;
-
-        if result.is_ok() && initialize {
             self.inner.transaction_initialized.store(true, Ordering::SeqCst);
         }
 
-        result.map_err(|error| self.transaction_error(error))
+        let producer = producer.clone();
+
+        run_blocking(move || producer.begin_transaction())
+            .await
+            .map_err(|error| self.transaction_error(error))
     }
 
     /// Commit the current transaction.
@@ -308,17 +342,26 @@ impl Producer {
             .map_err(|error| self.transaction_error(error))
     }
 
+    /// Errors that are neither retriable, nor require an abort, nor fatal are returned as they
+    /// are, as the producer can still be used.
     fn transaction_error(&self, error: KafkaError) -> Error {
-        if let KafkaError::Transaction(transaction_error) = &error {
-            if transaction_error.is_retriable() {
+        let fatal = match &error {
+            KafkaError::Transaction(transaction_error) if transaction_error.is_retriable() => {
                 return Error::TransactionShouldBeRetried(error);
             }
-
-            if transaction_error.txn_requires_abort() {
+            KafkaError::Transaction(transaction_error) if transaction_error.txn_requires_abort() => {
                 return Error::TransactionShouldBeAborted(error);
             }
+            KafkaError::Transaction(transaction_error) => transaction_error.is_fatal(),
+            // Flushing before a commit fails with a fatal error, rather than a transaction error.
+            _ => error.rdkafka_error_code() == Some(RDKafkaErrorCode::Fatal),
+        };
+
+        if !fatal {
+            return Error::Kafka(error);
         }
 
+        self.inner.fatal_error.store(true, Ordering::SeqCst);
         self.inner.transaction_initialized.store(false, Ordering::SeqCst);
 
         Error::TransactionFatal(error)

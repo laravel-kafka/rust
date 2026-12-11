@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laravel_kafka::{ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig};
+use laravel_kafka::{
+    Connection, ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig,
+};
 use serde_json::json;
 
 fn brokers() -> Option<String> {
@@ -38,6 +40,20 @@ fn factory(brokers: String) -> Factory {
 }
 
 type Received = Arc<Mutex<Vec<ConsumerMessage>>>;
+
+/// A fresh broker loads its transaction coordinator on the first transaction, and asks for it to
+/// be retried meanwhile.
+async fn wait_for_the_transaction_coordinator(connection: &Connection) {
+    for attempt in 1.. {
+        match connection.transaction(1, async |_connection| Ok::<_, Error>(())).await {
+            Ok(()) => break,
+            Err(Error::TransactionShouldBeRetried(_)) if attempt < 30 => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => panic!("The transaction coordinator is not available: {error}"),
+        }
+    }
+}
 
 async fn drain(factory: &Factory, topic: &str) -> Vec<ConsumerMessage> {
     let received: Received = Arc::new(Mutex::new(Vec::new()));
@@ -166,21 +182,7 @@ async fn consumers_stopping_when_empty_stop_at_an_open_transaction() {
     factory =
         Factory::new(config).with_restart_signal_store(laravel_kafka::restart::MemoryRestartSignalStore::default());
 
-    // A fresh broker loads its transaction coordinator on the first transaction, and asks for it
-    // to be retried meanwhile.
-    for attempt in 1.. {
-        match factory
-            .connection("transactional")
-            .transaction(1, async |_connection| Ok::<_, Error>(()))
-            .await
-        {
-            Ok(()) => break,
-            Err(Error::TransactionShouldBeRetried(_)) if attempt < 30 => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            Err(error) => panic!("The transaction coordinator is not available: {error}"),
-        }
-    }
+    wait_for_the_transaction_coordinator(&factory.connection("transactional")).await;
 
     let started = std::time::Instant::now();
     let received: Received = Arc::new(Mutex::new(Vec::new()));
@@ -404,4 +406,60 @@ async fn an_application_publishes_and_its_consume_command_consumes() {
         .assert_successful();
 
     assert_eq!(*app.resolve::<Orders>().await.0.lock().unwrap(), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn a_fenced_connection_commits_its_next_transaction_with_a_new_producer() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers.clone());
+    let mut config = factory.config().clone();
+    config.add_connection(
+        "transactional",
+        ConnectionConfig::new(brokers).with_producer_option("transactional.id", unique("tx")),
+    );
+    let connection = Factory::new(config.clone()).connection("transactional");
+    let topic = unique("ledger");
+
+    wait_for_the_transaction_coordinator(&connection).await;
+
+    let transaction = |id: i64| {
+        let topic = topic.clone();
+        move |connection: Connection| {
+            let topic = topic.clone();
+            async move {
+                connection.publish(&topic).with_body(json!({ "id": id })).send().await?;
+                Ok::<_, Error>(id)
+            }
+        }
+    };
+
+    let mut committed = Vec::new();
+
+    for round in 0..3 {
+        // Another process using the same transactional id fences off the producer of the connection.
+        Factory::new(config.clone())
+            .connection("transactional")
+            .transaction(3, async |_connection| Ok::<_, Error>(()))
+            .await
+            .unwrap();
+
+        let fenced = connection.producer().unwrap();
+        let error = connection.transaction(3, transaction(round * 2)).await.unwrap_err();
+        assert!(fenced.has_fatal_error(), "{error}");
+
+        committed.push(connection.transaction(3, transaction(round * 2 + 1)).await.unwrap());
+        assert!(!connection.producer().unwrap().has_fatal_error());
+    }
+
+    // Consumers only read committed messages by default.
+    let ids: Vec<i64> = drain(&factory, &topic)
+        .await
+        .iter()
+        .map(|message| message.body()["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, committed);
 }

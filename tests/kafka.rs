@@ -1175,6 +1175,59 @@ async fn messages_purged_by_an_aborted_transaction_do_not_fail_the_next_flush() 
 }
 
 #[tokio::test]
+async fn retriable_errors_beginning_a_transaction_are_retried() {
+    use laravel_kafka::rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    // The coordinator keeps loading for longer than a single attempt waits for it.
+    let loading = [RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS; 15];
+
+    cluster.cluster.request_errors(RDKafkaApiKey::InitProducerId, &loading);
+    let error = cluster
+        .factory
+        .connection("transactional")
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TransactionShouldBeRetried(_)), "{error}");
+
+    cluster.cluster.clear_request_errors(RDKafkaApiKey::InitProducerId);
+    cluster.cluster.request_errors(RDKafkaApiKey::InitProducerId, &loading);
+    let committed = Factory::new(cluster.factory.config().clone())
+        .connection("transactional")
+        .transaction(10, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+
+            Ok::<_, Error>("committed")
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, "committed");
+}
+
+#[tokio::test]
+async fn transaction_errors_that_are_not_fatal_keep_the_producer() {
+    let cluster = Cluster::new();
+    let connection = cluster.factory.connection("transactional");
+    let producer = connection.producer().unwrap();
+    let timeout = Duration::from_secs(5);
+
+    producer.begin_transaction(timeout).await.unwrap();
+    let error = producer.begin_transaction(timeout).await.unwrap_err();
+
+    assert!(matches!(error, Error::Kafka(_)), "{error:?}");
+    assert!(!producer.has_fatal_error());
+
+    producer.abort_transaction(timeout).await.unwrap();
+    connection
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn messages_are_published_in_transactions() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
