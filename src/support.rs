@@ -188,6 +188,19 @@ pub(crate) fn current_time() -> i64 {
         .unwrap_or(0)
 }
 
+/// The current time, in milliseconds since the epoch. Inside an application it is the time of
+/// its clock, so tests can travel to another time.
+pub(crate) fn current_time_millis() -> i64 {
+    if laravel::context::Context::current().is_some() {
+        return laravel::now().timestamp().as_millisecond();
+    }
+
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// A value that can be read and replaced atomically.
 #[derive(Debug, Default)]
 pub(crate) struct AtomicTimestamp(AtomicI64);

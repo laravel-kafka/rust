@@ -19,7 +19,7 @@ Differences that affect fewer applications:
 - Queued messages are flushed every second instead of when each request terminates, see [publishing messages](#publishing-messages).
 - Consumers can push each message to the application's queue, see [queued consumers](#queued-consumers).
 - Failed messages are reported through the application's error handler, see [failed messages](#failed-messages).
-- The restart signal has no `cache_driver` option, see [the restart signal](#the-restart-signal).
+- Three environment variables were renamed in v3, and the old names are no longer read, see [environment variables](#environment-variables).
 - Events go through the framework's event dispatcher, see [events](#events).
 - There is no OAuth token refresh callback and no Telescope page, see [OAuth token refresh](#oauth-token-refresh) and [Telescope](#telescope).
 
@@ -75,13 +75,13 @@ The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransa
 | `Kafka::consumerMiddleware(...)` | `KafkaServiceProvider::new().consumer_middleware(...)` |
 | `Kafka::configureConsumersUsing(...)` | `KafkaServiceProvider::new().configure_consumers_using(...)` |
 | `php artisan kafka:consume OrdersConsumer` | `laravel kafka:consume orders_consumer` |
-| `php artisan kafka:restart-consumers` | `laravel kafka:restart-consumers` |
+| `php artisan kafka:restart` (`kafka:restart-consumers` before v3) | `laravel kafka:restart` |
 | `Kafka::fake()` | `let kafka = kafka::fake();` |
 | `Kafka::shouldReceiveMessages([...])` | `kafka.should_receive_messages([...])` |
 
 ### Configuration
 
-There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration section, which the `KafkaServiceProvider` reads from the application environment. Like the v3 configuration file, it defines named connections: the `default` connection reads the same environment variables as the PHP package, so your `.env` file keeps working, and you add more connections in `with_config`, see [installation and setup](installation-and-setup.md).
+There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration section, which the `KafkaServiceProvider` reads from the application environment. Like the v3 configuration file, it defines named connections: the `default` connection reads the same environment variables as the PHP package, so your `.env` file keeps working once it uses the [variables renamed in v3](#environment-variables), and you add more connections in `with_config`, see [installation and setup](installation-and-setup.md).
 
 | `config/kafka.php` | `KafkaConfig` |
 | --- | --- |
@@ -90,12 +90,24 @@ There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration
 | `connections.*.brokers`, `security_protocol`, `sasl`, `options` | The `brokers`, `security_protocol`, `sasl` and `options` fields of `ConnectionConfig`, or `ConnectionConfig::new(brokers)` with `with_security_protocol`, `with_sasl` and `with_option`. |
 | `connections.*.producer` | `producer`, a `ProducerSettings`, or `with_producer_option`, `with_transaction_timeout` and `with_serializer`. |
 | `connections.*.consumer` | `consumer`, a `ConsumerSettings`, or `with_consumer_option`, `with_group_id` and `with_deserializer`. |
-| `cache_driver` | Removed, see [the restart signal](#the-restart-signal). |
+| `cache_store` (`cache_driver` before v3) | `cache_store`, see [the restart signal](#the-restart-signal). |
 | `message_id_key` | `message_id_key` |
 
 The `serializer` and `deserializer` keys of a connection take a class name, resolved from the container. Here, they take an instance: `ConnectionConfig::new("kafka:9092").with_serializer(RawSerializer)`. Read the configuration with `Section<KafkaConfig>` or `kafka::config()`.
 
 Outside a Laravel application, the crate uses a global factory built with `KafkaConfig::from_process_env()`, which you can replace with `kafka::configure` or `kafka::swap`.
+
+#### Environment variables
+
+The variables follow the names of v3, where three of them were renamed. If your `.env` files or deployment configuration still use the old names, rename them, as they are no longer read:
+
+| Before v3 | v3 and this package |
+| --- | --- |
+| `KAFKA_MECHANISMS` | `KAFKA_MECHANISM` |
+| `MESSAGE_ID_KEY` | `KAFKA_MESSAGE_ID_KEY` |
+| `KAFKA_CACHE_DRIVER` | `KAFKA_CACHE_STORE` |
+
+**If you set `MESSAGE_ID_KEY`, rename it before deploying**: otherwise, messages are published with their id in the default `laravel-kafka::message-id` header, and the applications consuming them, PHP ones included, no longer find it. The cache store does not fall back to `CACHE_DRIVER` either: without `KAFKA_CACHE_STORE`, the default cache store of the application is used, which reads `CACHE_STORE`.
 
 ### Publishing messages
 
@@ -217,9 +229,19 @@ Like in v3, there is no consumer logger, so the `Logger` contract has no equival
 
 Like in v3, delivering the messages a handler publishes is part of handling a message: when Kafka does not deliver one of them, the message fails with an `Error::MessageNotDelivered`, the `MessageNotDelivered` exception of PHP, so it is retried, sent to the dead letter queue, skipped or stops the consumer, and `commit` and `commit_async` return that error. Messages stuck in the producer after the flush timeout stop the consumer with `Error::StoppedOnFailure`, which replaces the `ConsumerException` of PHP. The PHP package tells the messages queued during the handler by their position in the producer, which is enough for a single threaded process. As tasks share the producers of a Rust application, the messages are told by the task publishing them instead, so the messages other tasks publish meanwhile don't fail the message, and neither do the messages published by tasks the handler spawns. The internal `producedMessages()` method of the PHP producer has no equivalent, and the failures of the messages the handler published are never reported, even when the producers are flushed while it runs. The jobs of queued consumers deliver the messages their handler publishes the same way, so a message Kafka does not deliver fails the job. A flush, including the one after a transaction is committed, does not report the delivery failures of messages published in a transaction, as committing the transaction already fails.
 
+Like in v3, dead letters carry the original topic, partition, offset and timestamp, the consumer group, the number of attempts and the failure time, next to the type name, message and code of the error, in headers with the same names, so PHP and Rust services can read the dead letters of each other. Their names are constants of `laravel_kafka::DeadLetterHeaders`, which replaces `Junges\Kafka\Consumers\DeadLetterHeaders`. The `exception-class` header holds the type name of the error instead of a PHP class name, see [configuring a dead letter queue](consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue). Earlier versions of both packages named the headers describing the error differently. If something reads them, such as a consumer of the dead letter queue, update it:
+
+| Before | Now |
+| --- | --- |
+| `kafka_throwable_message` | `laravel-kafka::exception-message`, now cut to its first 4 KB. |
+| `kafka_throwable_code` | `laravel-kafka::exception-code` |
+| `kafka_throwable_class_name` | `laravel-kafka::exception-class` |
+
+Messages already in the dead letter queue keep the old headers, so a consumer of the dead letter queue should read both names until they are processed. The context of a `HandlerError` can no longer overwrite these headers.
+
 ### The restart signal
 
-`kafka:restart-consumers` stores the restart signal in the application's default cache store, under the same keys as the PHP package, for every consumer or for the ones named after the command. There is no `cache_driver` option, so pick a default store every server shares, such as `database` or `redis`. Outside an application, the signal is stored in the file at `restart_signal_path`.
+`kafka:restart` stores the restart signal in a cache store of the application, under the same keys as the PHP package, for every consumer or for the ones named after the command. Like the `cache_store` key of v3, the `cache_store` field of `KafkaConfig`, read from `KAFKA_CACHE_STORE`, names the store, and the default cache store of the application is used when it is not set. Pick a store every server shares, such as `database` or `redis`. Unlike PHP, an application whose `KAFKA_CACHE_STORE` names a store that is not defined does not start, instead of failing on the first restart check. Outside an application, the signal is stored in the file at `restart_signal_path`.
 
 ### Testing
 

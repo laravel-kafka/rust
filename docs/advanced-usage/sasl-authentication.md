@@ -14,7 +14,7 @@ SASL is configured per [connection](connections.md). It is used by the producer 
 
 ```ini
 KAFKA_SECURITY_PROTOCOL=SASL_SSL
-KAFKA_MECHANISMS=SCRAM-SHA-512
+KAFKA_MECHANISM=SCRAM-SHA-512
 KAFKA_USERNAME=username
 KAFKA_PASSWORD=password
 ```

@@ -7,7 +7,7 @@
 //! Register the [`KafkaServiceProvider`] in `src/app.rs`. It reads the [`KafkaConfig`] section
 //! from the environment, binds the services producers and consumers use, discovers the
 //! [`#[consumer]`](macro@consumer) functions of your `app` crate, and registers the
-//! `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands:
+//! `kafka:consume`, `kafka:consumers` and `kafka:restart` commands:
 //!
 //! ```
 //! use laravel::Application;
@@ -91,8 +91,8 @@ pub use config::{
 pub use connection::{Connection, PartitionLag};
 pub use consumer::{
     Backoff, CommitOffsets, Committer, CommitterFactory, Consumer, ConsumerBuilder, ConsumerConfig, ConsumerOptions,
-    ConsumerRegistry, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueOptions,
-    RegisteredConsumer, StopReason,
+    ConsumerRegistry, DeadLetterHeaders, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next,
+    QueueOptions, RegisteredConsumer, StopReason,
 };
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};

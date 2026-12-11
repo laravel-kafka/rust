@@ -44,11 +44,16 @@ pub struct KafkaConfig {
     pub default: String,
     /// The connections, by name.
     pub connections: IndexMap<String, ConnectionConfig>,
-    /// The header used to store the message id, read from `MESSAGE_ID_KEY`.
+    /// The header used to store the message id, read from `KAFKA_MESSAGE_ID_KEY`.
     pub message_id_key: String,
+    /// The cache store holding the consumer restart signal inside a Laravel application, read
+    /// from `KAFKA_CACHE_STORE`. When `None`, the default cache store of the application is used.
+    /// Consumers and `kafka:restart` must share it, so pick a store every server reaches, such
+    /// as `database` or `redis`.
+    pub cache_store: Option<String>,
     /// Where the consumer restart signal is stored outside a Laravel application, read from
-    /// `KAFKA_RESTART_SIGNAL_PATH`. Inside an application, the signal is stored in the default
-    /// cache store, like the PHP package does.
+    /// `KAFKA_RESTART_SIGNAL_PATH`. Inside an application, the signal is stored in the
+    /// [`cache_store`](Self::cache_store), like the PHP package does.
     pub restart_signal_path: std::path::PathBuf,
 }
 
@@ -67,7 +72,8 @@ impl KafkaConfig {
         Self {
             default: string(env, "KAFKA_CONNECTION").unwrap_or_else(|| "default".into()),
             connections,
-            message_id_key: string(env, "MESSAGE_ID_KEY").unwrap_or_else(|| DEFAULT_MESSAGE_ID_KEY.into()),
+            message_id_key: string(env, "KAFKA_MESSAGE_ID_KEY").unwrap_or_else(|| DEFAULT_MESSAGE_ID_KEY.into()),
+            cache_store: string(env, "KAFKA_CACHE_STORE"),
             restart_signal_path: string(env, "KAFKA_RESTART_SIGNAL_PATH")
                 .unwrap_or_else(|| "storage/framework/cache/laravel-kafka-consumer-restart".into())
                 .into(),
@@ -231,7 +237,9 @@ impl fmt::Debug for ProducerSettings {
 pub struct ConsumerSettings {
     /// The consumer group, `KAFKA_CONSUMER_GROUP_ID`, or the slug of `APP_NAME`.
     pub group_id: String,
-    /// Whether consumers commit offsets automatically, `KAFKA_AUTO_COMMIT`.
+    /// Whether offsets are committed automatically, `KAFKA_AUTO_COMMIT`. The offset of each
+    /// message is stored once it is handled, and librdkafka commits the stored offsets in the
+    /// background, every `auto.commit.interval.ms`.
     pub auto_commit: bool,
     /// How long, in milliseconds, a consumer waits for a message, `KAFKA_CONSUMER_DEFAULT_TIMEOUT`.
     pub timeout_ms: u64,
@@ -298,7 +306,7 @@ impl ConnectionConfig {
             connection.sasl = Some(Sasl::new(
                 username,
                 string(env, "KAFKA_PASSWORD").unwrap_or_default(),
-                string(env, "KAFKA_MECHANISMS").unwrap_or_else(|| "PLAIN".into()),
+                string(env, "KAFKA_MECHANISM").unwrap_or_else(|| "PLAIN".into()),
             ));
         }
 
@@ -821,6 +829,45 @@ mod tests {
         assert_eq!(connection.resolved_security_protocol(), SecurityProtocol::SaslSsl);
         assert_eq!(connection.consumer.options["auto.offset.reset"], "earliest");
         assert_eq!(connection.producer.options["compression.codec"], "snappy");
+        assert_eq!(connection.sasl.as_ref().unwrap().mechanism(), "PLAIN");
+        assert_eq!(config.message_id_key, DEFAULT_MESSAGE_ID_KEY);
+        assert_eq!(config.cache_store, None);
+    }
+
+    #[test]
+    fn every_variable_has_the_kafka_prefix() {
+        let env = Env::from_iter([
+            ("KAFKA_USERNAME", "user"),
+            ("KAFKA_MECHANISM", "SCRAM-SHA-512"),
+            ("KAFKA_MESSAGE_ID_KEY", "x-message-id"),
+            ("KAFKA_CACHE_STORE", "redis"),
+        ]);
+        let config = KafkaConfig::from_env(&env);
+
+        assert_eq!(
+            config.default_connection().unwrap().sasl.as_ref().unwrap().mechanism(),
+            "SCRAM-SHA-512"
+        );
+        assert_eq!(config.message_id_key, "x-message-id");
+        assert_eq!(config.cache_store.as_deref(), Some("redis"));
+    }
+
+    #[test]
+    fn the_previous_variable_names_are_no_longer_read() {
+        let env = Env::from_iter([
+            ("KAFKA_USERNAME", "user"),
+            ("KAFKA_MECHANISMS", "SCRAM-SHA-512"),
+            ("MESSAGE_ID_KEY", "x-message-id"),
+            ("KAFKA_CACHE_DRIVER", "redis"),
+        ]);
+        let config = KafkaConfig::from_env(&env);
+
+        assert_eq!(
+            config.default_connection().unwrap().sasl.as_ref().unwrap().mechanism(),
+            "PLAIN"
+        );
+        assert_eq!(config.message_id_key, DEFAULT_MESSAGE_ID_KEY);
+        assert_eq!(config.cache_store, None);
     }
 
     #[test]

@@ -58,7 +58,7 @@ The fake consumer handles the messages in order, runs the `before_consuming` and
 
 ### Failed messages
 
-Faked consumers handle failed messages like real ones: they are [retried](../consuming-messages/handling-failed-messages.md), with the attempt number available through `attempts()`, the `failed` hook and the `on_message_failed` callback are notified, and the message is then sent to the dead letter queue, skipped, or stops the consumer, in which case `consume` returns an `Error::StoppedOnFailure` error, with the handler error as its `source`. Instead of publishing messages to the dead letter queue, faked consumers only dispatch the `MessageSentToDlq` event, so you can assert that a message was sent to it:
+Faked consumers handle failed messages like real ones: they are [retried](../consuming-messages/handling-failed-messages.md), with the attempt number available through `attempts()`, the `failed` hook and the `on_message_failed` callback are notified, and the message is then sent to the dead letter queue, skipped, or stops the consumer, in which case `consume` returns an `Error::StoppedOnFailure` error, with the handler error as its `source`. Instead of publishing messages to the dead letter queue, faked consumers only dispatch the `MessageSentToDlq` event, with the headers the dead letter would have, including the [headers describing the failure](../consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue), so you can assert that a message was sent to it:
 
 ```rust
 use laravel_kafka::events::MessageSentToDlq;

@@ -56,7 +56,7 @@ Every consumer event has a `consumer` field, the `laravel_kafka::Consumer` that 
 | `MessageConsumed` | The handler processed a message. | `message`, the `ConsumerMessage` the handler received, with its attempt number. |
 | `RetryingMessage` | The handler failed and the message will be [retried](../consuming-messages/handling-failed-messages.md#retrying-failed-messages), after the backoff. | `message`, with the number of the attempt that failed, and `error`, a `HandlerError`. |
 | `MessageFailed` | A message is handled as failed, once its retries are used, before it is sent to the dead letter queue, skipped, or stops the consumer. | `message`, the `ConsumerMessage` the handler last received, and `error`. A message that can't be deserialized fails right away, and has its raw payload. |
-| `MessageSentToDlq` | A failed message was sent to the dead letter queue. | `message`, the consumed `ConsumerMessage`, `error`, `topic` (the dead letter queue), and `payload`, `key` and `headers`, as published to the dead letter queue. |
+| `MessageSentToDlq` | A failed message was sent to the dead letter queue. | `message`, the consumed `ConsumerMessage`, `error`, `topic` (the dead letter queue), and `payload`, `key` and `headers`, as published to the dead letter queue, including the [headers describing the failure](../consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue). |
 | `MessageSkipped` | A failed message was skipped, because the consumer [skips failed messages](../consuming-messages/handling-failed-messages.md#skipping-failed-messages) and has no dead letter queue. | `message`, the `ConsumerMessage` the handler last received, and `error`. |
 | `OffsetsCommitted` | Offsets were committed, either in the background with auto commit, or through `commit` and `commit_async`. | `partitions`, holding the committed offsets. |
 | `OffsetCommitFailed` | Offsets could not be committed. | `partitions`, `error_code` and `error`. |
@@ -68,7 +68,7 @@ Every consumer event has a `consumer` field, the `laravel_kafka::Consumer` that 
 | --- | --- |
 | `StopReason::Requested` | It was asked to stop through [`stop_consuming()`](stopping-a-consumer.md). |
 | `StopReason::Signal` | The process received a `SIGTERM`, `SIGINT` or `SIGQUIT` signal, or the future given to `consume_until` completed, see [graceful shutdown](graceful-shutdown.md). |
-| `StopReason::Restart` | Consumers were asked to restart through the [`kafka:restart-consumers`](running-consumers-in-production.md#restarting-consumers-after-deployments) command. |
+| `StopReason::Restart` | Consumers were asked to restart through the [`kafka:restart`](running-consumers-in-production.md#restarting-consumers-after-deployments) command. |
 | `StopReason::Empty` | There were no messages left in its partitions, with [`stop_when_empty()`](stop-consumer-after-last-message.md). |
 | `StopReason::MessageLimit` | It handled the number of messages given to `stop_after_messages()`. |
 | `StopReason::TimeLimit` | It ran for the number of seconds given to `stop_after_seconds()`. |

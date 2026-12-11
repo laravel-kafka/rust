@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel_kafka::{
-    Conditionable, Connection, ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig,
-    Message,
+    Conditionable, Connection, ConnectionConfig, Consumer, ConsumerMessage, DeadLetterHeaders, Error, Factory,
+    HandlerError, KafkaConfig, Message,
 };
 use serde_json::json;
 
@@ -270,7 +270,16 @@ async fn failed_messages_reach_the_dead_letter_queue() {
 
     assert_eq!(dead_letters.len(), 1);
     assert_eq!(dead_letters[0].key_str(), Some("order-1"));
-    assert_eq!(dead_letters[0].header("kafka_throwable_message"), Some("invalid order"));
+    assert_eq!(
+        dead_letters[0].header(DeadLetterHeaders::ORIGINAL_TOPIC),
+        Some(topic.as_str())
+    );
+    assert_eq!(dead_letters[0].header(DeadLetterHeaders::ORIGINAL_OFFSET), Some("0"));
+    assert_eq!(dead_letters[0].header(DeadLetterHeaders::ATTEMPTS), Some("1"));
+    assert_eq!(
+        dead_letters[0].header(DeadLetterHeaders::EXCEPTION_MESSAGE),
+        Some("invalid order")
+    );
     assert_eq!(dead_letters[0].header("reason"), Some("test"));
 }
 
