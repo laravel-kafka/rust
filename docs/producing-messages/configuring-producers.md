@@ -99,6 +99,22 @@ kafka::connection("payments")
 
 The transaction is committed once the closure returns, and the value returned by the closure is returned by `transaction`. If the closure returns an error, the transaction is aborted, none of its messages are delivered, and the error is returned. The closure may return any error type that implements `From<laravel_kafka::Error>`, such as `laravel::Error`. A connection without a `transactional.id` returns `Error::InvalidArgument`.
 
+When the transactional connection is the default one, `kafka::transaction` runs the transaction on it, like `DB::transaction` does for databases. The closure still receives the connection:
+
+```rust
+use laravel_kafka as kafka;
+use serde_json::json;
+
+kafka::transaction(3, async |connection| {
+    connection.publish("ledger").with_body(json!({ "order_id": 1, "amount": 100 })).send().await?;
+
+    Ok::<_, kafka::Error>(())
+})
+.await?;
+```
+
+The `Factory` has the same `transaction` method, for code receiving it as `Inject<Factory>`.
+
 Kafka only accepts messages from a producer with a `transactional.id` inside a transaction, so publishing through such a connection outside the closure of `transaction` returns `Error::TransactionRequired`, before the `PublishingMessage` event is dispatched. Faked connections behave the same way. Use a separate connection without a `transactional.id` for the messages you publish outside transactions. A `transactional.id` that is empty or only whitespace, for instance from an environment variable that is not set, leaves the connection without transactions.
 
 Kafka reports some transaction errors as temporary. When beginning, committing or aborting the transaction fails with a retriable error, such as the transaction coordinator still loading on a new cluster, it is retried, and when Kafka requires the transaction to be aborted, it is aborted and the closure runs again. Both happen up to the given number of attempts.
