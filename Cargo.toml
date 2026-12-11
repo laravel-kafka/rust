@@ -3,7 +3,7 @@ members = ["macros"]
 
 [package]
 name = "laravel-kafka-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Produce and consume Kafka messages in Laravel for Rust applications."
