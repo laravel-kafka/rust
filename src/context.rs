@@ -109,7 +109,6 @@ impl KafkaContext {
         Self::for_consumer(callbacks, signals)
     }
 
-    /// Report the deliveries of the messages produced with this context to `deliveries`.
     pub(crate) fn with_deliveries(mut self, deliveries: Arc<Deliveries>) -> Self {
         self.deliveries = Some(deliveries);
         self

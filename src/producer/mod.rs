@@ -5,7 +5,7 @@ mod pending;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{BaseRecord, Producer as _, ThreadedProducer};
@@ -22,6 +22,8 @@ use crate::events::{CouldNotPublishMessage, MessagePublished, PublishingMessage}
 use crate::message::{Message, owned_headers};
 use crate::serializers::MessageSerializer;
 use crate::testing::KafkaFake;
+
+const FLUSH_SLICE: Duration = Duration::from_millis(10);
 
 pub(crate) enum ProducerBackend {
     Kafka(Arc<ThreadedProducer<KafkaContext>>, Arc<Deliveries>),
@@ -44,7 +46,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if let ProducerBackend::Kafka(producer, _) = &self.backend
             && producer.in_flight_count() > 0
-            && let Err(error) = flush_queue(producer, self.flush_timeout * self.flush_retries.max(1))
+            && let Err(error) = flush_until(producer, self.flush_timeout * self.flush_retries.max(1), || false)
         {
             tracing::error!(target: "laravel_kafka", connection = self.connection, %error, "Unable to flush the producer");
         }
@@ -93,29 +95,49 @@ impl Producer {
     }
 
     /// Publish a message and wait for its delivery, flushing the producer so it is sent right
-    /// away. The delivery failure of this message is returned, while the failures of other
-    /// queued messages are left for the next [`Producer::flush`].
+    /// away instead of after `linger.ms`. This returns once Kafka acknowledged this message and
+    /// its delivery events are dispatched, with the delivery failure of this message only. The
+    /// failures of other queued messages are left for the next [`Producer::flush`].
     pub async fn produce_sync(&self, message: Message, serializer: Option<Arc<dyn MessageSerializer>>) -> Result<()> {
         let ProducerBackend::Kafka(_, deliveries) = &self.inner.backend else {
             return self.queue(message, serializer, None).await;
         };
 
-        let (sender, mut delivery) = oneshot::channel();
-        self.queue(message, serializer, Some(sender)).await?;
-
-        let flushed = self.flush_queue().await;
-        deliveries.settle().await;
-
-        let result = match delivery.try_recv() {
-            Ok(result) => result,
-            Err(_) => Err(flushed.err().unwrap_or_else(timed_out)),
+        let (sender, receiver) = oneshot::channel();
+        let mut delivery = PendingDelivery {
+            receiver: Some(receiver),
+            result: None,
+            deliveries,
         };
 
-        if let Err(error) = &result {
+        self.queue(message, serializer, Some(sender)).await?;
+
+        let delivered = StopOnDrop(Arc::new(AtomicBool::new(false)));
+        let stop = delivered.0.clone();
+
+        let timeout = tokio::select! {
+            () = delivery.wait() => None,
+            flushed = self.flush_until(move || stop.load(Ordering::SeqCst)) => {
+                delivery.try_take();
+                flushed.err()
+            }
+        };
+
+        drop(delivered);
+        deliveries.settle(false).await;
+
+        if let Some(Err(error)) = &delivery.result {
             self.could_not_publish(error).await;
         }
 
-        result
+        match delivery.finish() {
+            Some(result) => result,
+            None => {
+                let error = timeout.unwrap_or_else(timed_out);
+                self.could_not_publish(&error).await;
+                Err(error)
+            }
+        }
     }
 
     async fn queue(
@@ -148,21 +170,14 @@ impl Producer {
                     .serialize(&message)
                     .await?;
 
-                let opaque = Box::new(DeliveryOpaque {
-                    message_id: deliveries
-                        .dispatches_events()
-                        .then(|| message.message_id().map(str::to_owned))
-                        .flatten(),
-                    waiter,
-                });
-
                 enqueue(
                     producer,
+                    deliveries,
                     &topic,
                     &message,
                     serialized.key.as_deref(),
                     serialized.payload.as_deref(),
-                    opaque,
+                    waiter,
                 )
                 .await?;
             }
@@ -186,20 +201,23 @@ impl Producer {
             return Ok(());
         };
 
-        let flushed = self.flush_queue().await;
-        deliveries.settle().await;
+        let generation = deliveries.begin_flush();
+        let pending = deliveries.clone();
+        let flushed = self.flush_until(move || pending.flushed(generation)).await;
 
-        match deliveries.take_failure().or(flushed.err()) {
+        let taken = deliveries.settle(true).await;
+
+        if let Some(error) = taken.error().or(flushed.as_ref().err()) {
+            self.could_not_publish(error).await;
+        }
+
+        match taken.into_error().or(flushed.err()) {
             None => Ok(()),
-            Some(error) => {
-                self.could_not_publish(&error).await;
-                Err(error)
-            }
+            Some(error) => Err(error),
         }
     }
 
-    /// Flush librdkafka's queue, retrying when the flush times out.
-    async fn flush_queue(&self) -> Result<()> {
+    async fn flush_until(&self, done: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {
             return Ok(());
         };
@@ -209,8 +227,9 @@ impl Producer {
         for attempt in 1..=attempts {
             let producer = producer.clone();
             let timeout = self.inner.flush_timeout;
+            let done = done.clone();
 
-            match run_blocking(move || flush_queue(&producer, timeout)).await {
+            match run_blocking(move || flush_until(&producer, timeout, done)).await {
                 Ok(()) => return Ok(()),
                 Err(KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)) if attempt < attempts => {
                     tokio::time::sleep(self.inner.flush_retry_sleep).await;
@@ -230,16 +249,6 @@ impl Producer {
             connection: self.inner.connection.clone(),
         })
         .await;
-    }
-
-    /// Settle the deliveries of the messages a transaction abort purged, so their failures are
-    /// not returned by the next flush.
-    pub(crate) async fn discard_failures(&self) {
-        if let ProducerBackend::Kafka(_, deliveries) = &self.inner.backend {
-            let _ = self.flush_queue().await;
-            deliveries.settle().await;
-            deliveries.take_failure();
-        }
     }
 
     /// Begin a transaction, initializing transactions on the first call. The connection must
@@ -279,7 +288,7 @@ impl Producer {
 
         // Flushing first sends the messages right away, instead of waiting for `linger.ms`.
         run_blocking(move || {
-            flush_queue(&producer, timeout)?;
+            flush_until(&producer, timeout, || false)?;
             producer.commit_transaction(timeout)
         })
         .await
@@ -324,10 +333,85 @@ impl Producer {
     }
 }
 
+/// The delivery of a message published synchronously. When the caller stops waiting, a failure
+/// it did not return is kept for the next flush.
+struct PendingDelivery<'a> {
+    receiver: Option<oneshot::Receiver<Result<()>>>,
+    result: Option<Result<()>>,
+    deliveries: &'a Deliveries,
+}
+
+impl PendingDelivery<'_> {
+    /// Wait for the delivery report. The receiver is cancel safe, so this can lose a race.
+    async fn wait(&mut self) {
+        if let Some(receiver) = self.receiver.as_mut() {
+            let result = receiver.await.unwrap_or_else(|_| Err(not_reported()));
+            self.receiver = None;
+            self.result = Some(result);
+        }
+    }
+
+    fn try_take(&mut self) {
+        if let Some(result) = self.receiver.as_mut().and_then(|receiver| receiver.try_recv().ok()) {
+            self.receiver = None;
+            self.result = Some(result);
+        }
+    }
+
+    fn finish(mut self) -> Option<Result<()>> {
+        self.result.take()
+    }
+}
+
+impl Drop for PendingDelivery<'_> {
+    fn drop(&mut self) {
+        if let Some(mut receiver) = self.receiver.take() {
+            // Closing first makes a later delivery report record its failure itself.
+            receiver.close();
+
+            if let Ok(Err(error)) = receiver.try_recv() {
+                self.deliveries.record_failure(error);
+            }
+        }
+
+        if let Some(Err(error)) = self.result.take() {
+            self.deliveries.record_failure(error);
+        }
+    }
+}
+
+struct Unsent<'a> {
+    deliveries: &'a Deliveries,
+    generation: Option<u64>,
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.deliveries.not_sent(self.generation.take());
+    }
+}
+
+/// Stops the flush of a message published synchronously, once it is delivered or the caller
+/// stops waiting.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 fn could_not_publish(error: &KafkaError) -> Error {
     Error::CouldNotPublishMessage {
         message: error.to_string(),
         code: error.rdkafka_error_code(),
+    }
+}
+
+fn not_reported() -> Error {
+    Error::CouldNotPublishMessage {
+        message: "The producer was closed before the message was delivered.".into(),
+        code: None,
     }
 }
 
@@ -338,20 +422,38 @@ fn timed_out() -> Error {
     }
 }
 
-/// Wait until every queued message is delivered, and its delivery report handled.
-///
 /// librdkafka ignores `linger.ms` while flushing, so the messages are sent right away. The
 /// producer reports deliveries as events, served by its polling thread, so `rd_kafka_flush`
 /// only waits for the count of messages to reach zero, which happens once their delivery
-/// reports are handled. The flush of rdkafka is not used, because it polls in slices of up to
-/// 100ms that last until the slice ends.
-fn flush_queue(producer: &ThreadedProducer<KafkaContext>, timeout: Duration) -> std::result::Result<(), KafkaError> {
-    let timeout = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+/// reports are handled. It waits in short slices, so the condition is checked while other
+/// messages keep the count above zero. The flush of rdkafka is not used, because it polls in
+/// slices of up to 100ms that last until the slice ends.
+fn flush_until(
+    producer: &ThreadedProducer<KafkaContext>,
+    timeout: Duration,
+    done: impl Fn() -> bool,
+) -> std::result::Result<(), KafkaError> {
+    let deadline = Instant::now() + timeout;
 
-    // SAFETY: the pointer is the live producer handle owned by `producer`.
-    match unsafe { rdkafka::bindings::rd_kafka_flush(producer.client().native_ptr(), timeout) } {
-        rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR => Ok(()),
-        error => Err(KafkaError::Flush(error.into())),
+    loop {
+        if done() {
+            return Ok(());
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            return Err(KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut));
+        }
+
+        let slice = i32::try_from(remaining.min(FLUSH_SLICE).as_millis()).unwrap_or(i32::MAX);
+
+        // SAFETY: the pointer is the live producer handle owned by `producer`.
+        match unsafe { rdkafka::bindings::rd_kafka_flush(producer.client().native_ptr(), slice) } {
+            rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR => return Ok(()),
+            rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR__TIMED_OUT => {}
+            error => return Err(KafkaError::Flush(error.into())),
+        }
     }
 }
 
@@ -359,12 +461,22 @@ fn flush_queue(producer: &ThreadedProducer<KafkaContext>, timeout: Duration) -> 
 /// flag used by the PHP package.
 async fn enqueue(
     producer: &ThreadedProducer<KafkaContext>,
+    deliveries: &Deliveries,
     topic: &str,
     message: &Message,
     key: Option<&[u8]>,
     payload: Option<&[u8]>,
-    opaque: Box<DeliveryOpaque>,
+    waiter: Option<oneshot::Sender<Result<()>>>,
 ) -> Result<()> {
+    // The message counts as pending from here, until librdkafka accepts it and reports its
+    // delivery. It stops counting when it is refused, or when the caller stops waiting while the
+    // queue is full.
+    let opaque = deliveries.opaque(message, waiter);
+    let mut unsent = Unsent {
+        deliveries,
+        generation: opaque.generation(),
+    };
+
     let mut record: BaseRecord<'_, [u8], [u8], Box<DeliveryOpaque>> =
         BaseRecord::with_opaque_to(topic, opaque).headers(owned_headers(message.headers()));
 
@@ -382,7 +494,10 @@ async fn enqueue(
 
     loop {
         match producer.send(record) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                unsent.generation = None;
+                return Ok(());
+            }
             Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), returned)) => {
                 record = returned;
                 tokio::time::sleep(Duration::from_millis(10)).await;

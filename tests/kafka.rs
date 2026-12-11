@@ -805,6 +805,181 @@ async fn flush_returns_the_first_delivery_failure_once() {
     .await;
 }
 
+static DELIVERED_LISTENER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+async fn panic_on_the_first_delivery(_event: laravel::event::Event<MessageDelivered>) {
+    if DELIVERED_LISTENER_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+        panic!("the listener failed");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_delivery_listener_does_not_stop_the_next_events() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_events(|events, _| {
+            events.listen(panic_on_the_first_delivery);
+        })
+        .create();
+
+    app.scope(async || cluster.publish(&topic, 3).await).await;
+
+    assert_eq!(DELIVERED_LISTENER_CALLS.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_panicking_delivery_report_callback_does_not_stop_the_producer() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let reports = Arc::new(AtomicUsize::new(0));
+
+    let counter = reports.clone();
+    cluster.factory.default_connection().on_delivery_report(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("the callback failed");
+        }
+    });
+
+    cluster.publish(&topic, 2).await;
+    cluster
+        .factory
+        .publish_sync(&topic)
+        .with_body(json!({"id": 3}))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(reports.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn only_failed_deliveries_are_reported_when_asked() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let reports = Arc::new(AtomicUsize::new(0));
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "default",
+        ConnectionConfig::new(cluster.cluster.bootstrap_servers())
+            .with_producer_option("delivery.report.only.error", "TRUE"),
+    );
+    let factory = Factory::new(config).with_restart_signal_store(MemoryRestartSignalStore::default());
+
+    let counter = reports.clone();
+    factory.default_connection().on_delivery_report(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+
+    application()
+        .scope(async || {
+            let events = laravel::event::fake();
+
+            factory
+                .publish(&topic)
+                .with_body(json!({"id": 1}))
+                .send()
+                .await
+                .unwrap();
+            factory.flush().await.unwrap();
+            factory
+                .publish_sync(&topic)
+                .with_body(json!({"id": 2}))
+                .send()
+                .await
+                .unwrap();
+
+            events.assert_not_dispatched::<MessageDelivered>();
+        })
+        .await;
+
+    assert_eq!(reports.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn delivery_events_are_dispatched_for_a_producer_created_outside_the_application() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    cluster.factory.default_connection().producer().unwrap();
+
+    application()
+        .scope(async || {
+            let events = laravel::event::fake();
+
+            cluster.publish(&topic, 1).await;
+
+            events.assert_dispatched_times::<MessageDelivered>(1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flush_does_not_wait_for_messages_published_while_it_waits() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let mut connection =
+        ConnectionConfig::new(cluster.cluster.bootstrap_servers()).with_producer_option("linger.ms", "50");
+    connection.producer.flush_timeout_ms = 2000;
+    connection.producer.flush_retries = 1;
+    let mut config = KafkaConfig::default();
+    config.add_connection("default", connection);
+    let factory = Factory::new(config).with_restart_signal_store(MemoryRestartSignalStore::default());
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let publishers: Vec<_> = (0..3)
+        .map(|_| {
+            let (factory, topic, stop) = (factory.clone(), topic.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    factory
+                        .publish(&topic)
+                        .with_body(json!({"id": 0}))
+                        .send()
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    for _ in 0..5 {
+        factory.flush().await.unwrap();
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    for publisher in publishers {
+        publisher.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_synchronous_send_leaves_its_failure_for_the_next_flush() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+
+    cluster.cluster.request_errors(
+        laravel_kafka::rdkafka::types::RDKafkaApiKey::Produce,
+        &[laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_RECORD],
+    );
+
+    // The broker answers slowly, so the send is cancelled before its delivery is reported.
+    cluster
+        .cluster
+        .broker_round_trip_time(1, Duration::from_millis(500))
+        .unwrap();
+
+    let send = cluster.factory.publish_sync(&topic).with_body(json!({"id": 1})).send();
+    assert!(tokio::time::timeout(Duration::from_millis(50), send).await.is_err());
+
+    let error = cluster.factory.flush().await.unwrap_err();
+    assert!(matches!(error, Error::CouldNotPublishMessage { .. }), "{error}");
+}
+
 #[tokio::test]
 async fn messages_published_synchronously_return_their_own_delivery_failure() {
     let cluster = Cluster::new();
@@ -970,6 +1145,33 @@ async fn the_lag_of_a_consumer_group_is_measured() {
         committed[0].lag,
         Some(committed[0].high_watermark - committed[0].committed_offset.unwrap())
     );
+}
+
+#[tokio::test]
+async fn messages_purged_by_an_aborted_transaction_do_not_fail_the_next_flush() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = cluster.factory.connection("transactional");
+    let app = application();
+
+    app.scope(async || {
+        let events = laravel::event::fake();
+
+        connection
+            .transaction(1, async |connection| {
+                for id in 0..10 {
+                    connection.publish(&topic).with_body(json!({ "id": id })).send().await?;
+                }
+
+                Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+            })
+            .await
+            .unwrap_err();
+
+        connection.flush().await.unwrap();
+        events.assert_not_dispatched::<CouldNotPublishMessage>();
+    })
+    .await;
 }
 
 #[tokio::test]
