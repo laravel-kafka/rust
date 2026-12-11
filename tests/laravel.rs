@@ -21,7 +21,7 @@ use laravel_kafka::events::{
 use laravel_kafka::queue::HandleMessage;
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
-use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore};
+use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore, restart_cache_key};
 use laravel_kafka::serializers::MessageDeserializer;
 use laravel_kafka::{
     self as kafka, CacheRestartSignalStore, Conditionable, ConnectionConfig, Consumer, ConsumerBuilder,
@@ -463,8 +463,8 @@ async fn the_restart_command_warns_when_the_cache_store_only_reaches_this_proces
     app.command("kafka:restart-consumers")
         .await
         .assert_successful()
-        .assert_error_output_contains("The cache store [memory] only reaches this process")
-        .assert_error_output_contains("Set CACHE_STORE to a shared store");
+        .assert_error_output_contains("The default cache store [memory] only reaches this process")
+        .assert_error_output_contains("Set KAFKA_CACHE_STORE to a shared store");
 }
 
 fn create_with_discarded_cache() -> Application {
@@ -478,6 +478,50 @@ async fn the_restart_command_fails_when_the_cache_store_keeps_nothing(app: Appli
         .assert_failed()
         .assert_error_output_contains("The default cache store [discard] keeps nothing")
         .assert_error_output_missing("restart signal sent");
+}
+
+fn create_with_a_kafka_cache_store() -> Application {
+    common::configure()
+        .with_env("KAFKA_CACHE_STORE", "signals")
+        .with_config(|config, _env| {
+            config
+                .cache
+                .add_store("signals", laravel::config::cache::StoreConfig::Memory);
+        })
+        .create()
+}
+
+#[laravel::test(app = create_with_a_kafka_cache_store)]
+async fn the_restart_command_stores_the_signal_in_the_kafka_cache_store(app: Application) {
+    app.command("kafka:restart-consumers orders")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("The cache store [signals] only reaches this process");
+
+    assert_eq!(CacheRestartSignalStore.store_name(), "signals");
+    assert!(CacheRestartSignalStore.last_restart_of("orders").await.unwrap() > 0);
+
+    let key = restart_cache_key(Some("orders"));
+    let stored: Option<i64> = laravel::cache::store("signals").unwrap().get(&key).await.unwrap();
+    let in_default_store: Option<i64> = laravel::cache::get(&key).await.unwrap();
+    assert!(stored.is_some());
+    assert_eq!(in_default_store, None);
+}
+
+#[laravel::test]
+async fn an_undefined_kafka_cache_store_stops_the_application_from_booting() {
+    let error = common::configure()
+        .with_env("KAFKA_CACHE_STORE", "signals")
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(
+        error.contains("The cache store [signals] set by KAFKA_CACHE_STORE is not defined"),
+        "{error}"
+    );
 }
 
 #[derive(Default)]
@@ -1108,7 +1152,9 @@ async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers() 
 }
 
 fn with_a_message_id_key() -> Application {
-    common::configure().with_env("MESSAGE_ID_KEY", "x-message-id").create()
+    common::configure()
+        .with_env("KAFKA_MESSAGE_ID_KEY", "x-message-id")
+        .create()
 }
 
 #[laravel::test(app = with_a_message_id_key)]

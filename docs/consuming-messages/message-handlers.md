@@ -59,7 +59,7 @@ The `ConsumerMessage` gives you some handy methods to get the message properties
 - `partition()`: the partition the message was consumed from.
 - `offset()`: the offset of the message in its partition.
 - `timestamp()`: the timestamp of the message, in milliseconds.
-- `message_identifier(key)`: the id of the message, read from the given header. The header is `laravel-kafka::message-id` by default, and can be changed with the `MESSAGE_ID_KEY` environment variable, so pass `&kafka::config().message_id_key`. See [message ids](../producing-messages/configuring-message-payload.md#message-ids).
+- `message_identifier(key)`: the id of the message, read from the given header. The header is `laravel-kafka::message-id` by default, and can be changed with the `KAFKA_MESSAGE_ID_KEY` environment variable, so pass `&kafka::config().message_id_key`. See [message ids](../producing-messages/configuring-message-payload.md#message-ids).
 - `attempts()`: how many times the handler was called with this message, including the current call, when failed messages are [retried](handling-failed-messages.md#retrying-failed-messages).
 - `payload()` and `raw_key()`: the raw bytes received from Kafka.
 

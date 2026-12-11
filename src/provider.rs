@@ -193,6 +193,12 @@ impl ServiceProvider for KafkaServiceProvider {
             return Err(laravel::Error::msg(conflict.clone()));
         }
 
+        if let Some(store) = configured_cache_store(app.config())
+            && !app.config().cache.stores.contains_key(&store)
+        {
+            return Err(laravel::Error::msg(undefined_cache_store(&store).to_string()));
+        }
+
         let factory = app.resolve::<Factory>().await?;
 
         if let Some(runtime) = app.config().get::<Runtime>() {
@@ -263,50 +269,85 @@ impl Runtime {
     }
 }
 
-/// Stores the restart signal in the application's default cache store, under the same key as
-/// the PHP package. This is the default store inside a Laravel application.
+/// Stores the restart signal in a cache store of the application, under the same key as the PHP
+/// package. This is the default store inside a Laravel application.
 ///
-/// Use a cache store every server shares, such as `database` or `redis`, so every consumer
-/// receives the signal.
+/// The cache store is the `cache_store` field of [`KafkaConfig`], read from `KAFKA_CACHE_STORE`,
+/// or the default cache store of the application when it is not set. Use a cache store every
+/// server shares, such as `database` or `redis`, so every consumer receives the signal.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheRestartSignalStore;
 
 /// How long the cache keeps the restart signal: ten years, as the framework's `queue:restart`.
 const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
+impl CacheRestartSignalStore {
+    /// The name of the cache store holding the signal: the `cache_store` field of
+    /// [`KafkaConfig`], or the default cache store of the current application.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Laravel application.
+    pub fn store_name(&self) -> String {
+        let config = laravel::config();
+
+        configured_cache_store(&config).unwrap_or_else(|| config.cache.default.clone())
+    }
+
+    fn store(&self) -> Result<laravel::cache::Repository> {
+        Ok(laravel::cache::store(&self.store_name())?)
+    }
+}
+
+/// The cache store named by the `cache_store` field of [`KafkaConfig`], if any.
+fn configured_cache_store(config: &Config) -> Option<String> {
+    config.get::<KafkaConfig>().and_then(|kafka| kafka.cache_store.clone())
+}
+
 #[async_trait]
 impl RestartSignalStore for CacheRestartSignalStore {
     async fn last_restart(&self, consumer: Option<&str>) -> Result<i64> {
-        Ok(laravel::cache::get::<i64>(&restart_cache_key(consumer))
+        Ok(self
+            .store()?
+            .get::<i64>(&restart_cache_key(consumer))
             .await?
             .unwrap_or(0))
     }
 
     async fn signal_restart(&self, consumer: Option<&str>, time: i64) -> Result<()> {
-        laravel::cache::put(&restart_cache_key(consumer), time, KEPT_FOR).await?;
+        self.store()?.put(&restart_cache_key(consumer), time, KEPT_FOR).await?;
 
         Ok(())
     }
 
-    /// The default `memory` cache store only lives as long as the process that writes to it, so
-    /// a signal sent from `kafka:restart-consumers` never reaches the running consumers. The
-    /// `discard` store keeps nothing at all.
+    /// The `memory` cache store only lives as long as the process that writes to it, so a signal
+    /// sent from `kafka:restart-consumers` never reaches the running consumers. The `discard`
+    /// store keeps nothing at all.
     fn reaches_other_processes(&self) -> Result<Option<String>> {
         let config = laravel::config();
-        let cache = &config.cache;
+        let configured = configured_cache_store(&config);
+        let (name, store) = match &configured {
+            Some(name) => (name.as_str(), "cache store"),
+            None => (config.cache.default.as_str(), "default cache store"),
+        };
 
-        match cache.stores.get(&cache.default) {
+        match config.cache.stores.get(name) {
+            None => Err(undefined_cache_store(name)),
             Some(StoreConfig::Discard) => Err(crate::error::Error::Laravel(format!(
-                "The default cache store [{}] keeps nothing, so no consumer would receive the restart signal. \
-                 Set CACHE_STORE to a shared store, such as database or redis.",
-                cache.default
+                "The {store} [{name}] keeps nothing, so no consumer would receive the restart signal. \
+                 Set KAFKA_CACHE_STORE to a shared store, such as database or redis."
             ))),
             Some(StoreConfig::Memory) => Ok(Some(format!(
-                "The cache store [{}] only reaches this process, so running consumers will not receive the \
-                 restart signal. Set CACHE_STORE to a shared store, such as database or redis.",
-                cache.default
+                "The {store} [{name}] only reaches this process, so running consumers will not receive the \
+                 restart signal. Set KAFKA_CACHE_STORE to a shared store, such as database or redis."
             ))),
             _ => Ok(None),
         }
     }
+}
+
+fn undefined_cache_store(name: &str) -> crate::error::Error {
+    crate::error::Error::Laravel(format!(
+        "The cache store [{name}] set by KAFKA_CACHE_STORE is not defined in the cache configuration."
+    ))
 }
