@@ -3,7 +3,7 @@ members = ["macros"]
 
 [package]
 name = "laravel-kafka-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Produce and consume Kafka messages in Laravel for Rust applications."
@@ -37,7 +37,7 @@ async-trait = "0.1.92"
 futures = "0.3.34"
 indexmap = { version = "2.14.2", features = ["serde"] }
 inventory = "0.3"
-laravel-kafka-rs-macros = { version = "=0.1.0", path = "macros" }
+laravel-kafka-rs-macros = { version = "=0.2.0", path = "macros" }
 laravel-rust = { version = "0.1.2", default-features = false }
 rdkafka = { version = "0.39.0", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
