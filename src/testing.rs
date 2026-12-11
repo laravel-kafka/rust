@@ -155,7 +155,8 @@ impl KafkaFake {
         self.should_receive_messages([message])
     }
 
-    /// The messages published while Kafka is faked.
+    /// The messages published while Kafka is faked, including the messages faked consumers sent
+    /// to their dead letter queue.
     pub fn published_messages(&self) -> Vec<Message> {
         self.state.published.lock().expect("the fake lock is poisoned").clone()
     }

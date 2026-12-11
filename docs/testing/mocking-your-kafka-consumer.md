@@ -58,17 +58,21 @@ The fake consumer handles the messages in order, runs the `before_consuming` and
 
 ### Failed messages
 
-Faked consumers handle failed messages like real ones: they are [retried](../consuming-messages/handling-failed-messages.md), with the attempt number available through `attempts()`, the `failed` hook and the `on_message_failed` callback are notified, and the message is then sent to the dead letter queue, skipped, or stops the consumer, in which case `consume` returns an `Error::StoppedOnFailure` error, with the handler error as its `source`. Instead of publishing messages to the dead letter queue, faked consumers only dispatch the `MessageSentToDlq` event, with the headers the dead letter would have, including the [headers describing the failure](../consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue), so you can assert that a message was sent to it:
+Faked consumers handle failed messages like real ones: they are [retried](../consuming-messages/handling-failed-messages.md), with the attempt number available through `attempts()`, the `failed` hook and the `on_message_failed` callback are notified, and the message is then sent to the dead letter queue, skipped, or stops the consumer, in which case `consume` returns an `Error::StoppedOnFailure` error, with the handler error as its `source`. Messages sent to the dead letter queue are recorded like any published message, with the body and key given to `should_receive_messages`, not serialized, the headers of the consumed message, including its id, and the [headers describing the failure](../consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue). You can assert them like the messages your code publishes:
 
 ```rust
-use laravel_kafka::events::MessageSentToDlq;
+use laravel_kafka::DeadLetterHeaders;
 
-let events = laravel::event::fake();
+let kafka = kafka::fake();
 
 kafka::consumer_for("store_order")?.build()?.consume().await?;
 
-events.assert_dispatched::<MessageSentToDlq>();
+kafka.assert_published_on_where("orders-dlq", |message| {
+    message.header(DeadLetterHeaders::EXCEPTION_MESSAGE) == Some("The order does not exist")
+});
 ```
+
+Like the real dead letter queue producer, this never runs in a transaction, so consumers on a connection with a `transactional.id` keep sending failed messages to the dead letter queue, and the `PublishingMessage` and `MessagePublished` events are not dispatched for dead letters. The `MessageSentToDlq` event is dispatched as well. Since dead letters are recorded as published, `assert_nothing_published` and `assert_published_times` count them, so a test of a consumer with a dead letter queue may use `assert_nothing_published_on` and `assert_published_on_times` with the topic it cares about instead.
 
 ### Testing consumer classes
 

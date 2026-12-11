@@ -5,7 +5,7 @@ mod logs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use laravel_kafka::{self as kafka, ConnectionConfig, Error, Factory, prelude::*};
+use laravel_kafka::{self as kafka, ConnectionConfig, DeadLetterHeaders, Error, Factory, prelude::*};
 use serde_json::json;
 
 #[tokio::test]
@@ -1002,8 +1002,88 @@ async fn faked_consumers_send_failed_messages_to_the_dead_letter_queue() {
         .unwrap();
 
     assert_eq!(*calls.lock().unwrap(), ["0:1", "1:1", "2:1"]);
-    // Faked consumers don't publish to the dead letter queue, they only dispatch the event.
-    fake.assert_nothing_published();
+    fake.assert_published_times(1);
+    fake.assert_published_on_times("orders-dlq", 1);
+    fake.assert_published_on_where("orders-dlq", |message| {
+        message.body() == &json!({"fail": true}) && message.header(DeadLetterHeaders::ORIGINAL_OFFSET) == Some("1")
+    });
+}
+
+#[tokio::test]
+async fn faked_dead_letters_keep_the_body_key_and_headers_of_the_consumed_message() {
+    let fake = kafka::fake();
+    fake.should_receive_message(
+        ConsumerMessage::new("orders")
+            .with_offset(7)
+            .with_key("order-1")
+            .with_header("x-trace", "trace")
+            .with_header("laravel-kafka::message-id", "message-7")
+            .with_body(json!({"fail": true, "id": 1})),
+    );
+
+    kafka::consumer(["orders"])
+        .with_handler(failing_handler(&Calls::default()))
+        .with_dlq_topic("failed-orders")
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let published = fake.published_messages();
+    assert_eq!(published.len(), 1);
+    let dead_letter = &published[0];
+    assert_eq!(dead_letter.topic_name(), Some("failed-orders"));
+    assert_eq!(dead_letter.partition(), None);
+    assert_eq!(dead_letter.key_str(), Some("order-1"));
+    assert_eq!(dead_letter.body(), &json!({"fail": true, "id": 1}));
+    assert_eq!(dead_letter.header("x-trace"), Some("trace"));
+    assert_eq!(dead_letter.message_id(), Some("message-7"));
+    assert_eq!(dead_letter.header(DeadLetterHeaders::ORIGINAL_TOPIC), Some("orders"));
+    assert_eq!(dead_letter.header(DeadLetterHeaders::ORIGINAL_OFFSET), Some("7"));
+    assert_eq!(dead_letter.header(DeadLetterHeaders::ATTEMPTS), Some("1"));
+    assert_eq!(
+        dead_letter.header(DeadLetterHeaders::EXCEPTION_MESSAGE),
+        Some("The order is invalid")
+    );
+
+    // Messages are compared without their id, so a message with the same body, key and headers matches.
+    let expected = Message::create("failed-orders")
+        .with_key("order-1")
+        .with_body(json!({"fail": true, "id": 1}))
+        .with_headers(
+            dead_letter
+                .headers()
+                .iter()
+                .filter(|(name, _)| *name != "laravel-kafka::message-id"),
+        );
+    fake.assert_published_message(&expected);
+    fake.assert_published_on_message("failed-orders", &expected);
+}
+
+#[tokio::test]
+async fn faked_consumers_on_transactional_connections_record_their_dead_letters() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "default",
+        ConnectionConfig::new("localhost:9092").with_producer_option("transactional.id", "app"),
+    );
+    let connection = Factory::new(config).default_connection();
+
+    // Like the real one, the dead letter queue producer is never transactional.
+    connection
+        .consumer(["orders"])
+        .with_handler(failing_handler(&Calls::default()))
+        .with_dlq()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    fake.assert_published_on_times("orders-dlq", 1);
 }
 
 #[tokio::test]

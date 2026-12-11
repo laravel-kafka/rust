@@ -38,12 +38,13 @@ use crate::events::{
     RetryingMessage, StatisticsReported,
 };
 use crate::factory::Services;
-use crate::message::{ConsumerMessage, Offset, TopicPartition, owned_headers};
+use crate::message::{ConsumerMessage, Message, Offset, TopicPartition, owned_headers};
 use crate::producer::{HandlingAttempt, Undelivered};
 use crate::serializers::MessageDeserializer;
 use crate::support::{
     AtomicTimestamp, FailureContext, MessageCounter, NativeSleeper, Retryable, Timer, report_failure,
 };
+use crate::testing::KafkaFake;
 use handler::Pipeline;
 
 /// Errors received from Kafka that do not stop the consumer.
@@ -135,7 +136,11 @@ impl fmt::Display for StopReason {
 
 pub(crate) enum Backend {
     Kafka,
-    Fake(Vec<ConsumerMessage>),
+    /// A faked consumer, handling the given messages and recording its dead letters in the fake.
+    Fake {
+        messages: Vec<ConsumerMessage>,
+        fake: KafkaFake,
+    },
     Detached,
 }
 
@@ -346,7 +351,7 @@ impl Consumer {
 
         let result = match &self.inner.backend {
             Backend::Kafka => self.consume_from_kafka(handle_signals).await,
-            Backend::Fake(messages) => self.consume_fake(messages).await,
+            Backend::Fake { messages, .. } => self.consume_fake(messages).await,
             Backend::Detached => Err(Error::Consumer {
                 message: "A detached consumer can not consume messages.".into(),
                 code: None,
@@ -991,9 +996,12 @@ impl Consumer {
 
     /// Send a failed message to the dead letter queue, with its original payload, key and
     /// headers, and the [`DeadLetterHeaders`] describing the failure. It waits for the delivery,
-    /// so the offset of the message is only stored once the dead letter queue has it. Faked
-    /// consumers don't publish, they only dispatch the event, with the headers a dead letter
-    /// would have.
+    /// so the offset of the message is only stored once the dead letter queue has it.
+    ///
+    /// Faked consumers record the dead letter in the fake like any published message, with the
+    /// decoded body and key of the consumed message rather than its payload. Like the real dead
+    /// letter queue producer, which publishes outside the producer of the connection, this is
+    /// never transactional and dispatches no publishing events.
     async fn send_to_dead_letter_queue(
         &self,
         message: ConsumerMessage,
@@ -1031,6 +1039,18 @@ impl Consumer {
                     message: error.to_string(),
                     code: error.rdkafka_error_code(),
                 })?;
+        }
+
+        if let Backend::Fake { fake, .. } = &self.inner.backend {
+            let mut dead_letter = Message::create(topic.clone())
+                .with_body(message.body())
+                .with_headers(headers.clone());
+
+            if let Some(key) = message.key() {
+                dead_letter = dead_letter.with_key(key.clone());
+            }
+
+            fake.record_published(dead_letter);
         }
 
         let message_identifier = message

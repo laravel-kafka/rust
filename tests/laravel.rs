@@ -1124,7 +1124,9 @@ async fn a_consumer_stopping_on_a_failure_dispatches_the_stop_reason() {
 }
 
 #[laravel::test(app = common::create)]
-async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers(app: Application) {
+async fn faked_dead_letter_queues_record_the_dead_letter_and_dispatch_the_event_with_the_failure_headers(
+    app: Application,
+) {
     app.travel_to(laravel::time::Timestamp::from_millisecond(1_800_000_000_123).unwrap());
     let events = laravel::event::fake();
     let kafka = kafka::fake();
@@ -1173,6 +1175,40 @@ async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers(ap
                     (DeadLetterHeaders::EXCEPTION_CODE, "422"),
                 ]
     });
+
+    let published = kafka.published_messages();
+    assert_eq!(published.len(), 1);
+    let dead_letter = &published[0];
+    assert_eq!(dead_letter.topic_name(), Some("orders-dlq"));
+    assert_eq!(dead_letter.key_str(), Some("order-1"));
+    assert_eq!(dead_letter.body(), &json!({ "fail": true }));
+    assert_eq!(dead_letter.message_id(), Some("message-7"));
+    events.assert_dispatched_where::<MessageSentToDlq>(|event| &event.headers == dead_letter.headers());
+    // Like the real dead letter queue producer, the dead letter is published without the publishing events.
+    events
+        .assert_not_dispatched::<PublishingMessage>()
+        .assert_not_dispatched::<MessagePublished>();
+}
+
+#[laravel::test(app = with_a_transactional_default_connection)]
+async fn faked_consumers_on_transactional_connections_record_their_dead_letters(_app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(3), order(4)]);
+
+    kafka::consumer(["orders"])
+        .with_handler(fail_marked_orders)
+        .with_dlq_topic("failed-orders")
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    kafka
+        .assert_published_times(1)
+        .assert_published_on_where("failed-orders", |message| {
+            message.key_str() == Some("order-1") && message.header(DeadLetterHeaders::ORIGINAL_OFFSET) == Some("3")
+        });
 }
 
 fn with_a_message_id_key() -> Application {
@@ -1213,6 +1249,9 @@ async fn faked_messages_keep_the_id_they_are_given_through_retries_and_the_dead_
     assert_eq!(ids.len(), 2);
     assert_eq!(ids[0], ids[1]);
     events.assert_dispatched_where::<MessageSentToDlq>(|event| event.message_identifier() == ids[0]);
+    kafka.assert_published_on_where("orders-dlq", |message| {
+        message.message_id_key() == "x-message-id" && message.message_id() == Some(ids[0].as_str())
+    });
 }
 
 #[laravel::test(app = common::create)]

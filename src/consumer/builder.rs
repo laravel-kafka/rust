@@ -632,10 +632,10 @@ impl ConsumerBuilder {
         self.config.dlq = self.resolve_dlq()?;
 
         let backend = match &self.fake {
-            Some(fake) => Backend::Fake(with_message_ids(
-                fake.messages_to_consume(),
-                &self.services.config.message_id_key,
-            )),
+            Some(fake) => Backend::Fake {
+                messages: with_message_ids(fake.messages_to_consume(), &self.services.config.message_id_key),
+                fake: fake.clone(),
+            },
             None => Backend::Kafka,
         };
 
