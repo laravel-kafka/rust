@@ -383,7 +383,8 @@ impl ConsumerMessage {
         self.raw_key.as_deref()
     }
 
-    /// The message identifier. Messages without one get a new identifier when consumed.
+    /// The message identifier. Messages without one get a new identifier when consumed, by a
+    /// real consumer or a faked one.
     pub fn message_identifier(&self, message_id_key: &str) -> Result<&str> {
         self.header(message_id_key).ok_or(Error::MessageIdNotSet)
     }

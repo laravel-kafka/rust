@@ -48,7 +48,7 @@ async fn post_is_marked_as_published() -> laravel::Result<()> {
 }
 ```
 
-Only the topic name and the body of the messages are usually relevant. `ConsumerMessage::new` creates a message on partition `0`, at offset `0`, without headers, key or timestamp, and the `with_key`, `with_header`, `with_partition`, `with_offset` and `with_timestamp` methods set the rest. `with_body` sets the decoded body, which is what your handler reads, as the fake consumer does not run the deserializer.
+Only the topic name and the body of the messages are usually relevant. `ConsumerMessage::new` creates a message on partition `0`, at offset `0`, without headers, key or timestamp, and the `with_key`, `with_header`, `with_partition`, `with_offset` and `with_timestamp` methods set the rest. `with_body` sets the decoded body, which is what your handler reads, as the fake consumer does not run the deserializer. Like a real consumer, a faked consumer gives a message without an [id](../producing-messages/configuring-message-payload.md#message-ids) a new one, in the header named by the `message_id_key` of the configuration, so `message_identifier` works in your handlers. The message keeps that id when it is retried, sent to the dead letter queue, or consumed again by another call to `consume`. The message your handler receives then has a header the message you gave to `should_receive_messages` may not have, so compare them without it.
 
 `should_receive_messages` returns the fake, so you can chain it, and `should_receive_message` adds a single message. Give the fake its messages before the consumer is built: the consumer takes them when it's built, and consumes all of them, whatever their topic.
 

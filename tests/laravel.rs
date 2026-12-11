@@ -1059,6 +1059,44 @@ async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers() 
     });
 }
 
+fn with_a_message_id_key() -> Application {
+    common::configure().with_env("MESSAGE_ID_KEY", "x-message-id").create()
+}
+
+#[laravel::test(app = with_a_message_id_key)]
+async fn faked_messages_keep_the_id_they_are_given_through_retries_and_the_dead_letter_queue() {
+    let events = laravel::event::fake();
+    // The fake may be created before the consumer, the id uses the key of the application.
+    let kafka = kafka::fake();
+    kafka.should_receive_message(failing_order(3));
+
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let recorded = ids.clone();
+    kafka::consumer(["orders"])
+        .with_handler(move |message: ConsumerMessage| {
+            let recorded = recorded.clone();
+            async move {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(message.message_identifier("x-message-id")?.to_owned());
+                fail_marked_orders(message).await
+            }
+        })
+        .retry_failed_messages(1, Duration::ZERO)
+        .with_dlq()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    let ids = ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    events.assert_dispatched_where::<MessageSentToDlq>(|event| event.message_identifier() == ids[0]);
+}
+
 #[laravel::test(app = common::create)]
 async fn consumers_stopped_by_their_handler_report_the_requested_reason() {
     let events = laravel::event::fake();

@@ -598,7 +598,10 @@ impl ConsumerBuilder {
         self.config.dlq = self.resolve_dlq()?;
 
         let backend = match &self.fake {
-            Some(fake) => Backend::Fake(fake.messages_to_consume()),
+            Some(fake) => Backend::Fake(with_message_ids(
+                fake.messages_to_consume(),
+                &self.services.config.message_id_key,
+            )),
             None => Backend::Kafka,
         };
 
@@ -620,4 +623,17 @@ impl ConsumerBuilder {
             backend,
         ))
     }
+}
+
+/// Like a real consumer, give each faked message without an id a new one, so handlers can
+/// rely on it. The ids are given once, when the consumer is built, so a message keeps its id
+/// across retries, the dead letter queue and repeated calls to `consume()`.
+fn with_message_ids(messages: Vec<ConsumerMessage>, message_id_key: &str) -> Vec<ConsumerMessage> {
+    messages
+        .into_iter()
+        .map(|message| match message.header(message_id_key) {
+            Some(_) => message,
+            None => message.with_header(message_id_key, uuid::Uuid::new_v4()),
+        })
+        .collect()
 }
