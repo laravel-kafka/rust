@@ -37,6 +37,8 @@ struct Inner {
     flush_timeout: Duration,
     flush_retries: u32,
     flush_retry_sleep: Duration,
+    /// How long transaction calls wait for Kafka, unless they are given a timeout.
+    transaction_timeout: Duration,
     transaction_initialized: AtomicBool,
     /// Whether the producer has a `transactional.id`, so it only publishes inside transactions.
     transactional: bool,
@@ -92,6 +94,7 @@ impl Producer {
                 flush_timeout: Duration::from_millis(settings.flush_timeout_ms),
                 flush_retries: settings.flush_retries,
                 flush_retry_sleep: Duration::from_millis(settings.flush_retry_sleep_ms),
+                transaction_timeout: Duration::from_millis(settings.transaction_timeout_ms),
                 transaction_initialized: AtomicBool::new(false),
                 transactional,
                 in_transaction,
@@ -116,6 +119,17 @@ impl Producer {
             }
             ProducerBackend::Fake(_) => false,
         }
+    }
+
+    /// How long the transaction methods wait for Kafka when they are given no timeout: the
+    /// `transaction_timeout_ms` of the producer settings of the connection.
+    pub fn transaction_timeout(&self) -> Duration {
+        self.inner.transaction_timeout
+    }
+
+    /// Whether both producers are clones of the same producer.
+    pub(crate) fn same_as(&self, other: &Producer) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     #[cfg(test)]
@@ -313,7 +327,11 @@ impl Producer {
     /// [`Error::TransactionShouldBeAborted`] or [`Error::TransactionFatal`] as Kafka requires.
     /// Other errors, such as beginning a transaction while another one is running, are returned
     /// as [`Error::Kafka`], as the producer can still be used.
-    pub async fn begin_transaction(&self, timeout: Duration) -> Result<()> {
+    ///
+    /// Initializing transactions waits for the given timeout, or for the
+    /// [transaction timeout](Producer::transaction_timeout) of the connection when it is `None`.
+    /// Beginning a transaction itself doesn't wait for Kafka.
+    pub async fn begin_transaction(&self, timeout: Option<Duration>) -> Result<()> {
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {
             self.inner.in_transaction.store(true, Ordering::SeqCst);
             return Ok(());
@@ -321,6 +339,7 @@ impl Producer {
 
         if !self.inner.transaction_initialized.load(Ordering::SeqCst) {
             let producer = producer.clone();
+            let timeout = timeout.unwrap_or(self.inner.transaction_timeout);
 
             run_blocking(move || producer.init_transactions(timeout))
                 .await
@@ -340,8 +359,15 @@ impl Producer {
         Ok(())
     }
 
-    /// Commit the current transaction.
-    pub async fn commit_transaction(&self, timeout: Duration) -> Result<()> {
+    /// Commit the current transaction, waiting for the given timeout, or for the
+    /// [transaction timeout](Producer::transaction_timeout) of the connection when it is `None`.
+    ///
+    /// A commit that timed out returns [`Error::TransactionShouldBeRetried`], and keeps running
+    /// in librdkafka, so it may still succeed. Call `commit_transaction` again to wait for its
+    /// result: librdkafka rejects any other transaction call on this producer until then.
+    pub async fn commit_transaction(&self, timeout: Option<Duration>) -> Result<()> {
+        let timeout = timeout.unwrap_or(self.inner.transaction_timeout);
+
         // librdkafka stops accepting messages once the transaction is being committed or
         // aborted, even when that fails.
         self.inner.in_transaction.store(false, Ordering::SeqCst);
@@ -361,8 +387,13 @@ impl Producer {
         .map_err(|error| self.transaction_error(error))
     }
 
-    /// Abort the current transaction.
-    pub async fn abort_transaction(&self, timeout: Duration) -> Result<()> {
+    /// Abort the current transaction, waiting for the given timeout, or for the
+    /// [transaction timeout](Producer::transaction_timeout) of the connection when it is `None`.
+    /// Like a commit, an abort that timed out keeps running in librdkafka, until
+    /// `abort_transaction` is called again.
+    pub async fn abort_transaction(&self, timeout: Option<Duration>) -> Result<()> {
+        let timeout = timeout.unwrap_or(self.inner.transaction_timeout);
+
         self.inner.in_transaction.store(false, Ordering::SeqCst);
 
         let ProducerBackend::Kafka(producer, _) = &self.inner.backend else {

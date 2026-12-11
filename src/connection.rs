@@ -17,9 +17,6 @@ use crate::factory::Services;
 use crate::producer::{Deliveries, PendingMessage, Producer, ProducerBackend, run_blocking};
 use crate::testing;
 
-/// How long transactions wait for Kafka, like the PHP package.
-const TRANSACTION_TIMEOUT: Duration = Duration::from_millis(1000);
-
 struct Inner {
     name: String,
     config: ConnectionConfig,
@@ -138,8 +135,20 @@ impl Connection {
     /// librdkafka can't use a producer after a fatal error, such as being fenced off by a newer
     /// producer using the same `transactional.id`, so a producer with a fatal error is replaced
     /// by a new one.
+    ///
+    /// Returns an [`Error::InvalidArgument`] when the `transaction_timeout_ms` of the producer
+    /// settings is 0, as it must be at least 1 millisecond.
     pub fn producer(&self) -> Result<Producer> {
         let settings = &self.inner.config.producer;
+
+        if settings.transaction_timeout_ms < 1 {
+            return Err(Error::InvalidArgument(format!(
+                "The transaction timeout of the Kafka connection [{}] must be at least 1 millisecond, [{}] given.",
+                self.name(),
+                settings.transaction_timeout_ms
+            )));
+        }
+
         let serializer = settings
             .serializer
             .clone()
@@ -208,6 +217,17 @@ impl Connection {
         Ok(created)
     }
 
+    /// Stop using the given producer, when it is still the producer of this connection, so the
+    /// next message or transaction uses a new one.
+    fn discard_producer(&self, producer: &Producer) {
+        let mut current = self.inner.producer.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if current.as_ref().is_some_and(|current| current.same_as(producer)) {
+            tracing::warn!(target: "laravel_kafka", connection = self.name(), "Replacing a Kafka producer after a transaction timed out");
+            discard(current.take().expect("the producer is set"));
+        }
+    }
+
     /// Wait until every message queued on this connection is delivered.
     pub async fn flush(&self) -> Result<()> {
         let producer = self
@@ -232,6 +252,17 @@ impl Connection {
     /// a fatal error, such as the producer being fenced off by a newer one using the same
     /// `transactional.id`, the error is returned without aborting, as the producer can't be used
     /// anymore, and the next message or transaction on this connection uses a new producer.
+    ///
+    /// Initializing transactions, before the first one, and committing or aborting a transaction
+    /// wait for up to the `transaction_timeout_ms` of the producer settings, 30 seconds by
+    /// default, and a timeout is retried like the other retriable errors. A transaction can
+    /// therefore block for several times that long when the cluster is unreachable. When a commit
+    /// times out on every attempt, it returns [`Error::TransactionShouldBeRetried`], but the commit
+    /// may still succeed in the background, so running the transaction again could publish its
+    /// messages twice. librdkafka rejects any other transaction call on that producer until the
+    /// commit ends, so the connection replaces it, without aborting, and Kafka completes or
+    /// aborts the pending transaction once the new producer initializes its transactions. An abort
+    /// that times out on every attempt replaces the producer as well.
     ///
     /// The producer options of the connection must set a `transactional.id`. Transactions can't
     /// be nested, nor run concurrently on the same connection: calling this while another
@@ -292,33 +323,41 @@ impl Connection {
             // The first transaction also initializes the producer transactions, which fails with a
             // retriable error while the transaction coordinator is not available yet, for instance
             // on a new cluster.
-            retrying(attempts, || producer.begin_transaction(TRANSACTION_TIMEOUT)).await?;
+            retrying(attempts, || producer.begin_transaction(None)).await?;
 
             let result = match callback(self.clone()).await {
                 Ok(result) => result,
                 Err(error) => {
                     // After a fatal error, there is no transaction left to abort.
                     if !producer.has_fatal_error() {
-                        Self::abort(producer, attempts).await;
+                        self.abort(producer, attempts).await;
                     }
 
                     return Err(error);
                 }
             };
 
-            match retrying(attempts, || producer.commit_transaction(TRANSACTION_TIMEOUT)).await {
+            match retrying(attempts, || producer.commit_transaction(None)).await {
                 Ok(()) => {
                     // The commit delivered the messages, which settles the pending deliveries.
                     producer.flush().await?;
                     return Ok(result);
                 }
                 Err(error) if producer.has_fatal_error() => return Err(error.into()),
+                // A commit that timed out on every attempt is still running in librdkafka, which
+                // rejects anything else until it ends, and may still succeed. The producer is
+                // replaced, and the new one makes Kafka complete or abort the pending transaction
+                // when it initializes its transactions.
+                Err(error @ Error::TransactionShouldBeRetried(_)) => {
+                    self.discard_producer(producer);
+                    return Err(error.into());
+                }
                 Err(error @ Error::TransactionShouldBeAborted(_)) if attempt < attempts => {
                     tracing::warn!(target: "laravel_kafka", connection = self.name(), %error, "Retrying an aborted Kafka transaction");
-                    Self::abort(producer, attempts).await;
+                    self.abort(producer, attempts).await;
                 }
                 Err(error) => {
-                    Self::abort(producer, attempts).await;
+                    self.abort(producer, attempts).await;
                     return Err(error.into());
                 }
             }
@@ -329,8 +368,14 @@ impl Connection {
 
     /// Abort the transaction, retrying retriable errors, and reporting a failure to do so instead
     /// of hiding the error that caused it.
-    async fn abort(producer: &Producer, attempts: u32) {
-        if let Err(error) = retrying(attempts, || producer.abort_transaction(TRANSACTION_TIMEOUT)).await {
+    async fn abort(&self, producer: &Producer, attempts: u32) {
+        if let Err(error) = retrying(attempts, || producer.abort_transaction(None)).await {
+            // Like a commit, an abort that timed out on every attempt is still running, so the
+            // producer is replaced.
+            if matches!(error, Error::TransactionShouldBeRetried(_)) {
+                self.discard_producer(producer);
+            }
+
             crate::support::report(&error);
         }
     }
@@ -626,6 +671,19 @@ mod tests {
         };
 
         assert_eq!(error, rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR);
+    }
+
+    #[test]
+    fn the_transaction_timeout_must_be_at_least_one_millisecond() {
+        let config = ConnectionConfig::new("localhost:1").with_transaction_timeout(Duration::from_micros(500));
+        let connection = Connection::new("default", config, Arc::new(Services::new(KafkaConfig::default())));
+
+        let error = connection.producer().err().unwrap();
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "The transaction timeout of the Kafka connection [default] must be at least 1 millisecond, [0] given."
+        );
     }
 
     #[tokio::test]

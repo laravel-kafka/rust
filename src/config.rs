@@ -3,12 +3,16 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use laravel::config::Env;
 
 use crate::error::Error;
 use crate::serializers::{MessageDeserializer, MessageSerializer};
+
+/// How long transactions wait for Kafka by default, in milliseconds.
+pub(crate) const DEFAULT_TRANSACTION_TIMEOUT_MS: u64 = 30_000;
 
 /// The default name of the header holding the message id.
 pub const DEFAULT_MESSAGE_ID_KEY: &str = "laravel-kafka::message-id";
@@ -198,6 +202,10 @@ pub struct ProducerSettings {
     pub flush_retries: u32,
     /// How long, in milliseconds, to wait between flush retries.
     pub flush_retry_sleep_ms: u64,
+    /// How long, in milliseconds, to wait for Kafka when initializing, committing or aborting a
+    /// transaction, on connections with a `transactional.id`. Defaults to 30 seconds, and must be
+    /// at least 1 millisecond.
+    pub transaction_timeout_ms: u64,
     /// librdkafka options applied only to the producer.
     pub options: Options,
     /// The serializer of the messages published through this connection, instead of the
@@ -211,6 +219,7 @@ impl fmt::Debug for ProducerSettings {
             .field("flush_timeout_ms", &self.flush_timeout_ms)
             .field("flush_retries", &self.flush_retries)
             .field("flush_retry_sleep_ms", &self.flush_retry_sleep_ms)
+            .field("transaction_timeout_ms", &self.transaction_timeout_ms)
             .field("options", &self.options)
             .field("serializer", &self.serializer.is_some())
             .finish()
@@ -263,6 +272,7 @@ impl ConnectionConfig {
                 flush_timeout_ms: 1000,
                 flush_retries: 10,
                 flush_retry_sleep_ms: 100,
+                transaction_timeout_ms: DEFAULT_TRANSACTION_TIMEOUT_MS,
                 options: producer_options,
                 serializer: None,
             },
@@ -351,6 +361,15 @@ impl ConnectionConfig {
     /// Set a librdkafka option applied only to consumers.
     pub fn with_consumer_option(mut self, name: impl Into<String>, value: impl ToString) -> Self {
         self.consumer.options.insert(name.into(), value.to_string());
+        self
+    }
+
+    /// Set how long to wait for Kafka when initializing, committing or aborting a transaction,
+    /// 30 seconds by default. They wait for the transaction coordinator of the cluster, and a
+    /// commit also waits for its messages to be delivered, so allow for the latency of the
+    /// cluster. The timeout is kept in milliseconds, and must be at least 1 millisecond.
+    pub fn with_transaction_timeout(mut self, timeout: Duration) -> Self {
+        self.producer.transaction_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
@@ -764,6 +783,25 @@ mod tests {
         let options = security_options(SecurityProtocol::Ssl, None);
         assert_eq!(options["security.protocol"], "SSL");
         assert!(!options.contains_key("sasl.username"));
+    }
+
+    #[test]
+    fn transactions_wait_30_seconds_for_kafka_by_default() {
+        assert_eq!(
+            ConnectionConfig::new("kafka:9092").producer.transaction_timeout_ms,
+            30_000
+        );
+        assert_eq!(
+            KafkaConfig::from_env(&Env::default())
+                .default_connection()
+                .unwrap()
+                .producer
+                .transaction_timeout_ms,
+            30_000
+        );
+
+        let connection = ConnectionConfig::new("kafka:9092").with_transaction_timeout(Duration::from_secs(45));
+        assert_eq!(connection.producer.transaction_timeout_ms, 45_000);
     }
 
     #[test]
