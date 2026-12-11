@@ -103,6 +103,22 @@ Kafka only accepts messages from a producer with a `transactional.id` inside a t
 
 Kafka reports some transaction errors as temporary. When beginning, committing or aborting the transaction fails with a retriable error, such as the transaction coordinator still loading on a new cluster, it is retried, and when Kafka requires the transaction to be aborted, it is aborted and the closure runs again. Both happen up to the given number of attempts.
 
+Initializing transactions, which happens before the first one, and committing or aborting a transaction wait for the transaction coordinator of the cluster, and for a commit, for its messages to be delivered. Each of these calls waits for up to 30 seconds by default, and a timeout is retried like the other retriable errors, so a transaction can block for several times that long on an unreachable cluster. Keep this in mind for HTTP requests and queued jobs with their own timeouts. You can change how long to wait with the `with_transaction_timeout` method of the connection, which sets the `transaction_timeout_ms` field of its `producer` settings:
+
+```rust
+use std::time::Duration;
+
+use laravel_kafka::ConnectionConfig;
+
+ConnectionConfig::new("kafka:9092")
+    .with_transaction_timeout(Duration::from_secs(60))
+    .with_producer_option("transactional.id", format!("payments-{}", std::process::id()));
+```
+
+The timeout must be at least 1 millisecond: with a `transaction_timeout_ms` of 0, getting the producer of the connection, and so publishing or running a transaction, returns `Error::InvalidArgument`. The `begin_transaction`, `commit_transaction` and `abort_transaction` methods of the producer take an `Option<Duration>`, where `None` uses the timeout of the connection.
+
+When a commit times out on every attempt, `transaction` returns `Error::TransactionShouldBeRetried`, but the commit may still succeed in the background, so running the transaction again could publish its messages twice. librdkafka rejects any other transaction call on that producer until the commit ends, so the connection replaces its producer, without aborting the transaction, and Kafka completes or aborts the pending transaction once the new producer initializes its transactions. An abort that times out on every attempt replaces the producer as well.
+
 As the closure may run more than once, avoid side effects in it other than publishing messages. The producer of the connection runs one transaction at a time, so transactions can't be nested, nor run concurrently on the same connection: calling `transaction` while another transaction is running on the connection returns `Error::InvalidArgument`. Kafka allows a single producer at a time for each `transactional.id`: when a producer starts a transaction, older producers using the same id are fenced off and their transactions fail. Every process publishing transactions, such as each server or queue worker, must therefore use its own id, which is why the example includes the process id.
 
 Some errors are fatal, such as a producer being fenced off: `transaction` returns them without aborting the transaction, usually as `Error::TransactionFatal`, as the producer can't be used anymore. The connection then discards that producer, so the next message or transaction on it uses a new one. Other transaction errors that Kafka neither asks to retry nor to abort are returned as `Error::Kafka`, and the producer is kept.

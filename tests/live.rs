@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel_kafka::{
-    Connection, ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig,
+    Connection, ConnectionConfig, Consumer, ConsumerMessage, Error, Factory, HandlerError, KafkaConfig, Message,
 };
 use serde_json::json;
 
@@ -462,4 +462,134 @@ async fn a_fenced_connection_commits_its_next_transaction_with_a_new_producer() 
         .map(|message| message.body()["id"].as_i64().unwrap())
         .collect();
     assert_eq!(ids, committed);
+}
+
+/// Begin a transaction on the producer of the connection, waiting for its transactions to be
+/// initialized for longer than the transaction timeout of the connection.
+async fn begin_waiting_for_the_transaction_coordinator(connection: &Connection) {
+    let producer = connection.producer().unwrap();
+
+    for attempt in 1.. {
+        match producer.begin_transaction(Some(Duration::from_secs(30))).await {
+            Ok(()) => break,
+            Err(Error::TransactionShouldBeRetried(_)) if attempt < 30 => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => panic!("The transaction coordinator is not available: {error}"),
+        }
+    }
+}
+
+/// Create a topic with the given number of partitions.
+async fn create_topic(brokers: &str, topic: &str, partitions: i32) {
+    use laravel_kafka::rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use laravel_kafka::rdkafka::client::DefaultClientContext;
+
+    let admin: AdminClient<DefaultClientContext> = laravel_kafka::rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+
+    for result in admin
+        .create_topics(
+            &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
+            &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
+        )
+        .await
+        .unwrap()
+    {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_connection_whose_transaction_timed_out_commits_the_next_one_with_a_new_producer() {
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    // Delivering a message to each partition, and committing, which writes a marker to each of
+    // them, usually takes longer than a millisecond.
+    let partitions = 100;
+    let topic = unique("ledger");
+    create_topic(&brokers, &topic, partitions).await;
+
+    let factory = factory(brokers.clone());
+    let mut config = factory.config().clone();
+    config.add_connection(
+        "transactional",
+        ConnectionConfig::new(brokers)
+            .with_producer_option("transactional.id", unique("tx"))
+            .with_transaction_timeout(Duration::from_millis(1)),
+    );
+    let connection = Factory::new(config).connection("transactional");
+
+    // A millisecond is too short to initialize transactions, but not to begin one afterwards.
+    begin_waiting_for_the_transaction_coordinator(&connection).await;
+    connection
+        .producer()
+        .unwrap()
+        .abort_transaction(Some(Duration::from_secs(30)))
+        .await
+        .unwrap();
+
+    // A transaction can still end within a millisecond, so they run until one times out, either
+    // committing, or aborting after its messages could not be delivered in time.
+    let mut stuck = None;
+
+    for _ in 0..20 {
+        let producer = connection.producer().unwrap();
+        let _ = connection
+            .transaction(3, async |connection| {
+                for partition in 0..partitions {
+                    connection
+                        .publish(&topic)
+                        .with_message(Message::new().on_partition(partition))
+                        .with_body(json!({"id": 0}))
+                        .send()
+                        .await?;
+                }
+
+                Ok::<_, Error>(())
+            })
+            .await;
+
+        let replaced = connection.producer().unwrap();
+
+        if !std::ptr::eq(producer.kafka_producer().unwrap(), replaced.kafka_producer().unwrap()) {
+            stuck = Some(producer);
+            break;
+        }
+    }
+
+    let stuck = stuck.expect("No transaction timed out.");
+
+    // librdkafka rejects anything else until the commit or abort ends, so this producer could
+    // never run another transaction.
+    let error = stuck.begin_transaction(None).await.unwrap_err();
+    assert!(error.to_string().contains("Conflicting"), "{error}");
+
+    let replaced = connection.producer().unwrap();
+    begin_waiting_for_the_transaction_coordinator(&connection).await;
+    connection
+        .publish(&topic)
+        .with_message(Message::new().on_partition(0))
+        .with_body(json!({"id": 1}))
+        .send()
+        .await
+        .unwrap();
+    replaced
+        .commit_transaction(Some(Duration::from_secs(30)))
+        .await
+        .unwrap();
+
+    // Transactions that committed before, and a commit that timed out, may have published
+    // messages as well.
+    let ids: Vec<i64> = drain(&factory, &topic)
+        .await
+        .iter()
+        .map(|message| message.body()["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.iter().filter(|id| **id == 1).count(), 1, "{ids:?}");
 }

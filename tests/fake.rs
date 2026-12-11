@@ -727,20 +727,14 @@ async fn faked_transactional_connections_only_publish_inside_a_transaction() {
 
     // Transactions begun on the producer itself work as well.
     let producer = connection.producer().unwrap();
-    producer
-        .begin_transaction(std::time::Duration::from_secs(1))
-        .await
-        .unwrap();
+    producer.begin_transaction(None).await.unwrap();
     connection
         .publish("ledger")
         .with_body(json!({"amount": 40}))
         .send()
         .await
         .unwrap();
-    producer
-        .abort_transaction(std::time::Duration::from_secs(1))
-        .await
-        .unwrap();
+    producer.abort_transaction(None).await.unwrap();
     fake.assert_published_times(2);
 
     assert!(matches!(

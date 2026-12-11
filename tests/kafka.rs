@@ -1183,10 +1183,11 @@ async fn retriable_errors_beginning_a_transaction_are_retried() {
 
     // The coordinator keeps loading for longer than a single attempt waits for it.
     let loading = [RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS; 15];
+    let mut config = cluster.factory.config().clone();
+    config.connection_mut("transactional").producer.transaction_timeout_ms = 1000;
 
     cluster.cluster.request_errors(RDKafkaApiKey::InitProducerId, &loading);
-    let error = cluster
-        .factory
+    let error = Factory::new(config.clone())
         .connection("transactional")
         .transaction(1, async |_connection| Ok::<_, Error>(()))
         .await
@@ -1195,7 +1196,7 @@ async fn retriable_errors_beginning_a_transaction_are_retried() {
 
     cluster.cluster.clear_request_errors(RDKafkaApiKey::InitProducerId);
     cluster.cluster.request_errors(RDKafkaApiKey::InitProducerId, &loading);
-    let committed = Factory::new(cluster.factory.config().clone())
+    let committed = Factory::new(config)
         .connection("transactional")
         .transaction(10, async |connection| {
             connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
@@ -1214,13 +1215,13 @@ async fn transaction_errors_that_are_not_fatal_keep_the_producer() {
     let producer = connection.producer().unwrap();
     let timeout = Duration::from_secs(5);
 
-    producer.begin_transaction(timeout).await.unwrap();
-    let error = producer.begin_transaction(timeout).await.unwrap_err();
+    producer.begin_transaction(Some(timeout)).await.unwrap();
+    let error = producer.begin_transaction(Some(timeout)).await.unwrap_err();
 
     assert!(matches!(error, Error::Kafka(_)), "{error:?}");
     assert!(!producer.has_fatal_error());
 
-    producer.abort_transaction(timeout).await.unwrap();
+    producer.abort_transaction(Some(timeout)).await.unwrap();
     connection
         .transaction(1, async |_connection| Ok::<_, Error>(()))
         .await
@@ -1277,9 +1278,9 @@ async fn messages_of_a_transactional_connection_can_only_be_published_inside_a_t
 
         // Transactions begun on the producer itself work as well.
         let producer = connection.producer().unwrap();
-        producer.begin_transaction(Duration::from_secs(5)).await.unwrap();
+        producer.begin_transaction(Some(Duration::from_secs(5))).await.unwrap();
         publish(5).await.unwrap();
-        producer.commit_transaction(Duration::from_secs(5)).await.unwrap();
+        producer.commit_transaction(Some(Duration::from_secs(5))).await.unwrap();
         assert_requires_transaction(publish(6).await, "after committing on the producer");
 
         events.assert_dispatched_times::<PublishingMessage>(3);
@@ -1349,7 +1350,7 @@ async fn messages_can_not_be_published_once_the_transaction_is_being_aborted_eve
     let producer = connection.producer().unwrap();
     let timeout = Duration::from_secs(5);
 
-    producer.begin_transaction(timeout).await.unwrap();
+    producer.begin_transaction(Some(timeout)).await.unwrap();
     connection
         .publish(&topic)
         .with_body(json!({"id": 0}))
@@ -1362,7 +1363,7 @@ async fn messages_can_not_be_published_once_the_transaction_is_being_aborted_eve
     cluster.cluster.request_errors(RDKafkaApiKey::EndTxn, &loading);
 
     let error = producer
-        .abort_transaction(Duration::from_millis(500))
+        .abort_transaction(Some(Duration::from_millis(500)))
         .await
         .unwrap_err();
     assert!(matches!(error, Error::TransactionShouldBeRetried(_)), "{error:?}");
@@ -1406,6 +1407,128 @@ async fn retriable_errors_aborting_a_transaction_are_retried() {
     // The transaction was aborted, so the next one begins.
     connection
         .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+}
+
+/// A transactional connection waiting for Kafka for the given time in transactions.
+fn transactional_connection(cluster: &Cluster, timeout: Duration) -> laravel_kafka::Connection {
+    connection_with(cluster, |connection| {
+        connection
+            .with_producer_option("transactional.id", format!("tx-{}", uuid()))
+            .with_transaction_timeout(timeout)
+    })
+}
+
+/// Make every request to the mock broker take the given time.
+fn slow_down(cluster: &Cluster, delay: Duration) {
+    cluster.cluster.broker_round_trip_time(1, delay).unwrap();
+}
+
+#[tokio::test]
+async fn the_transaction_timeout_can_be_configured_and_overridden() {
+    let cluster = Cluster::new();
+
+    let producer = cluster.factory.connection("transactional").producer().unwrap();
+    assert_eq!(producer.transaction_timeout(), Duration::from_secs(30));
+
+    let connection = transactional_connection(&cluster, Duration::from_millis(100));
+    let producer = connection.producer().unwrap();
+    assert_eq!(producer.transaction_timeout(), Duration::from_millis(100));
+
+    slow_down(&cluster, Duration::from_millis(500));
+
+    let error = producer.begin_transaction(None).await.unwrap_err();
+    assert!(matches!(error, Error::TransactionShouldBeRetried(_)), "{error:?}");
+
+    producer.begin_transaction(Some(Duration::from_secs(10))).await.unwrap();
+    producer.abort_transaction(Some(Duration::from_secs(10))).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_producer_is_replaced_when_the_commit_times_out_on_every_attempt() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = transactional_connection(&cluster, Duration::from_millis(200));
+
+    connection
+        .transaction(30, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+    let stuck = connection.producer().unwrap();
+
+    let error = connection
+        .transaction(2, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+            connection.flush().await?;
+            slow_down(&cluster, Duration::from_secs(2));
+
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TransactionShouldBeRetried(_)), "{error:?}");
+
+    // librdkafka rejects anything else until the commit that timed out ends, so the producer
+    // could never run another transaction.
+    let error = stuck.begin_transaction(None).await.unwrap_err();
+    assert!(error.to_string().contains("Conflicting"), "{error}");
+
+    slow_down(&cluster, Duration::ZERO);
+
+    let replaced = connection.producer().unwrap();
+    assert!(!std::ptr::eq(
+        stuck.kafka_producer().unwrap(),
+        replaced.kafka_producer().unwrap()
+    ));
+
+    // The new producer may wait for the pending transaction to end when it initializes its
+    // transactions, which the attempts allow for.
+    let committed = connection
+        .transaction(30, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 1})).send().await?;
+
+            Ok::<_, Error>("committed")
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, "committed");
+}
+
+#[tokio::test]
+async fn the_producer_is_replaced_when_the_abort_times_out_on_every_attempt() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = transactional_connection(&cluster, Duration::from_millis(200));
+
+    connection
+        .transaction(30, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+    let stuck = connection.producer().unwrap();
+
+    let error = connection
+        .transaction(2, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+            connection.flush().await?;
+            slow_down(&cluster, Duration::from_secs(2));
+
+            Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "rolled back");
+
+    slow_down(&cluster, Duration::ZERO);
+
+    let replaced = connection.producer().unwrap();
+    assert!(!std::ptr::eq(
+        stuck.kafka_producer().unwrap(),
+        replaced.kafka_producer().unwrap()
+    ));
+
+    connection
+        .transaction(30, async |_connection| Ok::<_, Error>(()))
         .await
         .unwrap();
 }
