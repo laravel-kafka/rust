@@ -138,12 +138,10 @@ impl PendingMessage {
         let (pending, message) = self.into_parts();
         let producer = pending.connection.producer()?;
 
-        producer.produce(message, pending.serializer).await?;
-
         if pending.sync {
-            producer.flush().await?;
+            producer.produce_sync(message, pending.serializer).await
+        } else {
+            producer.produce(message, pending.serializer).await
         }
-
-        Ok(())
     }
 }

@@ -7,10 +7,12 @@ use rdkafka::client::ClientContext;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::{BaseConsumer, Consumer as _, ConsumerContext, RebalanceProtocol};
 use rdkafka::error::{KafkaError, KafkaResult};
+use rdkafka::producer::{DeliveryResult, ProducerContext};
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::types::RDKafkaRespErr;
 
 use crate::message::TopicPartition;
+use crate::producer::{Deliveries, DeliveryOpaque};
 
 /// A rebalance of the consumer group, given to the callback registered with
 /// [`ConsumerBuilder::on_rebalance`](crate::ConsumerBuilder::on_rebalance), which must assign or
@@ -82,6 +84,7 @@ pub(crate) trait ConsumerEvents: Send + Sync {
 pub struct KafkaContext {
     callbacks: ConfigCallbacks,
     consumer: Option<Arc<dyn ConsumerEvents>>,
+    deliveries: Option<Arc<Deliveries>>,
 }
 
 impl KafkaContext {
@@ -89,6 +92,7 @@ impl KafkaContext {
         Self {
             callbacks,
             consumer: None,
+            deliveries: None,
         }
     }
 
@@ -96,12 +100,18 @@ impl KafkaContext {
         Self {
             callbacks,
             consumer: Some(consumer),
+            deliveries: None,
         }
     }
 
     /// The context of a producer, which reports its statistics and errors to `signals`.
     pub(crate) fn for_client(callbacks: ConfigCallbacks, signals: Arc<dyn ConsumerEvents>) -> Self {
         Self::for_consumer(callbacks, signals)
+    }
+
+    pub(crate) fn with_deliveries(mut self, deliveries: Arc<Deliveries>) -> Self {
+        self.deliveries = Some(deliveries);
+        self
     }
 }
 
@@ -243,6 +253,17 @@ impl ConsumerContext for KafkaContext {
 
         if let Some(consumer) = &self.consumer {
             consumer.offsets_committed(&result, &partitions);
+        }
+    }
+}
+
+impl ProducerContext for KafkaContext {
+    type DeliveryOpaque = Box<DeliveryOpaque>;
+
+    /// Runs on the polling thread of the producer, for every message it delivered or failed to.
+    fn delivery(&self, delivery_result: &DeliveryResult<'_>, delivery_opaque: Self::DeliveryOpaque) {
+        if let Some(deliveries) = &self.deliveries {
+            deliveries.delivered(delivery_result, *delivery_opaque);
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::context::{ConfigCallbacks, ConsumerEvents, DeliveryReport, KafkaConte
 use crate::error::{Error, Result};
 use crate::events::{KafkaErrorOccurred, StatisticsReported};
 use crate::factory::Services;
-use crate::producer::{PendingMessage, Producer, ProducerBackend, run_blocking};
+use crate::producer::{Deliveries, PendingMessage, Producer, ProducerBackend, run_blocking};
 use crate::testing;
 
 /// How long transactions wait for Kafka, like the PHP package.
@@ -144,7 +144,6 @@ impl Connection {
                 ProducerBackend::Fake(fake),
                 serializer,
                 settings,
-                None,
             ));
         }
 
@@ -155,17 +154,36 @@ impl Connection {
         }
 
         let callbacks = self.callbacks();
+        let mut options = self.inner.config.producer_client_options();
+
+        // Every delivery must be reported, so the producer releases what it attached to each
+        // message. Successful deliveries are then left out by the producer itself. An invalid
+        // value is left for librdkafka to reject.
+        let report_only_errors = options.get("delivery.report.only.error").is_some_and(|value| {
+            ["true", "t", "1"]
+                .iter()
+                .any(|truthy| value.eq_ignore_ascii_case(truthy))
+        });
+
+        if report_only_errors {
+            options.insert("delivery.report.only.error".into(), "false".into());
+        }
+
+        let deliveries = Arc::new(Deliveries::new(
+            &self.inner.name,
+            callbacks.delivery_report.clone(),
+            report_only_errors,
+        ));
         let context = match ProducerSignals::capture(&self.inner.name) {
-            Some(signals) => KafkaContext::for_client(callbacks.clone(), Arc::new(signals)),
-            None => KafkaContext::new(callbacks.clone()),
+            Some(signals) => KafkaContext::for_client(callbacks, Arc::new(signals)),
+            None => KafkaContext::new(callbacks),
         };
-        let kafka = client_config(&self.inner.config.producer_client_options()).create_with_context(context)?;
+        let kafka = client_config(&options).create_with_context(context.with_deliveries(deliveries.clone()))?;
         let created = Producer::new(
             &self.inner.name,
-            ProducerBackend::Kafka(kafka),
+            ProducerBackend::Kafka(Arc::new(kafka), deliveries),
             serializer,
             settings,
-            callbacks.delivery_report,
         );
 
         *producer = Some(created.clone());

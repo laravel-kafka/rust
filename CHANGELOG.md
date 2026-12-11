@@ -2,6 +2,13 @@
 
 All relevant changes to `laravel-kafka-rs` will be documented here.
 
+## Unreleased
+* Producers handle delivery reports as librdkafka reports them, instead of keeping every queued message in memory until the next flush, so their memory no longer grows with the number of messages published between flushes. Flushing calls `rd_kafka_flush`, which sends queued messages right away instead of waiting for `linger.ms`, so `publish_sync` returns as soon as Kafka acknowledges the message.
+* A flush waits for the messages published before it starts, so messages published concurrently no longer keep it waiting. Messages purged by an aborted transaction no longer fail the next flush.
+* `publish_sync` returns as soon as its own message is acknowledged, with the delivery failure of that message only. Failures of other queued messages are returned by the next flush.
+* The `payload` of `MessageDeliveryFailed` holds the bytes sent to Kafka, as the serializer encoded them, instead of the JSON encoding of the message body. Delivery events are dispatched in the context each message was published in.
+* `Producer::kafka_producer` returns a `ThreadedProducer`, and the delivery report callback runs on the polling thread of the producer when each delivery is reported.
+
 ## [2026-12-10 v0.1.0](https://github.com/laravel-kafka/rust/releases/tag/v0.1.0)
 * The first release of the Rust port of [Laravel Kafka](https://github.com/mateusjunges/laravel-kafka), following the API of the PHP package v3 and the conventions of [Laravel for Rust](https://laravel.com/rust) 0.1.2. It requires Rust 1.99.
 * `KafkaServiceProvider` reads the `KafkaConfig` section from the application environment, binds the serializer, deserializer, logger, restart signal store and `Factory` in the container, discovers the consumers of the `app` crate, registers the console commands, and flushes queued messages after each queued job, every second and on shutdown.
