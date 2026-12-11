@@ -256,10 +256,7 @@ impl Connection {
         Fut: Future<Output = std::result::Result<T, E>>,
         E: From<Error>,
     {
-        let config = &self.inner.config;
-
-        if !config.options.contains_key("transactional.id") && !config.producer.options.contains_key("transactional.id")
-        {
+        if !self.inner.config.is_transactional() {
             return Err(Error::InvalidArgument(format!(
                 "Transactions require a [transactional.id] in the producer options of the [{}] Kafka connection.",
                 self.name()
