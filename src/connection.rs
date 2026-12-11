@@ -13,7 +13,7 @@ use crate::context::{ConfigCallbacks, ConsumerEvents, DeliveryReport, KafkaConte
 use crate::error::{Error, Result};
 use crate::events::{KafkaErrorOccurred, StatisticsReported};
 use crate::factory::Services;
-use crate::producer::{PendingMessage, Producer, ProducerBackend, run_blocking};
+use crate::producer::{Deliveries, PendingMessage, Producer, ProducerBackend, run_blocking};
 use crate::testing;
 
 /// How long transactions wait for Kafka, like the PHP package.
@@ -144,7 +144,6 @@ impl Connection {
                 ProducerBackend::Fake(fake),
                 serializer,
                 settings,
-                None,
             ));
         }
 
@@ -155,17 +154,18 @@ impl Connection {
         }
 
         let callbacks = self.callbacks();
+        let deliveries = Arc::new(Deliveries::new(&self.inner.name, callbacks.delivery_report.clone()));
         let context = match ProducerSignals::capture(&self.inner.name) {
-            Some(signals) => KafkaContext::for_client(callbacks.clone(), Arc::new(signals)),
-            None => KafkaContext::new(callbacks.clone()),
+            Some(signals) => KafkaContext::for_client(callbacks, Arc::new(signals)),
+            None => KafkaContext::new(callbacks),
         };
-        let kafka = client_config(&self.inner.config.producer_client_options()).create_with_context(context)?;
+        let kafka = client_config(&self.inner.config.producer_client_options())
+            .create_with_context(context.with_deliveries(deliveries.clone()))?;
         let created = Producer::new(
             &self.inner.name,
-            ProducerBackend::Kafka(kafka),
+            ProducerBackend::Kafka(Arc::new(kafka), deliveries),
             serializer,
             settings,
-            callbacks.delivery_report,
         );
 
         *producer = Some(created.clone());
@@ -279,6 +279,9 @@ impl Connection {
         if let Err(error) = producer.abort_transaction(TRANSACTION_TIMEOUT).await {
             crate::support::report(&error);
         }
+
+        // The abort purged the messages of the transaction, which must not fail the next flush.
+        producer.discard_failures().await;
     }
 
     /// How far behind a consumer group is on the given topics, for each of their partitions,
