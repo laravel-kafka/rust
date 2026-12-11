@@ -198,15 +198,18 @@ impl ServiceProvider for KafkaServiceProvider {
     }
 }
 
-/// Flush the messages published while a queued job ran. A failure is reported, not returned,
-/// as the job itself succeeded or failed already.
+/// Flush the messages published while a queued job ran. The flush reports the messages Kafka
+/// did not deliver, and a flush that failed is reported too, not returned, as the job itself
+/// succeeded or failed already.
 async fn flush_after_job(_job: Event<JobProcessed>, factory: Inject<Factory>) {
     if let Err(error) = factory.flush().await {
         laravel::report(error);
     }
 }
 
-/// Flush the messages published since the last tick.
+/// Flush the messages published since the last tick. The flush reports the messages Kafka did
+/// not deliver itself, so only a flush that failed, such as one that timed out, is returned, and
+/// reported by the tick.
 async fn flush_producers(factory: Inject<Factory>) -> laravel::Result<()> {
     factory.flush().await?;
 

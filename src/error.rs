@@ -18,11 +18,17 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 pub enum Error {
     /// An error returned by librdkafka.
     Kafka(KafkaError),
-    /// The message could not be delivered to Kafka.
+    /// The message could not be published, for instance because flushing the producer timed out
+    /// before Kafka acknowledged it.
     CouldNotPublishMessage {
         message: String,
         code: Option<RDKafkaErrorCode>,
     },
+    /// Kafka did not deliver a published message, according to its delivery report. Returned by
+    /// [`PendingMessage::send`](crate::PendingMessage::send) for a message published with
+    /// [`publish_sync`](crate::publish_sync()), and by a consumer whose handler published the
+    /// message. Messages queued by [`publish`](crate::publish()) are reported instead.
+    MessageNotDelivered(Box<MessageNotDelivered>),
     /// The consumer received an error from Kafka that can not be ignored.
     Consumer {
         message: String,
@@ -76,6 +82,7 @@ impl Error {
             | Error::TransactionShouldBeAborted(error)
             | Error::TransactionFatal(error) => error.rdkafka_error_code(),
             Error::CouldNotPublishMessage { code, .. } | Error::Consumer { code, .. } => *code,
+            Error::MessageNotDelivered(failure) => failure.code,
             _ => None,
         }
     }
@@ -95,6 +102,7 @@ impl fmt::Display for Error {
                     "Your message could not be published. Flush returned with error: {message}"
                 )
             }
+            Error::MessageNotDelivered(failure) => write!(f, "{failure}"),
             Error::Consumer { message, .. } => write!(f, "{message}"),
             Error::DlqWithoutTopics => {
                 write!(f, "You must subscribe to a kafka topic before specifying the DLQ.")
@@ -149,6 +157,12 @@ impl StdError for Error {
     }
 }
 
+impl From<MessageNotDelivered> for Error {
+    fn from(failure: MessageNotDelivered) -> Self {
+        Error::MessageNotDelivered(Box::new(failure))
+    }
+}
+
 impl From<KafkaError> for Error {
     fn from(error: KafkaError) -> Self {
         Error::Kafka(error)
@@ -172,6 +186,83 @@ impl From<serde_json::Error> for Error {
         Error::Serialization(error.to_string())
     }
 }
+
+/// A published message Kafka did not deliver, for instance because its topic does not exist,
+/// the application may not write to it, or it was not acknowledged within the
+/// `message.timeout.ms` producer option.
+///
+/// The messages queued by [`publish`](crate::publish()) are delivered in the background, so when
+/// Kafka does not deliver one, this error is reported to the application's error handler when
+/// the producers are flushed. Stop reporting them with
+/// `errors.dont_report::<MessageNotDelivered>()`. A message published with
+/// [`publish_sync`](crate::publish_sync()), or by the handler of a consumer, returns it as
+/// [`Error::MessageNotDelivered`] instead, and is not reported.
+///
+/// The payload of the message is left out, as it may hold personal data. The
+/// [`MessageDeliveryFailed`](crate::events::MessageDeliveryFailed) event has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageNotDelivered {
+    /// The connection the message was published on.
+    pub connection: String,
+    /// The topic the message was published to.
+    pub topic: String,
+    /// The partition of the message, when it was assigned one.
+    pub partition: Option<i32>,
+    /// The key of the message.
+    pub key: Option<Vec<u8>>,
+    /// The identifier of the message, from its message identifier header, when it has one.
+    pub message_id: Option<String>,
+    /// The librdkafka error of its delivery report.
+    pub code: Option<RDKafkaErrorCode>,
+    /// Why the message was not delivered.
+    pub error: String,
+}
+
+impl MessageNotDelivered {
+    /// The connection, topic, partition, key, message id and error code of the message, to add
+    /// to a log entry. The key is read as UTF-8, replacing invalid sequences.
+    pub fn context(&self) -> IndexMap<String, String> {
+        let mut context = IndexMap::new();
+        context.insert("connection".to_owned(), self.connection.clone());
+        context.insert("topic".to_owned(), self.topic.clone());
+
+        if let Some(partition) = self.partition {
+            context.insert("partition".to_owned(), partition.to_string());
+        }
+
+        if let Some(key) = &self.key {
+            context.insert("key".to_owned(), String::from_utf8_lossy(key).into_owned());
+        }
+
+        if let Some(message_id) = &self.message_id {
+            context.insert("message_id".to_owned(), message_id.clone());
+        }
+
+        if let Some(code) = self.code {
+            context.insert("error_code".to_owned(), (code as i32).to_string());
+        }
+
+        context
+    }
+}
+
+impl fmt::Display for MessageNotDelivered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Your message could not be published to [{}] on the [{}] connection. Delivery failed: {}",
+            self.topic, self.connection, self.error
+        )?;
+
+        if let Some(message_id) = &self.message_id {
+            write!(f, " (message id [{message_id}])")?;
+        }
+
+        Ok(())
+    }
+}
+
+impl StdError for MessageNotDelivered {}
 
 /// The error returned by message handlers and middlewares.
 ///

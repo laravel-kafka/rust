@@ -206,6 +206,25 @@ pub(crate) fn report(error: &dyn std::fmt::Display) {
     }
 }
 
+/// Report a message Kafka did not deliver through the application's error handler, keeping its
+/// type so the application can filter it, or log it with its context outside an application.
+pub(crate) fn report_undelivered(failure: crate::error::MessageNotDelivered) {
+    if laravel::context::Context::current().is_some() {
+        laravel::report(failure);
+    } else {
+        tracing::error!(
+            target: "laravel_kafka",
+            connection = failure.connection,
+            topic = failure.topic,
+            partition = failure.partition,
+            key = failure.key.as_deref().map(|key| String::from_utf8_lossy(key).into_owned()),
+            message_id = failure.message_id,
+            error_code = failure.code.map(|code| code as i32),
+            "{failure}"
+        );
+    }
+}
+
 /// Report a handler error through the application's error handler, keeping its type, or log it
 /// outside an application.
 pub(crate) fn report_failure(error: crate::error::HandlerError) {

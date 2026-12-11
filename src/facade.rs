@@ -186,6 +186,10 @@ pub fn create_consumer() -> ConsumerBuilder {
 }
 
 /// Wait until every message published through every connection is delivered.
+///
+/// Each message Kafka did not deliver is reported to the application's error handler as a
+/// [`MessageNotDelivered`](crate::error::MessageNotDelivered) error, and only the first flush
+/// that failed, such as one that timed out, is returned. See [`Factory::flush`].
 pub async fn flush() -> Result<()> {
     factory().flush().await
 }

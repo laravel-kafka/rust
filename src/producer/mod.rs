@@ -12,7 +12,7 @@ use rdkafka::producer::{BaseRecord, Producer as _, ThreadedProducer};
 use tokio::sync::oneshot;
 
 pub use deliveries::DeliveryOpaque;
-pub(crate) use deliveries::{Deliveries, HandlingAttempt, Undelivered};
+pub(crate) use deliveries::{Deliveries, Delivery, HandlingAttempt, Undelivered};
 pub use pending::PendingMessage;
 
 use crate::config::ProducerSettings;
@@ -148,8 +148,9 @@ impl Producer {
 
     /// Publish a message and wait for its delivery, flushing the producer so it is sent right
     /// away instead of after `linger.ms`. This returns once Kafka acknowledged this message and
-    /// its delivery events are dispatched, with the delivery failure of this message only. The
-    /// failures of other queued messages are left for the next [`Producer::flush`].
+    /// its delivery events are dispatched, with the delivery failure of this message only, as an
+    /// [`Error::MessageNotDelivered`], which is not reported. The failures of other queued
+    /// messages are left for the next [`Producer::flush`].
     pub async fn produce_sync(&self, message: Message, serializer: Option<Arc<dyn MessageSerializer>>) -> Result<()> {
         let ProducerBackend::Kafka(_, deliveries) = &self.inner.backend else {
             return self.queue(message, serializer, None).await;
@@ -196,7 +197,7 @@ impl Producer {
         &self,
         message: Message,
         serializer: Option<Arc<dyn MessageSerializer>>,
-        waiter: Option<oneshot::Sender<Result<()>>>,
+        waiter: Option<oneshot::Sender<Delivery>>,
     ) -> Result<()> {
         // Checked before the publishing event, so no event claims the message is being published.
         if self.inner.transactional && !self.inner.in_transaction.load(Ordering::SeqCst) {
@@ -269,12 +270,19 @@ impl Producer {
     /// [`MessageDelivered`](crate::events::MessageDelivered) or a
     /// [`MessageDeliveryFailed`](crate::events::MessageDeliveryFailed) event, and reported to
     /// the delivery report callback of the connection, as soon as Kafka acknowledges it. Once
-    /// every message is settled and its events dispatched, the first delivery failure since the
-    /// last flush is returned.
+    /// every message is settled and its events dispatched, each message Kafka did not deliver
+    /// since the last flush is reported to the application's error handler as a
+    /// [`MessageNotDelivered`](crate::error::MessageNotDelivered) error, or logged outside an
+    /// application, once.
+    ///
+    /// Only a flush that failed, such as one that timed out while messages were still queued, is
+    /// returned, as [`Error::CouldNotPublishMessage`]. A successful flush means every queued
+    /// message was handled, not that every message was delivered.
     ///
     /// The delivery failures of messages published by a consumer's handler fail the consumed
-    /// message instead, and the failures of messages published in a transaction fail its commit,
-    /// so neither is returned by a flush.
+    /// message instead, the failures of messages published with
+    /// [`publish_sync`](crate::publish_sync()) are returned to their sender, and the failures of
+    /// messages published in a transaction fail its commit, so none of them is reported.
     pub async fn flush(&self) -> Result<()> {
         let ProducerBackend::Kafka(_, deliveries) = &self.inner.backend else {
             return Ok(());
@@ -282,18 +290,19 @@ impl Producer {
 
         let (flushed, taken) = self.wait_for_deliveries(deliveries, true).await;
 
-        if let Some(error) = taken.error().or(flushed.as_ref().err()) {
+        for failure in taken.into_failures() {
+            crate::support::report_undelivered(failure);
+        }
+
+        if let Err(error) = &flushed {
             self.could_not_publish(error).await;
         }
 
-        match taken.into_error().or(flushed.err()) {
-            None => Ok(()),
-            Some(error) => Err(error),
-        }
+        flushed
     }
 
     /// Wait until every message queued so far is delivered, without taking the delivery
-    /// failures left for the next flush, which may belong to other tasks. Only a flush that
+    /// failures left for the next flush to report, which may belong to other tasks. Only a flush that
     /// failed, such as one timing out, is returned. Consumers use it for the messages their
     /// handlers publish, whose failures are tracked by the attempt instead.
     pub(crate) async fn flush_tracked(&self) -> Result<()> {
@@ -310,13 +319,13 @@ impl Producer {
         flushed
     }
 
-    /// Wait for the messages queued so far, and for their delivery events, taking the first
-    /// delivery failure left for the next flush when asked.
+    /// Wait for the messages queued so far, and for their delivery events, taking the delivery
+    /// failures left for the next flush when asked.
     async fn wait_for_deliveries(
         &self,
         deliveries: &Arc<Deliveries>,
         take: bool,
-    ) -> (Result<()>, deliveries::TakenFailure) {
+    ) -> (Result<()>, deliveries::TakenFailures) {
         let generation = deliveries.begin_flush();
         let pending = deliveries.clone();
         let flushed = self.flush_until(move || pending.flushed(generation)).await;
@@ -483,9 +492,9 @@ impl Producer {
 }
 
 /// The delivery of a message published synchronously. When the caller stops waiting, a failure
-/// it did not return is kept for the next flush.
+/// it did not return is kept for the next flush to report.
 struct PendingDelivery<'a> {
-    receiver: Option<oneshot::Receiver<Result<()>>>,
+    receiver: Option<oneshot::Receiver<Delivery>>,
     result: Option<Result<()>>,
     deliveries: &'a Deliveries,
 }
@@ -494,16 +503,19 @@ impl PendingDelivery<'_> {
     /// Wait for the delivery report. The receiver is cancel safe, so this can lose a race.
     async fn wait(&mut self) {
         if let Some(receiver) = self.receiver.as_mut() {
-            let result = receiver.await.unwrap_or_else(|_| Err(not_reported()));
+            let result = match receiver.await {
+                Ok(delivery) => delivery.map_err(Error::from),
+                Err(_) => Err(not_reported()),
+            };
             self.receiver = None;
             self.result = Some(result);
         }
     }
 
     fn try_take(&mut self) {
-        if let Some(result) = self.receiver.as_mut().and_then(|receiver| receiver.try_recv().ok()) {
+        if let Some(delivery) = self.receiver.as_mut().and_then(|receiver| receiver.try_recv().ok()) {
             self.receiver = None;
-            self.result = Some(result);
+            self.result = Some(delivery.map_err(Error::from));
         }
     }
 
@@ -518,13 +530,13 @@ impl Drop for PendingDelivery<'_> {
             // Closing first makes a later delivery report record its failure itself.
             receiver.close();
 
-            if let Ok(Err(error)) = receiver.try_recv() {
-                self.deliveries.record_failure(error);
+            if let Ok(Err(failure)) = receiver.try_recv() {
+                self.deliveries.record_failure(failure);
             }
         }
 
-        if let Some(Err(error)) = self.result.take() {
-            self.deliveries.record_failure(error);
+        if let Some(Err(Error::MessageNotDelivered(failure))) = self.result.take() {
+            self.deliveries.record_failure(*failure);
         }
     }
 }
@@ -616,7 +628,7 @@ async fn enqueue(
     message: &Message,
     key: Option<&[u8]>,
     payload: Option<&[u8]>,
-    waiter: Option<oneshot::Sender<Result<()>>>,
+    waiter: Option<oneshot::Sender<Delivery>>,
     attempt: Option<std::sync::Weak<deliveries::HandlingAttemptFailure>>,
 ) -> Result<()> {
     // The message counts as pending from here, until librdkafka accepts it and reports its

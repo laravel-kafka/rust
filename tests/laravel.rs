@@ -12,6 +12,7 @@ use common::{Orders, order};
 use laravel::console::Signal;
 use laravel::container::Inject;
 use laravel::testing::prelude::*;
+use laravel_kafka::error::MessageNotDelivered;
 use laravel_kafka::events::{
     ConsumerStarting, ConsumerStopped, MessageConsumed, MessageFailed, MessagePublished, MessageSentToDlq,
     MessageSkipped, PublishingMessage, RetryingMessage, StartedConsumingMessage,
@@ -492,6 +493,21 @@ struct Cluster {
     cluster: MockCluster<'static, DefaultProducerContext>,
 }
 
+/// The messages Kafka did not deliver an application reported.
+#[derive(Clone, Default)]
+struct Undelivered(Arc<Mutex<Vec<MessageNotDelivered>>>);
+
+impl Undelivered {
+    fn topics(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|failure| failure.topic.clone())
+            .collect()
+    }
+}
+
 impl Cluster {
     fn new() -> Self {
         Self {
@@ -507,6 +523,33 @@ impl Cluster {
 
     fn application(&self) -> Application {
         self.configure(common::provider()).create()
+    }
+
+    /// Like [`Cluster::application`], recording the messages Kafka did not deliver it reports.
+    fn reporting_application(&self) -> (Application, Undelivered) {
+        let undelivered = Undelivered::default();
+        let recorded = undelivered.clone();
+
+        let app = self
+            .configure(common::provider())
+            .with_errors(move |errors, _| {
+                errors.report::<MessageNotDelivered>(move |failure| recorded.0.lock().unwrap().push(failure.clone()));
+            })
+            .create();
+
+        (app, undelivered)
+    }
+
+    /// A topic Kafka rejects every message of, as when the application may not write to it.
+    fn rejecting_topic(&self) -> String {
+        let topic = format!("rejecting-{}", uuid::Uuid::new_v4());
+        self.cluster
+            .topic_error(
+                &topic,
+                laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+            )
+            .unwrap();
+        topic
     }
 
     fn configure(&self, provider: KafkaServiceProvider) -> laravel::foundation::ApplicationBuilder {
@@ -708,15 +751,8 @@ pub async fn copy_receipt(message: ConsumerMessage) -> laravel::Result<()> {
 async fn queued_messages_whose_published_messages_are_not_delivered_are_retried_then_fail() {
     let cluster = Cluster::new();
     let copies = cluster.topic();
-    let rejecting = format!("rejecting-{}", uuid::Uuid::new_v4());
-    cluster
-        .cluster
-        .topic_error(
-            &rejecting,
-            laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
-        )
-        .unwrap();
-    let app = cluster.application();
+    let rejecting = cluster.rejecting_topic();
+    let (app, undelivered) = cluster.reporting_application();
 
     let job = |to: &str| HandleMessage {
         consumer: "copy_receipt".into(),
@@ -730,6 +766,68 @@ async fn queued_messages_whose_published_messages_are_not_delivered_are_retried_
         .await
         .assert_released_after(0.seconds());
     app.job(job(&rejecting)).attempt(2).await.assert_failed();
+
+    // The jobs failed instead, so neither the flush after each job nor a later flush reports them.
+    app.scope(async || kafka::flush().await.unwrap()).await;
+    assert!(undelivered.topics().is_empty());
+}
+
+#[laravel::test]
+async fn flushing_reports_each_message_kafka_does_not_deliver_once() {
+    let cluster = Cluster::new();
+    let rejecting = cluster.rejecting_topic();
+    let (app, undelivered) = cluster.reporting_application();
+
+    app.scope(async || {
+        kafka::publish(&rejecting)
+            .with_key("order-1")
+            .with_body(json!({ "id": 1 }))
+            .send()
+            .await
+            .unwrap();
+
+        assert!(undelivered.topics().is_empty());
+
+        // The flush succeeded, so it returns nothing, like the flush tick, and the message is reported.
+        kafka::flush().await.unwrap();
+        kafka::flush().await.unwrap();
+    })
+    .await;
+
+    assert_eq!(undelivered.topics(), vec![rejecting]);
+    let failure = undelivered.0.lock().unwrap()[0].clone();
+    assert_eq!(failure.connection, "default");
+    assert_eq!(failure.key.as_deref(), Some(b"order-1".as_slice()));
+    assert!(failure.message_id.is_some());
+}
+
+#[laravel::test]
+async fn applications_can_stop_reporting_messages_kafka_does_not_deliver() {
+    let cluster = Cluster::new();
+    let rejecting = cluster.rejecting_topic();
+    let reported = Arc::new(AtomicUsize::new(0));
+    let counted = reported.clone();
+
+    let app = cluster
+        .configure(common::provider())
+        .with_errors(move |errors, _| {
+            errors.dont_report::<MessageNotDelivered>().report_all(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        kafka::publish(&rejecting)
+            .with_body(json!({ "id": 1 }))
+            .send()
+            .await
+            .unwrap();
+        kafka::flush().await.unwrap();
+    })
+    .await;
+
+    assert_eq!(reported.load(Ordering::SeqCst), 0);
 }
 
 fn failing_order(offset: i64) -> ConsumerMessage {

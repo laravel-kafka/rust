@@ -387,8 +387,9 @@ impl Consumer {
     ///
     /// Messages published while handling the message are delivered first. When Kafka does not
     /// deliver one of the messages the handler published, the commit returns an
-    /// [`Error::CouldNotPublishMessage`] without committing, and the message fails even when the
-    /// handler ignores the error.
+    /// [`Error::MessageNotDelivered`] without committing, and the message fails even when the
+    /// handler ignores the error. When they are still queued after the flush timeout, it returns
+    /// an [`Error::CouldNotPublishMessage`] instead.
     ///
     /// ```no_run
     /// # use laravel_kafka::{Consumer, ConsumerMessage, CommitOffsets};
@@ -886,7 +887,7 @@ impl Consumer {
 
     /// Run the pipeline for one attempt. Delivering the messages the handler publishes is part
     /// of handling a message: when Kafka does not deliver one of them, the attempt fails as if
-    /// the handler had returned the [`Error::CouldNotPublishMessage`], so the message is retried,
+    /// the handler had returned the [`Error::MessageNotDelivered`], so the message is retried,
     /// sent to the dead letter queue, skipped or stops the consumer, instead of being committed
     /// while its output is lost.
     ///
@@ -1023,7 +1024,8 @@ impl Consumer {
     /// offset is stored, or committed by the handler, makes sure they are delivered before the
     /// consumed message is committed. The attempt already checked the messages the handler
     /// published, so a failure here belongs to messages published elsewhere, such as by a
-    /// failure callback or by another task, and is reported instead of stopping the consumer.
+    /// failure callback or by another task. The flush reports the messages Kafka did not
+    /// deliver, and a flush that failed is reported here, instead of stopping the consumer.
     async fn flush_producers(&self) {
         if let Err(error) = crate::factory().flush().await {
             crate::support::report(&error);

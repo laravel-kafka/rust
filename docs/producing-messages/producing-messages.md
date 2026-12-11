@@ -40,9 +40,23 @@ use laravel_kafka as kafka;
 kafka::flush().await?;
 ```
 
-`kafka::flush()` returns the first error of the flush. When the package flushes after a job, on a tick or before a consumer stores an offset, there is nothing left to return the error to, so it is reported to your exception handler instead. Either way, the `laravel_kafka::events::CouldNotPublishMessage` event is dispatched as well.
+`kafka::flush()` flushes every connection, even when one of them fails, and returns an `Error::CouldNotPublishMessage` when a flush failed, for instance because messages were still queued after the flush timeout of their connection. When the package flushes after a job, on a tick or before a consumer stores an offset, there is nothing left to return the error to, so it is reported to your exception handler instead. Either way, the `laravel_kafka::events::CouldNotPublishMessage` event is dispatched as well.
 
-Outside of consumers, a successful flush means every queued message was handled, not that every message was delivered. A message can still fail on its own, for instance when its topic does not exist or it is not acknowledged within the `message.timeout.ms` producer option. For each of those, a `laravel_kafka::events::MessageDeliveryFailed` event is dispatched, with the topic, partition, key, payload, error and id of the message:
+A successful flush means every queued message was handled, not that every message was delivered. A message can still fail on its own, for instance when its topic does not exist or it is not acknowledged within the `message.timeout.ms` producer option. Each of those is reported to your exception handler as a `laravel_kafka::error::MessageNotDelivered` error when the messages are flushed, whoever flushes them, and only once. It is not returned by the flush, since the message may have been published by another task. Outside a Laravel application, it is logged instead. The messages whose failure is returned, by `publish_sync` or by a consumer whose handler published them, are not reported. The error has the connection, topic, partition, key, message id and error code of the message as fields, and its `context` method returns them, without the payload, which may hold personal data.
+
+When a broker can't be reached, every queued message fails, so many of them may be reported at once. You can stop reporting them in the `with_errors` callback of your application, and handle the `MessageDeliveryFailed` events below your own way instead, such as by counting them. The framework has no throttling of reported errors, so this is also the way to rate limit them:
+
+```rust
+use laravel::Application;
+use laravel_kafka::error::MessageNotDelivered;
+
+Application::configure()
+    .with_errors(|errors, _config| {
+        errors.dont_report::<MessageNotDelivered>();
+    });
+```
+
+For each message Kafka does not deliver, a `laravel_kafka::events::MessageDeliveryFailed` event is also dispatched, with the topic, partition, key, payload, error and id of the message, so you can store or retry it:
 
 ```rust
 use laravel::event::{Event, listener};
@@ -61,7 +75,7 @@ pub async fn log_delivery_failure(event: Event<MessageDeliveryFailed>) {
 
 ### Synchronous publishing
 
-If you need to know that a message was delivered before moving on, use the `publish_sync` function. The message is flushed as soon as it is sent, and `send` returns an `Error::CouldNotPublishMessage` error if it could not be delivered:
+If you need to know that a message was delivered before moving on, use the `publish_sync` function. The message is flushed as soon as it is sent, and `send` returns an `Error::MessageNotDelivered` error if Kafka did not deliver it, or an `Error::CouldNotPublishMessage` error if it was not acknowledged before the flush timeout. Neither is reported:
 
 ```rust
 use laravel_kafka as kafka;

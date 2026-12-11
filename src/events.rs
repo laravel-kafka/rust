@@ -91,7 +91,11 @@ pub struct MessageDelivered {
 }
 
 /// Dispatched when a published message could not be delivered to Kafka, for instance because its
-/// topic does not exist or it was not acknowledged within `message.timeout.ms`.
+/// topic does not exist or it was not acknowledged within `message.timeout.ms`. A message queued
+/// by [`publish`](crate::publish()) is also reported to the application's error handler as a
+/// [`MessageNotDelivered`](crate::error::MessageNotDelivered) error once it is flushed, unless
+/// its failure is returned, by [`publish_sync`](crate::publish_sync()) or by a consumer whose
+/// handler published it.
 #[derive(Clone, Debug, laravel::event::Event)]
 pub struct MessageDeliveryFailed {
     pub topic: String,

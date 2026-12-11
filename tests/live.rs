@@ -701,7 +701,7 @@ async fn a_message_whose_handler_publishes_to_an_invalid_topic_can_be_skipped() 
     };
     // The message is queued, and its delivery fails.
     assert!(
-        matches!(source.downcast_ref::<Error>(), Some(Error::CouldNotPublishMessage { message, .. }) if message.starts_with("Delivery to [an invalid topic name!]")),
+        matches!(source.downcast_ref::<Error>(), Some(Error::MessageNotDelivered(failure)) if failure.topic == "an invalid topic name!"),
         "{}",
         source.message()
     );
@@ -712,4 +712,50 @@ async fn a_message_whose_handler_publishes_to_an_invalid_topic_can_be_skipped() 
     let messages = drain(&factory, &topic).await;
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].body()["id"], 1);
+}
+
+#[tokio::test]
+async fn messages_kafka_does_not_deliver_are_reported_when_flushing() {
+    use laravel_kafka::error::MessageNotDelivered;
+
+    let Some(brokers) = brokers() else {
+        eprintln!("Skipped: LARAVEL_KAFKA_TEST_BROKERS is not set.");
+        return;
+    };
+
+    let factory = factory(brokers);
+    let topic = unique("orders");
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reported.clone();
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_errors(move |errors, _| {
+            errors.report::<MessageNotDelivered>(move |failure| recorded.lock().unwrap().push(failure.clone()));
+        })
+        .create();
+
+    app.scope(async || {
+        factory
+            .publish("an invalid topic name!")
+            .with_key("order-1")
+            .with_body(json!({ "id": 1 }))
+            .send()
+            .await
+            .unwrap();
+        factory
+            .publish(&topic)
+            .with_body(json!({ "id": 2 }))
+            .send()
+            .await
+            .unwrap();
+
+        factory.flush().await.unwrap();
+    })
+    .await;
+
+    let reported = reported.lock().unwrap();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].topic, "an invalid topic name!");
+    assert_eq!(reported[0].key.as_deref(), Some(b"order-1".as_slice()));
 }

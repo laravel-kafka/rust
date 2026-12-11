@@ -46,7 +46,7 @@ KAFKA_DEBUG=true
 
 The `flush_timeout_ms`, `flush_retries` and `flush_retry_sleep_ms` fields of the `producer` settings define how long to wait for queued messages to be delivered when flushing the producer, and how many times to retry before giving up. By default, each attempt waits 1000 milliseconds, and the flush is tried 10 times, 100 milliseconds apart, before it fails with `Error::CouldNotPublishMessage`.
 
-To find out about messages that could not be delivered, listen to the `MessageDeliveryFailed` [event](../advanced-usage/events.md). To be notified of the delivery of every message, register a delivery report callback on the connection with `on_delivery_report`. The callback runs on the polling thread of the producer as soon as Kafka reports each delivery, so it must return quickly: deliveries are not reported while it runs. With the `delivery.report.only.error` producer option, only failed deliveries are reported to the callback and dispatched as events.
+Queued messages that could not be delivered are reported to your exception handler, and dispatched as `MessageDeliveryFailed` [events](../advanced-usage/events.md), see [asynchronous publishing](producing-messages.md#asynchronous-publishing). To be notified of the delivery of every message, register a delivery report callback on the connection with `on_delivery_report`. The callback runs on the polling thread of the producer as soon as Kafka reports each delivery, so it must return quickly: deliveries are not reported while it runs. With the `delivery.report.only.error` producer option, only failed deliveries are reported to the callback and dispatched as events.
 
 ### Configuration callbacks
 
