@@ -102,6 +102,12 @@ fn doctests_of(page: &str) -> String {
                         output.push_str("# async fn __doc() -> laravel::Result<()> {\n");
                     }
                     for line in lines.iter() {
+                        // Doctests are not compiled with `--test`, which removes test functions, so the
+                        // attribute is dropped to compile them as plain functions.
+                        if line.trim_start().starts_with("#[laravel::test") {
+                            continue;
+                        }
+
                         output.push_str(line);
                         output.push('\n');
                     }
