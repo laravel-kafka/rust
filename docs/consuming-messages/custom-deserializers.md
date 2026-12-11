@@ -41,13 +41,13 @@ impl MessageDeserializer for EnvelopeDeserializer {
 
 The default deserializer, `JsonDeserializer`, decodes the payload as JSON. The package also ships the `RawDeserializer`, which exposes the payload as a string body without decoding it. An error returned by the deserializer fails the message without calling the handler, and the message is not retried (see [handling failed messages](handling-failed-messages.md)).
 
-To set the deserializer you want to use, use the `using_deserializer` method:
+To set the deserializer you want to use, use the `with_deserializer` method:
 
 ```rust
 use laravel_kafka as kafka;
 use laravel_kafka::serializers::RawDeserializer;
 
-let consumer = kafka::consumer(["orders"]).using_deserializer(RawDeserializer);
+let consumer = kafka::consumer(["orders"]).with_deserializer(RawDeserializer);
 ```
 
 A consumer struct sets it in its [`configure` function](class-structure.md#configuring-the-consumer-builder) instead. To use a deserializer for every consumer of a [connection](../advanced-usage/connections.md), set it with the `with_deserializer` method of the `ConnectionConfig`, and to replace the default deserializer of the application, see [replacing the default serializer](../advanced-usage/replacing-default-serializer.md).
@@ -83,7 +83,7 @@ registry.add_key_schema_mapping_for_topic("test-topic", KafkaAvroSchema::new("ke
 
 let deserializer = AvroDeserializer::new(Arc::new(registry));
 
-let consumer = kafka::consumer(["test-topic"]).using_deserializer(deserializer);
+let consumer = kafka::consumer(["test-topic"]).with_deserializer(deserializer);
 ```
 
 `CachedSchemaRegistry` caches the schemas it loads, and accepts HTTP basic authentication with the `with_basic_auth` method. To give a schema definition yourself, use `KafkaAvroSchema::with_definition`, which takes the schema id and an `apache_avro::Schema`.

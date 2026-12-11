@@ -13,9 +13,8 @@ use crate::message::ConsumerMessage;
 
 /// A message handler, the equivalent of the `Handler` contract of the PHP package.
 ///
-/// Functions and closures can be used as handlers with
-/// [`crate::ConsumerBuilder::with_handler`]. Implement this trait to be notified of the
-/// messages that fail.
+/// Functions and closures can be used as handlers too. Implement this trait to be notified of
+/// the messages that fail. Both are given to [`crate::ConsumerBuilder::with_handler`].
 ///
 /// ```
 /// use laravel_kafka::{Consumer, ConsumerMessage, Handler, HandlerError, HandlerResult};
@@ -111,12 +110,13 @@ impl<T: Send + Sync + 'static> HandlerArgument for laravel::config::Section<T> {
     }
 }
 
-/// An async function or closure that handles messages.
+/// A message handler given to [`crate::ConsumerBuilder::with_handler`]: an async function or
+/// closure, or a type implementing [`Handler`].
 ///
-/// It takes the [`ConsumerMessage`], followed by up to twelve [`HandlerArgument`]s: the
-/// [`Consumer`], services as `Inject<T>` and config sections as `Section<T>`. It returns `()`
-/// or a `laravel::Result<()>`. Implement [`Handler`] instead to customize what happens when a
-/// message fails.
+/// A function takes the [`ConsumerMessage`], followed by up to twelve [`HandlerArgument`]s:
+/// the [`Consumer`], services as `Inject<T>` and config sections as `Section<T>`. It returns
+/// `()` or a `laravel::Result<()>`. Implement [`Handler`] instead to customize what happens
+/// when a message fails.
 ///
 /// ```
 /// use laravel::container::Inject;
@@ -145,12 +145,37 @@ impl<T: Send + Sync + 'static> HandlerArgument for laravel::config::Section<T> {
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a Kafka message handler",
-    label = "expected an async function taking a `ConsumerMessage`",
-    note = "a handler takes a `ConsumerMessage`, then the `Consumer`, `Inject<T>` services or `Section<T>` config sections, and returns `()` or `laravel::Result<()>`"
+    label = "expected an async function taking a `ConsumerMessage`, or a type implementing `Handler`",
+    note = "a handler function takes a `ConsumerMessage`, then the `Consumer`, `Inject<T>` services or `Section<T>` config sections, and returns `()` or `laravel::Result<()>`"
 )]
 pub trait HandlerFn<Args>: Send + Sync + 'static {
     /// Resolve the handler's arguments, then call it.
     fn call(&self, message: ConsumerMessage, consumer: Consumer) -> impl Future<Output = HandlerResult> + Send;
+
+    /// Turn the handler into the [`Handler`] the consumer runs.
+    #[doc(hidden)]
+    fn into_handler(self) -> Arc<dyn Handler>
+    where
+        Self: Sized,
+        Args: 'static,
+    {
+        Arc::new(FnHandler(self, PhantomData))
+    }
+}
+
+/// The arguments of a [`HandlerFn`] implemented by a [`Handler`] type, which receives the
+/// message and the consumer.
+#[doc(hidden)]
+pub struct HandlerType;
+
+impl<H: Handler> HandlerFn<HandlerType> for H {
+    fn call(&self, message: ConsumerMessage, consumer: Consumer) -> impl Future<Output = HandlerResult> + Send {
+        self.handle(message, consumer)
+    }
+
+    fn into_handler(self) -> Arc<dyn Handler> {
+        Arc::new(self)
+    }
 }
 
 macro_rules! handler_fn {
@@ -213,6 +238,9 @@ impl Handler for NoopHandler {
 
 /// A consumer middleware. Middlewares run before the handler, in the order they were added.
 ///
+/// Async closures taking the message and the [`Next`] step of the pipeline are middlewares
+/// too, so both are given to [`crate::ConsumerBuilder::with_middleware`].
+///
 /// ```
 /// use laravel_kafka::{ConsumerMessage, HandlerResult, Middleware, Next};
 ///
@@ -226,21 +254,24 @@ impl Handler for NoopHandler {
 ///     }
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a Kafka consumer middleware",
+    label = "expected a type implementing `Middleware`, or an async closure taking a `ConsumerMessage` and a `Next`",
+    note = "a middleware closure takes the `ConsumerMessage` and the `Next` step, and returns a `HandlerResult`, such as `next.run(message).await`"
+)]
 #[async_trait]
 pub trait Middleware: Send + Sync + 'static {
     async fn handle(&self, message: ConsumerMessage, next: Next) -> HandlerResult;
 }
 
-pub(crate) struct ClosureMiddleware<F>(pub(crate) F);
-
 #[async_trait]
-impl<F, Fut> Middleware for ClosureMiddleware<F>
+impl<F, Fut> Middleware for F
 where
     F: Fn(ConsumerMessage, Next) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = HandlerResult> + Send + 'static,
 {
     async fn handle(&self, message: ConsumerMessage, next: Next) -> HandlerResult {
-        (self.0)(message, next).await
+        self(message, next).await
     }
 }
 

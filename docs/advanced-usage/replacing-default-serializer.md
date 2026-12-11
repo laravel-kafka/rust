@@ -48,4 +48,4 @@ Application::configure()
     });
 ```
 
-The other connections keep the serializer and deserializer bound in the container. See [custom serializers](../producing-messages/custom-serializers.md) for mapping the schemas of each topic. A single message can also use another serializer with `using_serializer`, and a single consumer another deserializer with `using_deserializer`, see [custom deserializers](../consuming-messages/custom-deserializers.md).
+The other connections keep the serializer and deserializer bound in the container. See [custom serializers](../producing-messages/custom-serializers.md) for mapping the schemas of each topic. A single message can also use another serializer with `with_serializer`, and a single consumer another deserializer with `with_deserializer`, see [custom deserializers](../consuming-messages/custom-deserializers.md).

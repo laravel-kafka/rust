@@ -987,7 +987,7 @@ async fn reject_the_order_with_personal_data() -> laravel::event::EventFake {
 
     kafka::consumer(["orders"])
         .with_name("orders-consumer")
-        .using_handler(RejectOrders)
+        .with_handler(RejectOrders)
         .retry_failed_messages(2, Duration::ZERO)
         .skip_failed_messages()
         .build()
@@ -1223,7 +1223,7 @@ impl TrackOrders {
 
     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
         builder
-            .with_manual_commit()
+            .with_auto_commit(false)
             .with_middleware(|message: ConsumerMessage, next: Next| async move {
                 CONFIGURED_MIDDLEWARE.fetch_add(1, Ordering::SeqCst);
                 next.run(message).await

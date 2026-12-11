@@ -30,7 +30,7 @@ pub type ConfigureConsumer = Arc<dyn Fn(ConsumerBuilder) -> ConsumerBuilder + Se
 ///     .dlq_topic("orders-dlq")
 ///     .tries(4)
 ///     .backoff([1.seconds(), 5.seconds()])
-///     .configure(|builder| builder.with_manual_commit());
+///     .configure(|builder| builder.with_auto_commit(false));
 /// ```
 #[derive(Clone)]
 pub struct ConsumerOptions {
@@ -306,7 +306,7 @@ impl RegisteredConsumer {
         let builder = connection
             .consumer(self.options.topics.clone())
             .with_name(self.name.clone())
-            .using_shared_handler(self.runner());
+            .with_shared_handler(self.runner());
 
         self.options.apply(builder)
     }

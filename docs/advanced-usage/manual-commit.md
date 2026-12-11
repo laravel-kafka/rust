@@ -26,13 +26,13 @@ With manual commit, the handler decides when offsets are committed. Use it when 
 
 ## Enabling manual commit
 
-Call `with_manual_commit()` when creating your consumer, and commit from your handler through the consumer it receives:
+Call `with_auto_commit(false)` when creating your consumer, and commit from your handler through the consumer it receives:
 
 ```rust
 use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
 
 let consumer = kafka::consumer(["orders"])
-    .with_manual_commit()
+    .with_auto_commit(false)
     .with_handler(async |message: ConsumerMessage, consumer: Consumer| -> laravel::Result<()> {
         // Process the order...
 
@@ -45,7 +45,7 @@ let consumer = kafka::consumer(["orders"])
 consumer.consume().await?;
 ```
 
-For a consumer declared with `#[consumer]`, call `with_manual_commit()` in the `configure` function of a [consumer struct](../consuming-messages/class-structure.md). To disable auto commit for every consumer of a [connection](connections.md), set its `consumer.auto_commit` field to `false` (`KAFKA_AUTO_COMMIT=false` for the default connection).
+For a consumer declared with `#[consumer]`, call `with_auto_commit(false)` in the `configure` function of a [consumer struct](../consuming-messages/class-structure.md). To disable auto commit for every consumer of a [connection](connections.md), set its `consumer.auto_commit` field to `false` (`KAFKA_AUTO_COMMIT=false` for the default connection).
 
 If processing the order returns an error, the commit is not reached. The message is then handled as failed: it is [retried](../consuming-messages/handling-failed-messages.md) if the consumer retries failed messages, and then sent to the dead letter queue, skipped, or stops the consumer.
 
@@ -98,7 +98,7 @@ Kafka commits offsets per partition, so committing a message also commits every 
 use laravel_kafka::{self as kafka, CommitOffsets, Consumer, ConsumerMessage};
 
 let consumer = kafka::consumer(["page-views"])
-    .with_manual_commit()
+    .with_auto_commit(false)
     .with_handler(async |message: ConsumerMessage, consumer: Consumer| -> laravel::Result<()> {
         // Record the page view...
 
@@ -124,7 +124,7 @@ use laravel::time::ToSpan;
 use laravel_kafka::{self as kafka, Consumer, ConsumerMessage};
 
 let consumer = kafka::consumer(["orders"])
-    .with_manual_commit()
+    .with_auto_commit(false)
     .retry_failed_messages(3, 1.seconds())
     .with_dlq_topic("orders-dlq")
     .with_handler(async |message: ConsumerMessage, consumer: Consumer| -> laravel::Result<()> {

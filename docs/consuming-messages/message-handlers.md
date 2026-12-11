@@ -86,7 +86,7 @@ async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
 
 ## Handler types
 
-Handler types implement the `Handler` trait, with the `async_trait` attribute re-exported by the package. Its `handle` method receives the message and the consumer, and returns a `HandlerResult`. Give the handler to the `using_handler` method:
+Handler types implement the `Handler` trait, with the `async_trait` attribute re-exported by the package. Its `handle` method receives the message and the consumer, and returns a `HandlerResult`. Give the handler to the `with_handler` method, like a handler function:
 
 ```rust
 use laravel_kafka::{self as kafka, Consumer, ConsumerMessage, Handler, HandlerResult};
@@ -105,7 +105,7 @@ impl Handler for ProcessOrderHandler {
 }
 
 let consumer = kafka::consumer(["orders"])
-    .using_handler(ProcessOrderHandler)
+    .with_handler(ProcessOrderHandler)
     .build()?;
 
 consumer.consume().await?;
@@ -150,7 +150,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
 }
 
 let consumer = kafka::consumer(["orders"])
-    .with_manual_commit()
+    .with_auto_commit(false)
     .with_handler(handle);
 ```
 

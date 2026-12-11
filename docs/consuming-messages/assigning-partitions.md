@@ -34,14 +34,14 @@ let consumer = kafka::create_consumer().assign_partitions([
 ]);
 ```
 
-Assigned partitions take precedence over subscriptions, and Kafka does not rebalance them between the members of the consumer group. To leave the consumer group out, use the `without_consumer_group` method. Kafka stores committed offsets per group, so such a consumer can't commit: use it with `with_manual_commit` (without calling `commit`), and give each partition a [starting offset](consuming-from-specific-offsets.md):
+Assigned partitions take precedence over subscriptions, and Kafka does not rebalance them between the members of the consumer group. To leave the consumer group out, use the `without_consumer_group` method. Kafka stores committed offsets per group, so such a consumer can't commit: use it with `with_auto_commit(false)` (without calling `commit`), and give each partition a [starting offset](consuming-from-specific-offsets.md):
 
 ```rust
 use laravel_kafka::{self as kafka, Offset, TopicPartition};
 
 let consumer = kafka::create_consumer()
     .without_consumer_group()
-    .with_manual_commit()
+    .with_auto_commit(false)
     .assign_partitions([TopicPartition::new("your-topic-name", 0).with_offset(Offset::Beginning)]);
 ```
 

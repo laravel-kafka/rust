@@ -443,7 +443,7 @@ async fn handler_errors_are_returned_by_fake_consumers() {
     fake.should_receive_message(ConsumerMessage::new("orders"));
 
     let consumer = kafka::consumer(["orders"])
-        .using_middleware(RejectEverything)
+        .with_middleware(RejectEverything)
         .build()
         .unwrap();
 
@@ -454,6 +454,63 @@ async fn handler_errors_are_returned_by_fake_consumers() {
     };
     assert_eq!(source.message(), "rejected");
     assert_eq!(topic, "orders");
+}
+
+#[tokio::test]
+async fn middleware_closures_and_types_are_given_the_same_way() {
+    let fake = kafka::fake();
+    fake.should_receive_message(ConsumerMessage::new("orders"));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (global, shared, handler) = (calls.clone(), calls.clone(), calls.clone());
+
+    // Closures are middlewares, so they can be global or shared like middleware types.
+    let shared_middleware: Arc<dyn Middleware> = Arc::new(move |message: ConsumerMessage, next: Next| {
+        let calls = shared.clone();
+        async move {
+            calls.lock().unwrap().push("shared");
+            next.run(message).await
+        }
+    });
+
+    let consumer = Factory::new(KafkaConfig::default())
+        .with_consumer_middleware(move |message: ConsumerMessage, next: Next| {
+            let calls = global.clone();
+            async move {
+                calls.lock().unwrap().push("global");
+                next.run(message).await
+            }
+        })
+        .consumer(["orders"])
+        .with_shared_middleware(shared_middleware)
+        .with_handler(move |_message: ConsumerMessage| {
+            let calls = handler.clone();
+            async move {
+                calls.lock().unwrap().push("handler");
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+
+    assert_eq!(*calls.lock().unwrap(), vec!["global", "shared", "handler"]);
+}
+
+#[test]
+fn auto_commit_can_be_changed_for_a_single_consumer() {
+    let consumer = kafka::consumer(["orders"]).with_auto_commit(false).build().unwrap();
+    assert!(!consumer.config().is_auto_commit());
+
+    // It overrides the auto_commit field of the connection both ways.
+    let mut config = KafkaConfig::default();
+    config.connection_mut("default").consumer.auto_commit = false;
+    let consumer = Factory::new(config)
+        .consumer(["orders"])
+        .with_auto_commit(true)
+        .build()
+        .unwrap();
+    assert!(consumer.config().is_auto_commit());
 }
 
 struct CountOrders(Arc<AtomicUsize>);
@@ -473,7 +530,7 @@ async fn handler_types_can_be_used() {
 
     let count = Arc::new(AtomicUsize::new(0));
     let consumer = kafka::consumer(["orders"])
-        .using_handler(CountOrders(count.clone()))
+        .with_handler(CountOrders(count.clone()))
         .build()
         .unwrap();
 
@@ -759,7 +816,7 @@ async fn a_failed_message_stops_the_consumer_by_default() {
     let calls = Calls::default();
 
     let error = kafka::consumer(["orders"])
-        .using_handler(Failing(calls.clone()))
+        .with_handler(Failing(calls.clone()))
         .build()
         .unwrap()
         .consume()
@@ -786,7 +843,7 @@ async fn failures_are_logged_once_with_the_message_as_context_outside_an_applica
     let (consumed, logs) = logs::Logs::record(
         kafka::consumer(["orders"])
             .with_name("orders-consumer")
-            .using_handler(Failing(calls.clone()))
+            .with_handler(Failing(calls.clone()))
             .retry_failed_messages(2, std::time::Duration::ZERO)
             .skip_failed_messages()
             .build()
@@ -824,7 +881,7 @@ async fn failed_messages_are_skipped_when_asked() {
     let calls = Calls::default();
 
     kafka::consumer(["orders"])
-        .using_handler(Failing(calls.clone()))
+        .with_handler(Failing(calls.clone()))
         .skip_failed_messages()
         .build()
         .unwrap()

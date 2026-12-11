@@ -147,7 +147,7 @@ async fn handle(message: ConsumerMessage, consumer: Consumer) -> laravel::Result
 }
 
 let consumer = kafka::consumer(["orders"])
-    .with_manual_commit()
+    .with_auto_commit(false)
     .with_handler(handle);
 ```
 

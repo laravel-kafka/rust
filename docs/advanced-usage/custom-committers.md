@@ -62,8 +62,8 @@ impl CommitterFactory for RetryingCommitterFactory {
 }
 
 let consumer = kafka::consumer(["orders"])
-    .with_manual_commit()
-    .using_committer_factory(RetryingCommitterFactory)
+    .with_auto_commit(false)
+    .with_committer_factory(RetryingCommitterFactory)
     .with_handler(async |message: ConsumerMessage, consumer: Consumer| -> laravel::Result<()> {
         // ...
         consumer.commit(&message).await?;
@@ -73,6 +73,6 @@ let consumer = kafka::consumer(["orders"])
     .build()?;
 ```
 
-The factory receives the underlying `rdkafka` consumer and the consumer settings, each time the consumer starts consuming. For a consumer declared with `#[consumer]`, call `using_committer_factory` in the `configure` function of a [consumer struct](../consuming-messages/class-structure.md).
+The factory receives the underlying `rdkafka` consumer and the consumer settings, each time the consumer starts consuming. For a consumer declared with `#[consumer]`, call `with_committer_factory` in the `configure` function of a [consumer struct](../consuming-messages/class-structure.md).
 
 Before calling the committer, the consumer flushes the messages published while handling the message, so they are delivered before the consumed message is committed. A commit failing because there is no offset to commit is not an error. [Faked consumers](../testing/mocking-your-kafka-consumer.md) never commit.

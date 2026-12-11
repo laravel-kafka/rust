@@ -31,7 +31,7 @@ fn removed(key: &str) -> Option<&'static str> {
     Some(match key {
         "group_id" => "`group_id` was renamed to `group`",
         "manual_commit" => {
-            "`manual_commit` was removed: call `with_manual_commit()` from a `configure` function of a consumer struct"
+            "`manual_commit` was removed: call `with_auto_commit(false)` from a `configure` function of a consumer struct"
         }
         "commit" => "`commit` was removed: offsets are committed in the background in auto commit mode",
         "stop_on_failure" => {

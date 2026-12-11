@@ -406,7 +406,7 @@ impl Consumer {
         self.inner.counter.messages_counted()
     }
 
-    /// Commit offsets synchronously. Use with [`ConsumerBuilder::with_manual_commit`].
+    /// Commit offsets synchronously. Use with [`ConsumerBuilder::with_auto_commit`]`(false)`.
     ///
     /// Messages published while handling the message are delivered first. When Kafka does not
     /// deliver one of the messages the handler published, the commit returns an

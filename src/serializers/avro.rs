@@ -16,14 +16,14 @@
 //! let registry = Arc::new(registry);
 //!
 //! kafka::publish("orders")
-//!     .using_serializer(AvroSerializer::new(registry.clone()))
+//!     .with_serializer(AvroSerializer::new(registry.clone()))
 //!     .with_key("order-1")
 //!     .with_body(serde_json::json!({"id": 1}))
 //!     .send()
 //!     .await?;
 //!
 //! let consumer = kafka::consumer(["orders"])
-//!     .using_deserializer(AvroDeserializer::new(registry))
+//!     .with_deserializer(AvroDeserializer::new(registry))
 //!     .build()?;
 //! # Ok(())
 //! # }

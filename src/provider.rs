@@ -105,7 +105,8 @@ impl KafkaServiceProvider {
     }
 
     /// Add a middleware every consumer goes through, on any connection, before the consumer's
-    /// own middlewares. It applies to named consumers and to consumers built with
+    /// own middlewares: a type implementing [`Middleware`], or an async closure taking the message
+    /// and the [`Next`](crate::Next) step. It applies to named consumers and to consumers built with
     /// [`crate::consumer()`], and stays while Kafka is faked.
     pub fn consumer_middleware(mut self, middleware: impl Middleware) -> Self {
         self.middleware.push(Arc::new(middleware));

@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 use rdkafka::consumer::BaseConsumer;
@@ -8,12 +6,10 @@ use crate::config::{RebalanceStrategy, Sasl};
 use crate::connection::Connection;
 use crate::consumer::committer::CommitterFactory;
 use crate::consumer::config::{Backoff, ConsumerConfig, SkipFailedMessages};
-use crate::consumer::handler::{
-    ClosureMiddleware, FailureCallback, FnHandler, Handler, HandlerFn, Middleware, Next, NoopHandler, Pipeline,
-};
+use crate::consumer::handler::{FailureCallback, Handler, HandlerFn, Middleware, NoopHandler, Pipeline};
 use crate::consumer::{Backend, Consumer, ConsumerHooks};
 use crate::context::{ConfigCallbacks, KafkaContext, RebalanceEvent};
-use crate::error::{Error, HandlerError, HandlerResult, Result};
+use crate::error::{Error, HandlerError, Result};
 use crate::factory::Services;
 use crate::message::{ConsumerMessage, TopicPartition};
 use crate::serializers::MessageDeserializer;
@@ -157,9 +153,9 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Handle messages with an async function or closure.
+    /// Handle messages with an async function or closure, or a type implementing [`Handler`].
     ///
-    /// The handler takes the message, then any of the [`Consumer`], services from the
+    /// A handler function takes the message, then any of the [`Consumer`], services from the
     /// container as `Inject<T>`, and config sections as `Section<T>`. See [`HandlerFn`].
     ///
     /// ```
@@ -179,36 +175,30 @@ impl ConsumerBuilder {
     /// let builder = kafka::consumer(["orders"]).with_handler(store_order);
     /// ```
     pub fn with_handler<Args: 'static>(mut self, handler: impl HandlerFn<Args>) -> Self {
-        self.handler = Arc::new(FnHandler(handler, PhantomData));
-        self
-    }
-
-    /// Handle messages with a type implementing [`Handler`].
-    pub fn using_handler(mut self, handler: impl Handler) -> Self {
-        self.handler = Arc::new(handler);
+        self.handler = handler.into_handler();
         self
     }
 
     /// Handle messages with a shared handler.
-    pub fn using_shared_handler(mut self, handler: Arc<dyn Handler>) -> Self {
+    pub fn with_shared_handler(mut self, handler: Arc<dyn Handler>) -> Self {
         self.handler = handler;
         self
     }
 
     /// Replace the deserializer of the connection.
-    pub fn using_deserializer(mut self, deserializer: impl MessageDeserializer) -> Self {
+    pub fn with_deserializer(mut self, deserializer: impl MessageDeserializer) -> Self {
         self.deserializer = Arc::new(deserializer);
         self
     }
 
     /// Use a shared deserializer.
-    pub fn using_shared_deserializer(mut self, deserializer: Arc<dyn MessageDeserializer>) -> Self {
+    pub fn with_shared_deserializer(mut self, deserializer: Arc<dyn MessageDeserializer>) -> Self {
         self.deserializer = deserializer;
         self
     }
 
     /// Replace the default committer factory, used by `commit` and `commit_async`.
-    pub fn using_committer_factory(mut self, factory: impl CommitterFactory) -> Self {
+    pub fn with_committer_factory(mut self, factory: impl CommitterFactory) -> Self {
         self.committer_factory = Some(Arc::new(factory));
         self
     }
@@ -301,47 +291,47 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Add a middleware closure. Middlewares run in the order they are added, before the
-    /// handler.
+    /// Add a middleware: a type implementing [`Middleware`], or an async closure taking the
+    /// message and the [`Next`](crate::Next) step of the pipeline. Middlewares run in the order they are
+    /// added, before the handler. Call it once for each middleware.
     ///
     /// ```
-    /// use laravel_kafka::{self as kafka, ConsumerMessage, Next};
+    /// use laravel_kafka::{self as kafka, ConsumerMessage, HandlerResult, Middleware, Next};
     ///
-    /// let builder = kafka::consumer(["orders"]).with_middleware(|message: ConsumerMessage, next: Next| async move {
-    ///     println!("Before handling offset {}", message.offset());
-    ///     next.run(message).await
-    /// });
+    /// struct LogMessages;
+    ///
+    /// #[laravel_kafka::async_trait]
+    /// impl Middleware for LogMessages {
+    ///     async fn handle(&self, message: ConsumerMessage, next: Next) -> HandlerResult {
+    ///         println!("Consuming offset {}", message.offset());
+    ///         next.run(message).await
+    ///     }
+    /// }
+    ///
+    /// let builder = kafka::consumer(["orders"])
+    ///     .with_middleware(LogMessages)
+    ///     .with_middleware(|message: ConsumerMessage, next: Next| async move {
+    ///         println!("Before handling offset {}", message.offset());
+    ///         next.run(message).await
+    ///     });
     /// ```
-    pub fn with_middleware<F, Fut>(mut self, middleware: F) -> Self
-    where
-        F: Fn(ConsumerMessage, Next) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = HandlerResult> + Send + 'static,
-    {
-        self.middlewares.push(Arc::new(ClosureMiddleware(middleware)));
-        self
-    }
-
-    /// Add a middleware implementing [`Middleware`].
-    pub fn using_middleware(mut self, middleware: impl Middleware) -> Self {
+    pub fn with_middleware(mut self, middleware: impl Middleware) -> Self {
         self.middlewares.push(Arc::new(middleware));
         self
     }
 
     /// Add a shared middleware.
-    pub fn using_shared_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
+    pub fn with_shared_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
         self.middlewares.push(middleware);
         self
     }
 
-    /// Enable or disable auto commit.
+    /// Enable or disable auto commit, overriding the `consumer.auto_commit` field of the
+    /// connection. Without auto commit, the handler commits the messages with
+    /// [`Consumer::commit`].
     pub fn with_auto_commit(mut self, auto_commit: bool) -> Self {
         self.config.auto_commit = auto_commit;
         self
-    }
-
-    /// Disable auto commit. Commit messages with [`Consumer::commit`].
-    pub fn with_manual_commit(self) -> Self {
-        self.with_auto_commit(false)
     }
 
     /// Set the partition assignment strategy.

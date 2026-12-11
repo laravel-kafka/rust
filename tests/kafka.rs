@@ -664,7 +664,7 @@ async fn messages_can_be_committed_manually() {
 
     let consumer = cluster
         .consumer([topic.as_str()])
-        .with_manual_commit()
+        .with_auto_commit(false)
         .stop_after_messages(2)
         .stop_after_seconds(20)
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
@@ -681,7 +681,7 @@ async fn messages_can_be_committed_manually() {
 
     cluster
         .consumer([topic.as_str()])
-        .with_manual_commit()
+        .with_auto_commit(false)
         .with_option("enable.partition.eof", true)
         .stop_when_empty()
         .stop_after_seconds(20)
@@ -1341,7 +1341,7 @@ async fn the_lag_of_a_consumer_group_is_measured() {
         .with_group_id(group.clone())
         .stop_after_messages(4)
         .stop_after_seconds(20)
-        .with_manual_commit()
+        .with_auto_commit(false)
         .with_handler(|message: ConsumerMessage, consumer: Consumer| async move {
             if message.body()["id"] == 0 {
                 consumer.commit(&message).await?;
@@ -2351,7 +2351,7 @@ async fn committing_returns_the_delivery_failure_of_a_published_message() {
 
     let error = cluster
         .consumer([topic.as_str()])
-        .with_manual_commit()
+        .with_auto_commit(false)
         .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
             let factory = factory.clone();

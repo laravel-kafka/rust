@@ -134,7 +134,7 @@ use laravel_kafka::serializers::RawDeserializer;
 fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
     builder
         .with_option("max.poll.interval.ms", 600000)
-        .using_deserializer(RawDeserializer)
+        .with_deserializer(RawDeserializer)
 }
 ```
 
@@ -221,7 +221,7 @@ Application::configure().with_providers(|providers| {
             .dlq_topic("refunds-dlq")
             .tries(4)
             .backoff([1.seconds(), 5.seconds()])
-            .configure(|builder| builder.with_manual_commit()),
+            .configure(|builder| builder.with_auto_commit(false)),
     ));
 });
 ```

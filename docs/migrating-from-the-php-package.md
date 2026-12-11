@@ -63,10 +63,14 @@ The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransa
 | `Kafka::lag('orders', ['orders'])` | `kafka::lag("orders", ["orders"], timeout)` |
 | `onDeliveryReport()`, `onError()`, `onLog()` and `onStatistics()` on a connection | `on_delivery_report`, `on_error`, `on_log` and `on_statistics` |
 | `withKey()`, `withBody()`, `withHeaders()`, `withHeader()` | `with_key`, `with_body`, `with_headers`, `with_header` |
-| `withMessage($message)`, `usingSerializer($serializer)` | `with_message(message)`, `using_serializer(serializer)` |
+| `withMessage($message)`, `withSerializer($serializer)` | `with_message(message)`, `with_serializer(serializer)` |
 | `new Message(...)` | `Message::new()` and its `with_*` methods |
 | `Kafka::consumer(['orders'])` | `kafka::consumer(["orders"])` |
 | `Kafka::connection('analytics')->consumer(['page-views'])` | `kafka::connection("analytics").consumer(["page-views"])` |
+| `withHandler($handler)` | `with_handler(handler)`, which takes a function, a closure or a `Handler` type |
+| `withMiddleware($middleware)` | `with_middleware(middleware)`, which takes a closure or a `Middleware` type. Call it once for each middleware instead of giving a list. |
+| `withDeserializer($deserializer)`, `withCommitterFactory($factory)` | `with_deserializer(deserializer)`, `with_committer_factory(factory)` |
+| `withAutoCommit(false)` | `with_auto_commit(false)` |
 | `Kafka::consumerFor(OrdersConsumer::class)` | `kafka::consumer_for("orders_consumer")?` |
 | `Kafka::consumerMiddleware(...)` | `KafkaServiceProvider::new().consumer_middleware(...)` |
 | `Kafka::configureConsumersUsing(...)` | `KafkaServiceProvider::new().configure_consumers_using(...)` |
@@ -152,7 +156,7 @@ laravel kafka:consume store_order
 
 As in v3, `--max-messages` and `--max-time` must be whole numbers of at least 1. An invalid value fails with an error naming the option and the value given, without reporting it to the error handler, as clap rejects it before the command runs, so the command exits with status `2` for invalid arguments instead of `1`. Likewise, `stop_after_messages` and `stop_after_seconds` reject 0. They take a `u64`, so negative numbers can't be given, and as builder methods return the builder, `build` returns the `Error::InvalidArgument` instead of the methods throwing an `InvalidArgumentException`. `ConsumerConfig::max_messages()` and `max_time()`, the `getMaxMessages()` and `getMaxTime()` of the PHP `Config`, return `None` when there is no limit. The limits and `consumed_messages_count()` are counted again on each call to `consume()`.
 
-A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, `should_skip_failed_message` receives the error of a failed message, like `shouldSkipFailedMessage`, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware` or `using_middleware`:
+A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, `should_skip_failed_message` receives the error of a failed message, like `shouldSkipFailedMessage`, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware`:
 
 ```rust
 use laravel_kafka::{ConsumerBuilder, ConsumerMessage, HandlerError, Next, consumer};

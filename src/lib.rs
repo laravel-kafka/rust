@@ -178,7 +178,7 @@ pub use testing::{KafkaFake, fake};
 ///     }
 ///
 ///     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
-///         builder.with_manual_commit().with_option("fetch.min.bytes", 1024)
+///         builder.with_auto_commit(false).with_option("fetch.min.bytes", 1024)
 ///     }
 /// }
 /// # fn main() {}
