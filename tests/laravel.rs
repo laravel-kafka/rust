@@ -15,8 +15,8 @@ use laravel::container::Inject;
 use laravel::testing::prelude::*;
 use laravel_kafka::error::MessageNotDelivered;
 use laravel_kafka::events::{
-    ConsumerStarting, ConsumerStopped, MessageConsumed, MessageFailed, MessagePublished, MessageSentToDlq,
-    MessageSkipped, PublishingMessage, RetryingMessage, StartedConsumingMessage,
+    ConsumerStarting, ConsumerStopped, ConsumingMessage, MessageConsumed, MessageFailed, MessagePublished,
+    MessageSentToDlq, MessageSkipped, PublishingMessage, RetryingMessage,
 };
 use laravel_kafka::queue::HandleMessage;
 use laravel_kafka::rdkafka::mocking::MockCluster;
@@ -534,7 +534,7 @@ async fn fakes_dispatch_the_package_events() {
     events
         .assert_dispatched_times::<PublishingMessage>(1)
         .assert_dispatched_times::<MessagePublished>(1)
-        .assert_dispatched_times::<StartedConsumingMessage>(1)
+        .assert_dispatched_times::<ConsumingMessage>(1)
         .assert_dispatched_where::<MessageConsumed>(|event| event.message.body()["id"] == 1);
 }
 
@@ -916,7 +916,7 @@ async fn failed_messages_dispatch_the_retrying_failed_and_skipped_events() {
 
     events
         .assert_dispatched_times::<ConsumerStarting>(1)
-        .assert_dispatched_times::<StartedConsumingMessage>(2)
+        .assert_dispatched_times::<ConsumingMessage>(2)
         .assert_dispatched_times::<RetryingMessage>(2)
         .assert_dispatched_where::<RetryingMessage>(|event| event.message.attempts() == 2)
         .assert_dispatched_where::<MessageFailed>(|event| {

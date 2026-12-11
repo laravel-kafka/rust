@@ -642,7 +642,7 @@ impl ConsumerEvents for ProducerSignals {
             &self.context,
             KafkaErrorOccurred {
                 error_code: error.rdkafka_error_code().map(|code| code as i32),
-                reason: reason.to_owned(),
+                error: reason.to_owned(),
                 connection: self.connection.clone(),
                 consumer: None,
             },

@@ -263,7 +263,7 @@ Inside an application, the fake belongs to that application only, so tests run i
 
 ### Events
 
-Events are dispatched through the framework's event dispatcher. The event types live in `laravel_kafka::events` and keep the PHP names, with `MessageSentToDLQ` written `MessageSentToDlq`. Listen for them with `#[listener]` functions, or with `events.listen` in `with_events`:
+Events are dispatched through the framework's event dispatcher. The event types live in `laravel_kafka::events` and follow the names of v3, which renamed three v2 events: `CouldNotPublishMessage` became `PublishingFailed`, so it no longer shares its name with `Error::CouldNotPublishMessage`, `StartedConsumingMessage` became `ConsumingMessage`, and `MessageSentToDLQ` became `MessageSentToDlq`. Their fields are written in snake case, and where a PHP event has a `throwable` property, the Rust event has an `error` field, holding a `HandlerError` or the error message, with an `error_code` field when the error comes from librdkafka. Listen for them with `#[listener]` functions, or with `events.listen` in `with_events`:
 
 ```rust
 use laravel::event::{Event, listener};

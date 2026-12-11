@@ -18,7 +18,7 @@ pub use pending::PendingMessage;
 use crate::config::ProducerSettings;
 use crate::context::KafkaContext;
 use crate::error::{Error, Result};
-use crate::events::{CouldNotPublishMessage, MessagePublished, PublishingMessage};
+use crate::events::{MessagePublished, PublishingFailed, PublishingMessage};
 use crate::message::{Message, owned_headers};
 use crate::serializers::MessageSerializer;
 use crate::testing::KafkaFake;
@@ -180,14 +180,14 @@ impl Producer {
         deliveries.settle(false).await;
 
         if let Some(Err(error)) = &delivery.result {
-            self.could_not_publish(error).await;
+            self.publishing_failed(error).await;
         }
 
         match delivery.finish() {
             Some(result) => result,
             None => {
                 let error = timeout.unwrap_or_else(timed_out);
-                self.could_not_publish(&error).await;
+                self.publishing_failed(&error).await;
                 Err(error)
             }
         }
@@ -295,7 +295,7 @@ impl Producer {
         }
 
         if let Err(error) = &flushed {
-            self.could_not_publish(error).await;
+            self.publishing_failed(error).await;
         }
 
         flushed
@@ -313,7 +313,7 @@ impl Producer {
         let (flushed, _) = self.wait_for_deliveries(deliveries, false).await;
 
         if let Err(error) = &flushed {
-            self.could_not_publish(error).await;
+            self.publishing_failed(error).await;
         }
 
         flushed
@@ -358,10 +358,10 @@ impl Producer {
         Err(timed_out())
     }
 
-    async fn could_not_publish(&self, error: &Error) {
-        crate::events::dispatch(CouldNotPublishMessage {
+    async fn publishing_failed(&self, error: &Error) {
+        crate::events::dispatch(PublishingFailed {
             error_code: error.kafka_error_code().map(|code| code as i32),
-            message: error.to_string(),
+            error: error.to_string(),
             connection: self.inner.connection.clone(),
         })
         .await;

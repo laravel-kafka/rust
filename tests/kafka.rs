@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use laravel_kafka::error::MessageNotDelivered;
 use laravel_kafka::events::{
-    ConsumerStopped, CouldNotPublishMessage, MessageConsumed, MessageDelivered, MessageDeliveryFailed,
-    MessagePublished, MessageSentToDlq, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, PublishingMessage,
-    StartedConsumingMessage,
+    ConsumerStopped, ConsumingMessage, MessageConsumed, MessageDelivered, MessageDeliveryFailed, MessagePublished,
+    MessageSentToDlq, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, PublishingFailed, PublishingMessage,
 };
 use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
@@ -818,7 +817,7 @@ async fn events_are_dispatched_to_the_application() {
             .assert_dispatched_where::<MessagePublished>(|event| {
                 event.message.header("laravel-kafka::message-id").is_some()
             })
-            .assert_dispatched_times::<StartedConsumingMessage>(1)
+            .assert_dispatched_times::<ConsumingMessage>(1)
             .assert_dispatched_where::<MessageConsumed>(|event| event.message.body() == &json!({"id": 0}));
     })
     .await;
@@ -908,7 +907,7 @@ async fn flush_reports_each_message_kafka_does_not_deliver_once() {
                     && event.headers.get("x-source").map(String::as_str) == Some("checkout")
                     && event.message_identifier == failure.message_id
             })
-            .assert_not_dispatched::<CouldNotPublishMessage>();
+            .assert_not_dispatched::<PublishingFailed>();
 
         // Each failure is reported once.
         cluster.factory.flush().await.unwrap();
@@ -942,6 +941,8 @@ async fn a_connection_that_fails_to_flush_does_not_keep_the_others_from_being_fl
     let (app, reports) = reporting_application();
 
     app.scope(async || {
+        let events = laravel::event::fake();
+
         // The unreachable connection is flushed first, and times out.
         cluster
             .factory
@@ -967,6 +968,12 @@ async fn a_connection_that_fails_to_flush_does_not_keep_the_others_from_being_fl
         let undelivered = reports.undelivered();
         assert_eq!(undelivered.len(), 1);
         assert_eq!(undelivered[0].connection, "billing");
+
+        events.assert_dispatched_where::<PublishingFailed>(|event| {
+            event.connection == "unreachable"
+                && event.error_code == Some(RDKafkaErrorCode::OperationTimedOut as i32)
+                && event.error == error.to_string()
+        });
     })
     .await;
 }
@@ -1441,7 +1448,7 @@ async fn messages_purged_by_an_aborted_transaction_do_not_fail_the_next_flush() 
             .unwrap_err();
 
         connection.flush().await.unwrap();
-        events.assert_not_dispatched::<CouldNotPublishMessage>();
+        events.assert_not_dispatched::<PublishingFailed>();
     })
     .await;
 }

@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use crate::consumer::{Consumer, ConsumerRegistry, StopReason};
 use crate::error::Error;
 use crate::events::{
-    ConsumerStopped, MessageConsumed, MessageSentToDlq, MessageSkipped, RetryingMessage, StartedConsumingMessage,
+    ConsumerStopped, ConsumingMessage, MessageConsumed, MessageSentToDlq, MessageSkipped, RetryingMessage,
 };
 use crate::factory::Factory;
 use crate::message::ConsumerMessage;
@@ -275,7 +275,7 @@ impl Drop for ConsumeOutput {
 /// Register the listeners writing the lines of `kafka:consume`.
 pub(crate) fn listen(events: &mut Dispatcher) {
     events
-        .listen(started_consuming)
+        .listen(consuming)
         .listen(consumed)
         .listen(retrying)
         .listen(sent_to_dlq)
@@ -295,7 +295,7 @@ fn finished(consumer: &Consumer, message: &ConsumerMessage, outcome: Outcome) {
     });
 }
 
-async fn started_consuming(event: Event<StartedConsumingMessage>) {
+async fn consuming(event: Event<ConsumingMessage>) {
     send(&event.consumer, || Line::Started {
         message: name(&event.message),
         at: Instant::now(),

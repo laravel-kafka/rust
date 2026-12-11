@@ -37,7 +37,7 @@ To follow a message across events and applications, use its [message id](../prod
 | `MessagePublished` | A message was queued on the producer. It is delivered in the background, so this does not mean Kafka received it. | `message`, the published `Message`, and `connection`. |
 | `MessageDelivered` | Kafka acknowledged a queued message. | `topic`, `partition`, `offset`, `key` (as bytes), `message_identifier` and `connection`. |
 | `MessageDeliveryFailed` | A queued message could not be delivered, for instance because its topic does not exist or it was not acknowledged in time. | `topic`, `partition`, `key` and `payload` (the bytes sent to Kafka, as the serializer encoded them), `headers`, `error_code`, `error`, `message_identifier` and `connection`. |
-| `CouldNotPublishMessage` | Flushing the producer failed, for instance because queued messages were not acknowledged before the flush timeout, or a message published with `publish_sync` could not be delivered. The error is also returned by the flush or by `send`, or reported when the flush happens in the background. | `error_code`, `message` (the error message) and `connection`. |
+| `PublishingFailed` | Flushing the producer failed, for instance because queued messages were not acknowledged before the flush timeout, or a message published with `publish_sync` could not be delivered. The error is also returned by the flush or by `send`, or reported when the flush happens in the background. | `error_code`, `error` (the error message) and `connection`. |
 
 The `connection` of the producer events is the name of the connection the message was published on, so listeners can tell the clusters of an application apart, or publish a message again on the same one.
 
@@ -52,7 +52,7 @@ Every consumer event has a `consumer` field, the `laravel_kafka::Consumer` that 
 | `ConsumerStarting` | The consumer starts consuming, before it connects to Kafka. | |
 | `PartitionsAssigned` | Partitions were assigned to the consumer, on a consumer group rebalance. | `partitions`, a `Vec<TopicPartition>`. |
 | `PartitionsRevoked` | Partitions were revoked from the consumer, on a consumer group rebalance. | `partitions`, a `Vec<TopicPartition>`. |
-| `StartedConsumingMessage` | A message was received, before it is deserialized and handled. | `message`, the received `ConsumerMessage`, with its raw payload. |
+| `ConsumingMessage` | A message was received, before it is deserialized and handled. | `message`, the received `ConsumerMessage`, with its raw payload. |
 | `MessageConsumed` | The handler processed a message. | `message`, the `ConsumerMessage` the handler received, with its attempt number. |
 | `RetryingMessage` | The handler failed and the message will be [retried](../consuming-messages/handling-failed-messages.md#retrying-failed-messages), after the backoff. | `message`, with the number of the attempt that failed, and `error`, a `HandlerError`. |
 | `MessageFailed` | A message is handled as failed, once its retries are used, before it is sent to the dead letter queue, skipped, or stops the consumer. | `message`, the `ConsumerMessage` the handler last received, and `error`. A message that can't be deserialized fails right away, and has its raw payload. |
@@ -85,7 +85,7 @@ These events are dispatched for librdkafka reports that are not tied to a single
 | Event | Dispatched when | Other fields |
 | --- | --- | --- |
 | `StatisticsReported` | librdkafka reported its statistics, every `statistics.interval.ms`. | `statistics`, the decoded `rdkafka::Statistics`, including the lag of each partition of a consumer. |
-| `KafkaErrorOccurred` | librdkafka reported an error, such as brokers that can't be reached. It recovers from most of them by itself. | `error_code` and `reason`. |
+| `KafkaErrorOccurred` | librdkafka reported an error, such as brokers that can't be reached. It recovers from most of them by itself. | `error_code` and `error`, the description of the error. |
 
 Statistics are disabled by default. Enable them by setting the `statistics.interval.ms` option of a [connection](connections.md) or a consumer, in milliseconds. Consumers report them while consuming, and producers while they are alive.
 
