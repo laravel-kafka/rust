@@ -213,15 +213,37 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Stop consuming after handling the given number of messages.
+    /// Stop consuming after handling the given number of messages. The messages are counted
+    /// again each time [`Consumer::consume`] is called.
+    ///
+    /// The limit must be at least 1: [`ConsumerBuilder::build`] returns
+    /// [`Error::InvalidArgument`] for 0.
     pub fn stop_after_messages(mut self, messages: u64) -> Self {
-        self.config.max_messages = i64::try_from(messages).unwrap_or(i64::MAX);
+        if messages < 1 {
+            self.error.get_or_insert(Error::InvalidArgument(format!(
+                "The consumer can only stop after at least 1 message, [{messages}] given."
+            )));
+            return self;
+        }
+
+        self.config.max_messages = Some(messages);
         self
     }
 
-    /// Stop consuming after the given number of seconds.
+    /// Stop consuming after the given number of seconds, counted from each call to
+    /// [`Consumer::consume`].
+    ///
+    /// The limit must be at least 1: [`ConsumerBuilder::build`] returns
+    /// [`Error::InvalidArgument`] for 0.
     pub fn stop_after_seconds(mut self, seconds: u64) -> Self {
-        self.config.max_time = seconds;
+        if seconds < 1 {
+            self.error.get_or_insert(Error::InvalidArgument(format!(
+                "The consumer can only stop after at least 1 second, [{seconds}] given."
+            )));
+            return self;
+        }
+
+        self.config.max_time = Some(seconds);
         self
     }
 

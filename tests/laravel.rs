@@ -1606,3 +1606,39 @@ async fn the_consume_command_writes_nothing_when_quiet(app: Application) {
         .assert_successful()
         .assert_no_output();
 }
+
+#[laravel::test]
+async fn the_consume_command_requires_limits_of_whole_numbers_of_at_least_one() {
+    let (app, reports) = reporting_application(false);
+
+    app.scope(async || {
+        let kafka = kafka::fake();
+        kafka.should_receive_messages([order(1), order(2)]);
+
+        for (option, value) in [
+            ("--max-messages", "0"),
+            ("--max-messages", "-1"),
+            ("--max-messages", "abc"),
+            ("--max-messages", "2abc"),
+            ("--max-messages", ""),
+            ("--max-time", "0"),
+            ("--max-time", "1.5"),
+        ] {
+            app.command(&format!("kafka:consume store_order {option}={value}"))
+                .await
+                .assert_exit_code(2)
+                .assert_error_output_contains(&format!("invalid value `{value}` for `{option}`"))
+                .assert_error_output_contains("must be a whole number of at least 1");
+        }
+
+        assert!(app.resolve::<Orders>().await.ids().is_empty());
+        assert!(reports.lock().unwrap().is_empty(), "{:?}", reports.lock().unwrap());
+
+        app.command("kafka:consume store_order --max-messages=1 --max-time=60")
+            .await
+            .assert_successful();
+
+        assert_eq!(app.resolve::<Orders>().await.ids(), vec![1]);
+    })
+    .await;
+}

@@ -108,12 +108,12 @@ pub struct ConsumerConfig {
     pub(crate) group_id: Option<String>,
     pub(crate) sasl: Option<Sasl>,
     pub(crate) dlq: Option<String>,
-    pub(crate) max_messages: i64,
+    pub(crate) max_messages: Option<u64>,
     pub(crate) auto_commit: bool,
     pub(crate) custom_options: Options,
     pub(crate) stop_when_empty: bool,
     pub(crate) restart_interval: Duration,
-    pub(crate) max_time: u64,
+    pub(crate) max_time: Option<u64>,
     pub(crate) partition_assignment: Vec<TopicPartition>,
     pub(crate) skip_failed_messages: SkipFailedMessages,
     pub(crate) failed_message_retries: u32,
@@ -163,12 +163,12 @@ impl ConsumerConfig {
             group_id: Some(connection.consumer.group_id.clone()),
             sasl: connection.sasl.clone(),
             dlq: None,
-            max_messages: -1,
+            max_messages: None,
             auto_commit: connection.consumer.auto_commit,
             custom_options: Options::new(),
             stop_when_empty: false,
             restart_interval: Duration::from_millis(1000),
-            max_time: 0,
+            max_time: None,
             partition_assignment: Vec::new(),
             skip_failed_messages: SkipFailedMessages::Never,
             failed_message_retries: 0,
@@ -227,13 +227,13 @@ impl ConsumerConfig {
         self.dlq.as_deref()
     }
 
-    /// How many messages the consumer handles before stopping, or -1 for no limit.
-    pub fn max_messages(&self) -> i64 {
+    /// How many messages the consumer handles before stopping, or `None` for no limit.
+    pub fn max_messages(&self) -> Option<u64> {
         self.max_messages
     }
 
-    /// The maximum time to consume, in seconds. Zero means forever.
-    pub fn max_time(&self) -> u64 {
+    /// The maximum time to consume, in seconds, or `None` to consume forever.
+    pub fn max_time(&self) -> Option<u64> {
         self.max_time
     }
 

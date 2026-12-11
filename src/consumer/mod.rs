@@ -252,7 +252,7 @@ impl Consumer {
                 handle_signals: false,
                 application: None,
                 backend: Backend::Detached,
-                counter: Arc::new(MessageCounter::new(-1)),
+                counter: Arc::new(MessageCounter::new(None)),
                 stop_requested: AtomicBool::new(false),
                 stop_reason: Mutex::new(None),
                 stop_notify: Notify::new(),
@@ -338,6 +338,7 @@ impl Consumer {
 
     async fn consume_with(&self, handle_signals: bool) -> Result<()> {
         self.cancel_stop_consume();
+        self.inner.counter.reset();
 
         crate::events::dispatch(ConsumerStarting { consumer: self.clone() }).await;
 
@@ -400,7 +401,7 @@ impl Consumer {
         *self.inner.stop_reason.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The number of messages consumed by this consumer.
+    /// The number of messages handled since [`Consumer::consume`] was last called.
     pub fn consumed_messages_count(&self) -> u64 {
         self.inner.counter.messages_counted()
     }
@@ -596,8 +597,8 @@ impl Consumer {
         let services = self.services();
         let config = &self.inner.config;
         let stop_timer = match config.max_time {
-            0 => Timer::infinite(),
-            seconds => Timer::start(Duration::from_secs(seconds)),
+            None => Timer::infinite(),
+            Some(seconds) => Timer::start(Duration::from_secs(seconds)),
         };
 
         self.inner.last_restart.set(self.last_restart(&services).await);

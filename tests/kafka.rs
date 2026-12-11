@@ -242,6 +242,36 @@ async fn the_consumer_stops_after_the_max_messages_limit() {
 }
 
 #[tokio::test]
+async fn the_consumer_counts_the_message_limit_again_on_each_call_to_consume() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 3).await;
+
+    let received = recorder();
+    let handled = received.clone();
+
+    let consumer = cluster
+        .consumer([topic.as_str()])
+        .stop_after_messages(1)
+        .stop_after_seconds(20)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let handled = handled.clone();
+            async move {
+                handled.lock().unwrap().push(message);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+    consumer.consume().await.unwrap();
+
+    assert_eq!(ids(&received), vec![0, 1]);
+    assert_eq!(consumer.consumed_messages_count(), 1);
+}
+
+#[tokio::test]
 async fn the_consumer_stops_once_every_partition_is_drained() {
     let cluster = Cluster::new();
     let topic = cluster.topic(3);

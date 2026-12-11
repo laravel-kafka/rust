@@ -287,6 +287,84 @@ async fn fake_consumers_respect_the_max_messages_limit() {
 }
 
 #[tokio::test]
+async fn fake_consumers_count_the_message_limit_again_on_each_call_to_consume() {
+    let fake = kafka::fake();
+    fake.should_receive_messages((0..2).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
+
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let recorded = handled.clone();
+
+    let consumer = kafka::consumer(["orders"])
+        .stop_after_messages(1)
+        .with_handler(move |message: ConsumerMessage, _consumer: Consumer| {
+            let recorded = recorded.clone();
+            async move {
+                recorded.lock().unwrap().push(message.offset());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume().await.unwrap();
+    consumer.consume().await.unwrap();
+
+    // Faked consumers replay their messages from the first one on each run.
+    assert_eq!(*handled.lock().unwrap(), vec![0, 0]);
+    assert_eq!(consumer.consumed_messages_count(), 1);
+}
+
+#[test]
+fn consumers_have_no_limits_by_default() {
+    let _fake = kafka::fake();
+
+    let consumer = kafka::consumer(["orders"]).build().unwrap();
+
+    assert_eq!(consumer.config().max_messages(), None);
+    assert_eq!(consumer.config().max_time(), None);
+}
+
+#[test]
+fn consumers_can_stop_after_a_number_of_messages_or_seconds() {
+    let _fake = kafka::fake();
+
+    let consumer = kafka::consumer(["orders"])
+        .stop_after_messages(2)
+        .stop_after_seconds(30)
+        .build()
+        .unwrap();
+
+    assert_eq!(consumer.config().max_messages(), Some(2));
+    assert_eq!(consumer.config().max_time(), Some(30));
+}
+
+#[test]
+fn consumers_reject_a_message_limit_of_zero() {
+    let _fake = kafka::fake();
+
+    let error = kafka::consumer(["orders"]).stop_after_messages(0).build().unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        error.to_string(),
+        "The consumer can only stop after at least 1 message, [0] given."
+    );
+}
+
+#[test]
+fn consumers_reject_a_time_limit_of_zero_seconds() {
+    let _fake = kafka::fake();
+
+    let error = kafka::consumer(["orders"]).stop_after_seconds(0).build().unwrap_err();
+
+    assert!(matches!(error, Error::InvalidArgument(_)));
+    assert_eq!(
+        error.to_string(),
+        "The consumer can only stop after at least 1 second, [0] given."
+    );
+}
+
+#[tokio::test]
 async fn handlers_can_stop_the_consumer() {
     let fake = kafka::fake();
     fake.should_receive_messages((0..5).map(|offset| ConsumerMessage::new("orders").with_offset(offset)));
