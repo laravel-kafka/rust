@@ -15,34 +15,44 @@ You just need to tell kafka which messages the consumer should receive and then 
 run all the specified messages through your middlewares and handler, and stop after the last message, so you can perform whatever
 assertions you want to.
 
-For example, let's say you want to test that a simple blog post was published after consuming a `post-published` message:
+For example, let's say you want to test that a blog post is marked as published after consuming a `post-published` message:
 
 ```rust
+use std::sync::{Arc, Mutex};
+
 use laravel::testing::prelude::*;
 use laravel_kafka::ConsumerMessage;
 
 #[laravel::test]
 async fn post_is_marked_as_published() -> laravel::Result<()> {
-    // First, you use the fake function:
+    // The posts marked as published by the handler:
+    let published = Arc::new(Mutex::new(Vec::new()));
+
+    // First, fake Kafka:
     let kafka = kafka::fake();
 
-    // Then, tell Kafka what messages the consumer should receive:
-    kafka.should_receive_messages([
-        ConsumerMessage::new("mark-post-as-published-topic").with_body(json!({ "post_id": 1 })),
-    ]);
+    // Then, tell Kafka which messages the consumer should receive:
+    kafka.should_receive_messages([ConsumerMessage::new("post-published").with_body(json!({ "post_id": 1 }))]);
 
-    // Now, build your consumer and start consuming messages. It will consume only the messages
-    // given to `should_receive_messages`:
-    let consumer = kafka::consumer(["mark-post-as-published-topic"])
-        .with_handler(|message: ConsumerMessage| async move {
-            // Mark the post as published...
+    // Now, build your consumer and start consuming. It only receives the messages given to
+    // `should_receive_messages`, and stops after the last one:
+    let handled = published.clone();
+
+    kafka::consumer(["post-published"])
+        .with_handler(move |message: ConsumerMessage| {
+            let handled = handled.clone();
+
+            async move {
+                // Mark the post as published...
+                handled.lock().unwrap().push(message.body()["post_id"].as_u64());
+            }
         })
-        .build()?;
+        .build()?
+        .consume()
+        .await?;
 
-    consumer.consume().await?;
-
-    // Now, you can test if the post was published, or anything else you want to test:
-    assert_eq!(consumer.consumed_messages_count(), 1);
+    // Finally, assert whatever you need:
+    assert_eq!(*published.lock().unwrap(), vec![Some(1)]);
 
     Ok(())
 }
@@ -54,7 +64,7 @@ Only the topic name and the body of the messages are usually relevant. `Consumer
 
 Handlers that take services with `Inject<T>` or config sections with `Section<T>` need an application, so test them in a test that takes an `Application`, see [testing consumer classes](#testing-consumer-classes). Outside an application, such a handler fails the message with an error saying it must run inside a Laravel application.
 
-The fake consumer handles the messages in order, runs the `before_consuming` and `after_consuming` callbacks, and respects `stop_after_messages` and `stop_consuming`. Once the messages run out, it stops as if its partitions were empty, runs the `on_stop_consuming` callback, and `consume` returns. The consumer [events](../advanced-usage/events.md), such as `ConsumerStarting`, `ConsumingMessage`, `MessageConsumed`, `MessageFailed` and `ConsumerStopped`, are dispatched for fake messages too. Commits and the rebalance callbacks only apply to consumers connected to Kafka.
+The fake consumer handles the messages in order, runs the `before_consuming` and `after_consuming` callbacks once for each message, and respects `stop_after_messages` and `stop_consuming`. Once the messages run out, it stops as if its partitions were empty, runs the `on_stop_consuming` callback, and `consume` returns. The consumer [events](../advanced-usage/events.md), such as `ConsumerStarting`, `ConsumingMessage`, `MessageConsumed`, `MessageFailed` and `ConsumerStopped`, are dispatched for fake messages too. Commits and the rebalance callbacks only apply to consumers connected to Kafka.
 
 ### Failed messages
 

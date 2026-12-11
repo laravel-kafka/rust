@@ -19,7 +19,7 @@ Application::configure()
             builder
                 .with_option("statistics.interval.ms", 10000)
                 .before_consuming(|consumer: &Consumer| {
-                    // Runs before each message is consumed, by every consumer
+                    // Runs before each iteration of the consume loop, in every consumer
                 })
         }));
     });

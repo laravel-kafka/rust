@@ -81,7 +81,7 @@ The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransa
 
 ### Configuration
 
-There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration section, which the `KafkaServiceProvider` reads from the application environment. Like the v3 configuration file, it defines named connections: the `default` connection reads the same environment variables as the PHP package, so your `.env` file keeps working once it uses the [variables renamed in v3](#environment-variables), and you add more connections in `with_config`, see [installation and setup](installation-and-setup.md).
+There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration section, which the `KafkaServiceProvider` reads from the application environment. Like the v3 configuration file, it defines named connections: the `default` connection reads the same environment variables as the PHP package, plus [`KAFKA_DEBUG`](#environment-variables), so your `.env` file keeps working once it uses the [variables renamed in v3](#environment-variables), and you add more connections in `with_config`, see [installation and setup](installation-and-setup.md).
 
 | `config/kafka.php` | `KafkaConfig` |
 | --- | --- |
@@ -106,6 +106,8 @@ The variables follow the names of v3, where three of them were renamed. If your 
 | `KAFKA_MECHANISMS` | `KAFKA_MECHANISM` |
 | `MESSAGE_ID_KEY` | `KAFKA_MESSAGE_ID_KEY` |
 | `KAFKA_CACHE_DRIVER` | `KAFKA_CACHE_STORE` |
+
+This package also reads `KAFKA_DEBUG`, which the PHP package never used: when it is true, the librdkafka `debug` option of the `default` connection is set to `all`, which enables every librdkafka debug log. If your `.env` files still set `KAFKA_DEBUG` from v2, remove it, unless you want those logs.
 
 **If you set `MESSAGE_ID_KEY`, rename it before deploying**: otherwise, messages are published with their id in the default `laravel-kafka::message-id` header, and the applications consuming them, PHP ones included, no longer find it. The cache store does not fall back to `CACHE_DRIVER` either: without `KAFKA_CACHE_STORE`, the default cache store of the application is used, which reads `CACHE_STORE`.
 

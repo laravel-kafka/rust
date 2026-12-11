@@ -3,7 +3,7 @@ title: Before and after callbacks
 weight: 8
 ---
 
-The consumer fetches messages from Kafka in a loop, waiting up to the consumer timeout (the `consumer.timeout_ms` setting of the [connection](connections.md)) for a message on each iteration. The `before_consuming` and `after_consuming` callbacks run before and after each iteration, whether a message was received or not. As an example, you can use them to collect metrics about each iteration.
+The consumer fetches messages from Kafka in a loop, waiting up to the consumer timeout (the `consumer.timeout_ms` setting of the [connection](connections.md)) for a message on each iteration. The `before_consuming` and `after_consuming` callbacks run before and after each iteration, whether a message was received or not. A [faked consumer](../testing/mocking-your-kafka-consumer.md) runs one iteration for each message given to the fake. The `after_consuming` callbacks don't run when the iteration stops the consumer with an error, such as a [failed message](../consuming-messages/handling-failed-messages.md) without a dead letter queue. As an example, you can use them to collect metrics about each iteration.
 
 The callbacks get executed in the order they are defined, and they receive the `laravel_kafka::Consumer` as argument:
 
