@@ -94,7 +94,7 @@ There is no `cache_driver` option. Inside an application, the signal sent by `ka
 
 `ConnectionConfig::new` starts from the same defaults as the `default` connection, without reading the environment, so its consumer group is `laravel` until you call `with_group_id`. To read the configuration, take the section as `Section<KafkaConfig>` in a handler, route, command or consumer, or call `kafka::config()`.
 
-The serializer, the deserializer, the logger and the restart signal store are bound in the container as `Arc<dyn MessageSerializer>`, `Arc<dyn MessageDeserializer>`, `Arc<dyn Logger>` and `Arc<dyn RestartSignalStore>`, and you can bind your own in `with_services`. See [setting global configuration](advanced-usage/setting-global-configuration.md).
+The serializer, the deserializer and the restart signal store are bound in the container as `Arc<dyn MessageSerializer>`, `Arc<dyn MessageDeserializer>` and `Arc<dyn RestartSignalStore>`, and you can bind your own in `with_services`. See [setting global configuration](advanced-usage/setting-global-configuration.md).
 
 ### Cargo features
 
