@@ -25,8 +25,8 @@ use laravel_kafka::restart::{RESTART_CACHE_KEY, RestartSignalStore, restart_cach
 use laravel_kafka::serializers::MessageDeserializer;
 use laravel_kafka::{
     self as kafka, CacheRestartSignalStore, Conditionable, ConnectionConfig, Consumer, ConsumerBuilder,
-    ConsumerMessage, ConsumerOptions, ConsumerRegistry, Factory, HandlerError, KafkaConfig, KafkaServiceProvider,
-    Message, Middleware, Next, StopReason, consumer,
+    ConsumerMessage, ConsumerOptions, ConsumerRegistry, DeadLetterHeaders, Factory, HandlerError, KafkaConfig,
+    KafkaServiceProvider, Message, Middleware, Next, StopReason, consumer,
 };
 
 #[consumer(topics = ["orders"], group = "orders", tries = 3, backoff = 0.seconds())]
@@ -1124,13 +1124,19 @@ async fn a_consumer_stopping_on_a_failure_dispatches_the_stop_reason() {
 }
 
 #[laravel::test(app = common::create)]
-async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers() {
+async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers(app: Application) {
+    app.travel_to(laravel::time::Timestamp::from_millisecond(1_800_000_000_123).unwrap());
     let events = laravel::event::fake();
     let kafka = kafka::fake();
-    kafka.should_receive_messages([failing_order(7).with_header("laravel-kafka::message-id", "message-7")]);
+    kafka.should_receive_messages([failing_order(7)
+        .with_partition(2)
+        .with_timestamp(1_700_000_000_000)
+        .with_header("laravel-kafka::message-id", "message-7")]);
 
     kafka::consumer(["orders"])
+        .with_group_id("billing")
         .with_handler(fail_marked_orders)
+        .retry_failed_messages(1, Duration::ZERO)
         .with_dlq()
         .build()
         .unwrap()
@@ -1139,15 +1145,33 @@ async fn faked_dead_letter_queues_dispatch_the_event_with_the_failure_headers() 
         .unwrap();
 
     events.assert_dispatched_where::<MessageSentToDlq>(|event| {
+        let headers: Vec<(&str, &str)> = event
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+
         event.topic == "orders-dlq"
             && event.message.offset() == 7
             && event.message_identifier() == "message-7"
             && event.key.as_deref() == Some(b"order-1".as_slice())
             && event.payload.as_deref() == Some(br#"{"fail":true}"#.as_slice())
-            && event.headers.get("kafka_throwable_message").map(String::as_str) == Some("The order is invalid")
-            && event.headers.get("kafka_throwable_code").map(String::as_str) == Some("422")
-            && event.headers.get("order_id").map(String::as_str) == Some("1")
             && event.error.code() == 422
+            && headers
+                == [
+                    ("laravel-kafka::message-id", "message-7"),
+                    ("order_id", "1"),
+                    (DeadLetterHeaders::ORIGINAL_TOPIC, "orders"),
+                    (DeadLetterHeaders::ORIGINAL_PARTITION, "2"),
+                    (DeadLetterHeaders::ORIGINAL_OFFSET, "7"),
+                    (DeadLetterHeaders::ORIGINAL_TIMESTAMP, "1700000000000"),
+                    (DeadLetterHeaders::CONSUMER_GROUP, "billing"),
+                    (DeadLetterHeaders::ATTEMPTS, "2"),
+                    (DeadLetterHeaders::FAILED_AT, "1800000000123"),
+                    (DeadLetterHeaders::EXCEPTION_CLASS, "HandlerError"),
+                    (DeadLetterHeaders::EXCEPTION_MESSAGE, "The order is invalid"),
+                    (DeadLetterHeaders::EXCEPTION_CODE, "422"),
+                ]
     });
 }
 

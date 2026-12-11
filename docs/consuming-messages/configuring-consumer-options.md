@@ -29,26 +29,45 @@ let consumer = kafka::consumer(["topic"]).with_dlq();
 let consumer = kafka::consumer(["topic"]).with_dlq_topic("your-dlq-topic-name");
 ```
 
-When your message is sent to the dead letter queue, it keeps its key, payload and headers, and we will add three header keys containing information about what happened to that message:
+Messages are published to the dead letter queue with their original payload, key and headers, and with headers describing where they came from and why they failed. Their names are available as constants of `laravel_kafka::DeadLetterHeaders`, and are the ones the PHP package uses, so PHP and Rust services can share a dead letter queue:
 
-- `kafka_throwable_message`: The error message.
-- `kafka_throwable_code`: The error code, set with `HandlerError::with_code`, or `0`.
-- `kafka_throwable_class_name`: The error type name. It is `HandlerError` for errors created with `HandlerError::msg`, and the full path of the original type (such as `my_app::orders::PaymentDeclined`) for any other error.
+| Header | Constant | Value |
+| --- | --- | --- |
+| `laravel-kafka::original-topic` | `ORIGINAL_TOPIC` | The topic the message was consumed from. |
+| `laravel-kafka::original-partition` | `ORIGINAL_PARTITION` | The partition the message was consumed from. |
+| `laravel-kafka::original-offset` | `ORIGINAL_OFFSET` | The offset of the message in that partition. |
+| `laravel-kafka::original-timestamp` | `ORIGINAL_TIMESTAMP` | The Kafka timestamp of the message, in milliseconds since the Unix epoch, when it has one. |
+| `laravel-kafka::consumer-group` | `CONSUMER_GROUP` | The group of the consumer, when it has one. |
+| `laravel-kafka::attempts` | `ATTEMPTS` | How many attempts were made to handle the message, counting the first one. |
+| `laravel-kafka::failed-at` | `FAILED_AT` | When the message was sent to the dead letter queue, in milliseconds since the Unix epoch. Inside an application, it is the time of its clock, which tests can move with `travel_to`. |
+| `laravel-kafka::exception-class` | `EXCEPTION_CLASS` | The type name of the error. It is `HandlerError` for errors created with `HandlerError::msg`, and the full path of the original type (such as `my_app::orders::PaymentDeclined`) for any other error. |
+| `laravel-kafka::exception-message` | `EXCEPTION_MESSAGE` | The error message, cut to its first 4 KB (without splitting a character), so a long message, such as a database error holding a whole query, can't make the dead letter too large to publish. |
+| `laravel-kafka::exception-code` | `EXCEPTION_CODE` | The error code, set with `HandlerError::with_code`, or `0`. |
+
+Header values are strings, so the numbers are sent as strings. A consumer of the dead letter queue can read them to find, or to reprocess, the original message:
+
+```rust
+use laravel_kafka::{ConsumerMessage, DeadLetterHeaders};
+
+async fn handle_dead_letter(message: ConsumerMessage) -> laravel::Result<()> {
+    let topic = message.header(DeadLetterHeaders::ORIGINAL_TOPIC);
+    let offset: Option<i64> = message
+        .header(DeadLetterHeaders::ORIGINAL_OFFSET)
+        .and_then(|offset| offset.parse().ok());
+
+    Ok(())
+}
+```
 
 Inside a Laravel application, a `MessageSentToDlq` [event](../advanced-usage/events.md) is dispatched for every message sent to the dead letter queue.
 
 #### Adding context metadata to dead letter queue
 
-Sometimes you need additional information (context) in dead letter queue messages. To enrich DLQ message header with custom metadata (e.g. IDs, correlation keys, retry info), return a `HandlerError` with context entries, added with the `with_context` method.
+Sometimes you need additional information (context) in dead letter queue messages. To add custom headers to them, such as ids or correlation keys, return a `HandlerError` with context entries, added with the `with_context` method. The headers of the dead letter are, in order:
 
-The consumer will merge into the message headers:
-
-- Original message headers (if any)
-- Error headers as defined above:
-  - `kafka_throwable_message`
-  - `kafka_throwable_code`
-  - `kafka_throwable_class_name`
-- The context of the `HandlerError`.
+- The headers of the original message.
+- The context of the error, which overwrites original headers with the same name.
+- The headers listed above, which the context can't overwrite: context entries using one of their names are ignored.
 
 Using it inside a consumer handler:
 
@@ -62,7 +81,6 @@ async fn process_order(message: ConsumerMessage) -> laravel::Result<()> {
     Err(HandlerError::msg("Order processing failed")
         .with_context("x-order-id", payload["order_id"].as_str().unwrap_or("unknown"))
         .with_context("x-user-id", payload["user_id"].as_str().unwrap_or("unknown"))
-        .with_context("x-retry-count", "3")
         .into())
 }
 
@@ -74,16 +92,7 @@ let consumer = kafka::consumer(["orders"])
 consumer.consume().await?;
 ```
 
-Resulting DLQ headers (example):
-
-```text
-kafka_throwable_message: Order processing failed
-kafka_throwable_code: 0
-kafka_throwable_class_name: HandlerError
-x-order-id: 42
-x-user-id: 7
-x-retry-count: 3
-```
+The dead letter then has the `x-order-id` and `x-user-id` headers, next to the ones listed above.
 
 To keep the type of your own error and still add context, wrap it with `HandlerError::new`:
 
@@ -111,7 +120,7 @@ async fn process_payment(message: ConsumerMessage) -> laravel::Result<()> {
 
 ```+parse
 <x-docs.tip title="Hot tip!">
-Header values are always strings, and context entries with an empty key are ignored. Any headers on the original message are preserved unless overwritten.
+Header values are always strings, and context entries with an empty key are ignored. The headers of the original message are kept unless the context overwrites them, except the ones listed above, which always describe the last failure: a dead letter that fails again, for instance, has the topic of the dead letter queue as its `laravel-kafka::original-topic`, and loses an older `laravel-kafka::consumer-group` header when its consumer has no group.
 </x-docs.tip>
 ```
 

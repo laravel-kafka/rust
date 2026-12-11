@@ -3,6 +3,7 @@
 mod builder;
 pub mod committer;
 mod config;
+mod dead_letter;
 mod handler;
 pub(crate) mod registry;
 
@@ -23,6 +24,7 @@ use tokio::sync::Notify;
 pub use builder::ConsumerBuilder;
 pub use committer::{CommitOffsets, Committer, CommitterFactory, DefaultCommitterFactory, KafkaConsumer};
 pub use config::{Backoff, ConsumerConfig};
+pub use dead_letter::DeadLetterHeaders;
 pub use handler::{Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueOptions};
 pub use registry::{ConfigureConsumer, ConsumerOptions, ConsumerRegistry, RegisteredConsumer};
 
@@ -36,7 +38,7 @@ use crate::events::{
     RetryingMessage, StatisticsReported,
 };
 use crate::factory::Services;
-use crate::message::{ConsumerMessage, Headers, Offset, TopicPartition, owned_headers};
+use crate::message::{ConsumerMessage, Offset, TopicPartition, owned_headers};
 use crate::producer::{HandlingAttempt, Undelivered};
 use crate::serializers::MessageDeserializer;
 use crate::support::{
@@ -988,8 +990,10 @@ impl Consumer {
     }
 
     /// Send a failed message to the dead letter queue, with its original payload, key and
-    /// headers. It waits for the delivery, so the offset of the message is only stored once the
-    /// dead letter queue has it. Faked consumers don't publish, they only dispatch the event.
+    /// headers, and the [`DeadLetterHeaders`] describing the failure. It waits for the delivery,
+    /// so the offset of the message is only stored once the dead letter queue has it. Faked
+    /// consumers don't publish, they only dispatch the event, with the headers a dead letter
+    /// would have.
     async fn send_to_dead_letter_queue(
         &self,
         message: ConsumerMessage,
@@ -997,7 +1001,8 @@ impl Consumer {
         state: Option<&RunState>,
     ) -> Result<()> {
         let topic = self.inner.config.dlq().unwrap_or_default().to_owned();
-        let headers = dlq_headers(&message, &error);
+        let headers =
+            DeadLetterHeaders::build(&message, &error, self.group_id(), crate::support::current_time_millis());
         let key = message
             .raw_key()
             .map(<[u8]>::to_vec)
@@ -1091,19 +1096,6 @@ fn key_bytes(key: &serde_json::Value) -> Vec<u8> {
         serde_json::Value::String(key) => key.clone().into_bytes(),
         key => key.to_string().into_bytes(),
     }
-}
-
-fn dlq_headers(message: &ConsumerMessage, error: &HandlerError) -> Headers {
-    let mut headers = message.headers().clone();
-    headers.insert("kafka_throwable_message".into(), error.message());
-    headers.insert("kafka_throwable_code".into(), error.code().to_string());
-    headers.insert("kafka_throwable_class_name".into(), error.type_name().to_owned());
-
-    for (key, value) in error.context() {
-        headers.insert(key.clone(), value.clone());
-    }
-
-    headers
 }
 
 /// Calls the partition callbacks of a consumer and dispatches its events when librdkafka

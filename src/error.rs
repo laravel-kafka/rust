@@ -276,7 +276,8 @@ impl StdError for MessageNotDelivered {}
 /// Any error type can be turned into a `HandlerError` with the `?` operator, so handlers
 /// can return the errors of the libraries they use. A `HandlerError` keeps the name of
 /// the original error type, an error code and a context, which are added to the headers
-/// of messages sent to the dead letter queue, like the throwable headers of the PHP package.
+/// of messages sent to the dead letter queue, like the exception headers of the PHP package.
+/// See [`DeadLetterHeaders`](crate::DeadLetterHeaders).
 ///
 /// ```
 /// use laravel_kafka::HandlerError;
@@ -379,13 +380,18 @@ impl HandlerError {
         }))
     }
 
-    /// Set the error code, sent as the `kafka_throwable_code` header to the dead letter queue.
+    /// Set the error code, sent as the
+    /// [`laravel-kafka::exception-code`](crate::DeadLetterHeaders::EXCEPTION_CODE) header to the
+    /// dead letter queue.
     pub fn with_code(mut self, code: i64) -> Self {
         Arc::make_mut(&mut self.0).code = code;
         self
     }
 
-    /// Add a context entry, sent as a header to the dead letter queue.
+    /// Add a context entry, sent as a header to the dead letter queue. It overwrites a header of
+    /// the consumed message with the same name, but not the
+    /// [`DeadLetterHeaders`](crate::DeadLetterHeaders): an entry using one of their names is not
+    /// sent. An entry with an empty key is ignored.
     pub fn with_context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let key = key.into();
 
@@ -401,7 +407,7 @@ impl HandlerError {
         self.0.code
     }
 
-    /// The context of the error.
+    /// The context of the error, sent as headers to the dead letter queue.
     pub fn context(&self) -> &IndexMap<String, String> {
         &self.0.context
     }

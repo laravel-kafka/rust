@@ -183,8 +183,9 @@ pub struct MessageSentToDlq {
     pub topic: String,
     pub payload: Option<Vec<u8>>,
     pub key: Option<Vec<u8>>,
-    /// The headers published to the dead letter queue, with the `kafka_throwable_*` headers
-    /// describing the error.
+    /// The headers published to the dead letter queue, with the
+    /// [`DeadLetterHeaders`](crate::DeadLetterHeaders) describing where the message came from and
+    /// why it failed. The headers of the consumed message are available through `message`.
     pub headers: Headers,
     pub consumer: Consumer,
     pub(crate) message_identifier: String,

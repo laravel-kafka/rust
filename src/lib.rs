@@ -91,8 +91,8 @@ pub use config::{
 pub use connection::{Connection, PartitionLag};
 pub use consumer::{
     Backoff, CommitOffsets, Committer, CommitterFactory, Consumer, ConsumerBuilder, ConsumerConfig, ConsumerOptions,
-    ConsumerRegistry, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next, QueueOptions,
-    RegisteredConsumer, StopReason,
+    ConsumerRegistry, DeadLetterHeaders, Handler, HandlerArgument, HandlerFn, HandlerOutput, Middleware, Next,
+    QueueOptions, RegisteredConsumer, StopReason,
 };
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};

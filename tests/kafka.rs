@@ -13,8 +13,8 @@ use laravel_kafka::rdkafka::mocking::MockCluster;
 use laravel_kafka::rdkafka::producer::DefaultProducerContext;
 use laravel_kafka::restart::{MemoryRestartSignalStore, RestartSignalStore};
 use laravel_kafka::{
-    CommitOffsets, ConnectionConfig, Consumer, ConsumerBuilder, ConsumerMessage, Error, Factory, HandlerError,
-    KafkaConfig, Message, Offset, StopReason, TopicPartition,
+    CommitOffsets, ConnectionConfig, Consumer, ConsumerBuilder, ConsumerMessage, DeadLetterHeaders, Error, Factory,
+    HandlerError, KafkaConfig, Message, Offset, StopReason, TopicPartition,
 };
 use serde_json::json;
 
@@ -456,9 +456,15 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
 
     let app = application();
     let events = app.scope(async || laravel::event::fake()).await;
+    let group = format!("group-{}", uuid());
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
 
     let consumer = cluster
         .consumer([topic.as_str()])
+        .with_group_id(group.clone())
         .with_dlq()
         .with_option("enable.partition.eof", true)
         .stop_when_empty()
@@ -467,6 +473,7 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
             Err(HandlerError::msg("The order is invalid")
                 .with_code(422)
                 .with_context("order_id", "1")
+                .with_context(DeadLetterHeaders::ORIGINAL_OFFSET, "spoofed")
                 .into())
         })
         .build()
@@ -482,7 +489,7 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
                 && event.message.topic_name() == topic
                 && event.message.offset() == 0
                 && event.key.as_deref() == Some(b"key-0".as_slice())
-                && event.headers.get("kafka_throwable_code").map(String::as_str) == Some("422")
+                && event.headers.get(DeadLetterHeaders::EXCEPTION_CODE).map(String::as_str) == Some("422")
                 && event.headers.get("order_id").map(String::as_str) == Some("1")
                 && event.error.code() == 422
         });
@@ -514,10 +521,29 @@ async fn failed_messages_are_sent_to_the_dead_letter_queue() {
     let message = &received[0];
     assert_eq!(message.key_str(), Some("key-0"));
     assert_eq!(message.body(), &json!({"id": 0}));
-    assert_eq!(message.header("kafka_throwable_message"), Some("The order is invalid"));
-    assert_eq!(message.header("kafka_throwable_code"), Some("422"));
-    assert_eq!(message.header("kafka_throwable_class_name"), Some("HandlerError"));
+    assert_eq!(message.header(DeadLetterHeaders::ORIGINAL_TOPIC), Some(topic.as_str()));
+    assert_eq!(message.header(DeadLetterHeaders::ORIGINAL_PARTITION), Some("0"));
+    assert_eq!(message.header(DeadLetterHeaders::ORIGINAL_OFFSET), Some("0"));
+    assert!(
+        message
+            .header(DeadLetterHeaders::ORIGINAL_TIMESTAMP)
+            .is_some_and(|timestamp| timestamp.parse::<i64>().is_ok_and(|timestamp| timestamp > 0))
+    );
+    assert_eq!(message.header(DeadLetterHeaders::CONSUMER_GROUP), Some(group.as_str()));
+    assert_eq!(message.header(DeadLetterHeaders::ATTEMPTS), Some("1"));
+    assert!(
+        message
+            .header(DeadLetterHeaders::FAILED_AT)
+            .is_some_and(|failed_at| failed_at.parse::<i64>().is_ok_and(|failed_at| failed_at >= started_at))
+    );
+    assert_eq!(message.header(DeadLetterHeaders::EXCEPTION_CLASS), Some("HandlerError"));
+    assert_eq!(
+        message.header(DeadLetterHeaders::EXCEPTION_MESSAGE),
+        Some("The order is invalid")
+    );
+    assert_eq!(message.header(DeadLetterHeaders::EXCEPTION_CODE), Some("422"));
     assert_eq!(message.header("order_id"), Some("1"));
+    assert_eq!(message.header("kafka_throwable_message"), None);
 }
 
 #[tokio::test]
