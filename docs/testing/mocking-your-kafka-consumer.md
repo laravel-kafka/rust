@@ -15,34 +15,44 @@ You just need to tell kafka which messages the consumer should receive and then 
 run all the specified messages through your middlewares and handler, and stop after the last message, so you can perform whatever
 assertions you want to.
 
-For example, let's say you want to test that a simple blog post was published after consuming a `post-published` message:
+For example, let's say you want to test that a blog post is marked as published after consuming a `post-published` message:
 
 ```rust
+use std::sync::{Arc, Mutex};
+
 use laravel::testing::prelude::*;
 use laravel_kafka::ConsumerMessage;
 
 #[laravel::test]
 async fn post_is_marked_as_published() -> laravel::Result<()> {
-    // First, you use the fake function:
+    // The posts marked as published by the handler:
+    let published = Arc::new(Mutex::new(Vec::new()));
+
+    // First, fake Kafka:
     let kafka = kafka::fake();
 
-    // Then, tell Kafka what messages the consumer should receive:
-    kafka.should_receive_messages([
-        ConsumerMessage::new("mark-post-as-published-topic").with_body(json!({ "post_id": 1 })),
-    ]);
+    // Then, tell Kafka which messages the consumer should receive:
+    kafka.should_receive_messages([ConsumerMessage::new("post-published").with_body(json!({ "post_id": 1 }))]);
 
-    // Now, build your consumer and start consuming messages. It will consume only the messages
-    // given to `should_receive_messages`:
-    let consumer = kafka::consumer(["mark-post-as-published-topic"])
-        .with_handler(|message: ConsumerMessage| async move {
-            // Mark the post as published...
+    // Now, build your consumer and start consuming. It only receives the messages given to
+    // `should_receive_messages`, and stops after the last one:
+    let handled = published.clone();
+
+    kafka::consumer(["post-published"])
+        .with_handler(move |message: ConsumerMessage| {
+            let handled = handled.clone();
+
+            async move {
+                // Mark the post as published...
+                handled.lock().unwrap().push(message.body()["post_id"].as_u64());
+            }
         })
-        .build()?;
+        .build()?
+        .consume()
+        .await?;
 
-    consumer.consume().await?;
-
-    // Now, you can test if the post was published, or anything else you want to test:
-    assert_eq!(consumer.consumed_messages_count(), 1);
+    // Finally, assert whatever you need:
+    assert_eq!(*published.lock().unwrap(), vec![Some(1)]);
 
     Ok(())
 }
@@ -54,21 +64,25 @@ Only the topic name and the body of the messages are usually relevant. `Consumer
 
 Handlers that take services with `Inject<T>` or config sections with `Section<T>` need an application, so test them in a test that takes an `Application`, see [testing consumer classes](#testing-consumer-classes). Outside an application, such a handler fails the message with an error saying it must run inside a Laravel application.
 
-The fake consumer handles the messages in order, runs the `before_consuming` and `after_consuming` callbacks, and respects `stop_after_messages` and `stop_consuming`. Once the messages run out, it stops as if its partitions were empty, runs the `on_stop_consuming` callback, and `consume` returns. The consumer [events](../advanced-usage/events.md), such as `ConsumerStarting`, `ConsumingMessage`, `MessageConsumed`, `MessageFailed` and `ConsumerStopped`, are dispatched for fake messages too. Commits and the rebalance callbacks only apply to consumers connected to Kafka.
+The fake consumer handles the messages in order, runs the `before_consuming` and `after_consuming` callbacks once for each message, and respects `stop_after_messages` and `stop_consuming`. Once the messages run out, it stops as if its partitions were empty, runs the `on_stop_consuming` callback, and `consume` returns. The consumer [events](../advanced-usage/events.md), such as `ConsumerStarting`, `ConsumingMessage`, `MessageConsumed`, `MessageFailed` and `ConsumerStopped`, are dispatched for fake messages too. Commits and the rebalance callbacks only apply to consumers connected to Kafka.
 
 ### Failed messages
 
-Faked consumers handle failed messages like real ones: they are [retried](../consuming-messages/handling-failed-messages.md), with the attempt number available through `attempts()`, the `failed` hook and the `on_message_failed` callback are notified, and the message is then sent to the dead letter queue, skipped, or stops the consumer, in which case `consume` returns an `Error::StoppedOnFailure` error, with the handler error as its `source`. Instead of publishing messages to the dead letter queue, faked consumers only dispatch the `MessageSentToDlq` event, with the headers the dead letter would have, including the [headers describing the failure](../consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue), so you can assert that a message was sent to it:
+Faked consumers handle failed messages like real ones: they are [retried](../consuming-messages/handling-failed-messages.md), with the attempt number available through `attempts()`, the `failed` hook and the `on_message_failed` callback are notified, and the message is then sent to the dead letter queue, skipped, or stops the consumer, in which case `consume` returns an `Error::StoppedOnFailure` error, with the handler error as its `source`. Messages sent to the dead letter queue are recorded like any published message, with the body and key given to `should_receive_messages`, not serialized, the headers of the consumed message, including its id, and the [headers describing the failure](../consuming-messages/configuring-consumer-options.md#configuring-a-dead-letter-queue). You can assert them like the messages your code publishes:
 
 ```rust
-use laravel_kafka::events::MessageSentToDlq;
+use laravel_kafka::DeadLetterHeaders;
 
-let events = laravel::event::fake();
+let kafka = kafka::fake();
 
 kafka::consumer_for("store_order")?.build()?.consume().await?;
 
-events.assert_dispatched::<MessageSentToDlq>();
+kafka.assert_published_on_where("orders-dlq", |message| {
+    message.header(DeadLetterHeaders::EXCEPTION_MESSAGE) == Some("The order does not exist")
+});
 ```
+
+Like the real dead letter queue producer, this never runs in a transaction, so consumers on a connection with a `transactional.id` keep sending failed messages to the dead letter queue, and the `PublishingMessage` and `MessagePublished` events are not dispatched for dead letters. The `MessageSentToDlq` event is dispatched as well. Since dead letters are recorded as published, `assert_nothing_published` and `assert_published_times` count them, so a test of a consumer with a dead letter queue may use `assert_nothing_published_on` and `assert_published_on_times` with the topic it cares about instead.
 
 ### Testing consumer classes
 

@@ -406,7 +406,10 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Run a callback before consuming each message.
+    /// Run a callback before each iteration of the consume loop, whether it receives a message
+    /// or not. A consumer connected to Kafka runs an iteration each time it waits for a message,
+    /// up to the consumer timeout, and a faked consumer runs one for each message given to the
+    /// fake.
     pub fn before_consuming<F>(mut self, callback: F) -> Self
     where
         F: Fn(&Consumer) + Send + Sync + 'static,
@@ -415,7 +418,10 @@ impl ConsumerBuilder {
         self
     }
 
-    /// Run a callback after consuming each message.
+    /// Run a callback after each iteration of the consume loop, whether it received a message
+    /// or not, see [`before_consuming`](Self::before_consuming). It doesn't run when the
+    /// iteration stops the consumer with an error, such as a failed message without a dead
+    /// letter queue.
     pub fn after_consuming<F>(mut self, callback: F) -> Self
     where
         F: Fn(&Consumer) + Send + Sync + 'static,
@@ -632,10 +638,10 @@ impl ConsumerBuilder {
         self.config.dlq = self.resolve_dlq()?;
 
         let backend = match &self.fake {
-            Some(fake) => Backend::Fake(with_message_ids(
-                fake.messages_to_consume(),
-                &self.services.config.message_id_key,
-            )),
+            Some(fake) => Backend::Fake {
+                messages: with_message_ids(fake.messages_to_consume(), &self.services.config.message_id_key),
+                fake: fake.clone(),
+            },
             None => Backend::Kafka,
         };
 

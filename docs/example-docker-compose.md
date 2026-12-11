@@ -3,15 +3,14 @@ title: Example docker-compose file
 weight: 7
 ---
 
-If you want to quickly try this package locally, you'll need a kafka cluster running on your machine.
-The quickest way to achieve that is by using [docker](https://docs.docker.com/). Here's the `docker-compose.yml` file of the repository, which runs a single Kafka broker in KRaft mode (without ZooKeeper) and a schema registry:
+To try this package locally, you need a Kafka broker running on your machine. The quickest way is [Docker](https://docs.docker.com/). This is the `docker-compose.yml` file of the repository, which runs a single Kafka broker in KRaft mode, so it does not need ZooKeeper, and a schema registry for the [Avro serializers](producing-messages/custom-serializers.md#using-the-avro-serializer):
 
 ```yml
 services:
   kafka:
-    image: apache/kafka:3.9.0
+    image: apache/kafka:4.4.0
     ports:
-      - "${KAFKA_PORT:-9092}:9092"
+      - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -32,13 +31,25 @@ services:
     depends_on:
       - kafka
     ports:
-      - "${SCHEMA_REGISTRY_PORT:-8081}:8081"
+      - "127.0.0.1:${SCHEMA_REGISTRY_PORT:-8081}:8081"
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
 ```
 
-Start it with `docker compose up -d`. The broker listens on `localhost:9092`, the default value of `KAFKA_BROKERS`, or on the port set in `KAFKA_PORT`, and creates topics the first time they are used. Containers on the same network reach it at `kafka:29092`. The schema registry, used by the [Avro serializers](producing-messages/custom-serializers.md#using-the-avro-serializer), listens on `http://localhost:8081`.
+Start it with `docker compose up -d`. Topics are created the first time a message is published to them. The file has no volume, so topics and messages are lost when the containers are removed with `docker compose down`. You can leave the `schema-registry` service out if you don't use Avro.
 
-For a full Confluent Platform stack, with Control Center, ksqlDB and Kafka Connect, use the `docker-compose.yml` file of the [PHP package documentation](https://github.com/mateusjunges/laravel-kafka/blob/master/docs/example-docker-compose.md) instead.
+The broker listens on two addresses:
+
+- `localhost:9092`, the default value of `KAFKA_BROKERS`, for your application running directly on your machine. Set `KAFKA_PORT` to use another port. An application running in a container can't reach it there.
+- `kafka:29092`, for your application running in a container of the same Compose project. Set `KAFKA_BROKERS=kafka:29092` there.
+
+The schema registry listens on `http://localhost:8081`, or on the port set in `SCHEMA_REGISTRY_PORT`, and on `http://schema-registry:8081` from the other containers. Both ports are only reachable from your machine.
+
+To manage topics, use the Kafka scripts shipped in the image:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --topic orders --partitions 3
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:29092 --topic orders --from-beginning
+```

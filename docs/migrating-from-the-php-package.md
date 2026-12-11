@@ -81,7 +81,7 @@ The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransa
 
 ### Configuration
 
-There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration section, which the `KafkaServiceProvider` reads from the application environment. Like the v3 configuration file, it defines named connections: the `default` connection reads the same environment variables as the PHP package, so your `.env` file keeps working once it uses the [variables renamed in v3](#environment-variables), and you add more connections in `with_config`, see [installation and setup](installation-and-setup.md).
+There is no `config/kafka.php` file to publish. `KafkaConfig` is a configuration section, which the `KafkaServiceProvider` reads from the application environment. Like the v3 configuration file, it defines named connections: the `default` connection reads the same environment variables as the PHP package, plus [`KAFKA_DEBUG`](#environment-variables), so your `.env` file keeps working once it uses the [variables renamed in v3](#environment-variables), and you add more connections in `with_config`, see [installation and setup](installation-and-setup.md).
 
 | `config/kafka.php` | `KafkaConfig` |
 | --- | --- |
@@ -106,6 +106,8 @@ The variables follow the names of v3, where three of them were renamed. If your 
 | `KAFKA_MECHANISMS` | `KAFKA_MECHANISM` |
 | `MESSAGE_ID_KEY` | `KAFKA_MESSAGE_ID_KEY` |
 | `KAFKA_CACHE_DRIVER` | `KAFKA_CACHE_STORE` |
+
+This package also reads `KAFKA_DEBUG`, which the PHP package never used: when it is true, the librdkafka `debug` option of the `default` connection is set to `all`, which enables every librdkafka debug log. If your `.env` files still set `KAFKA_DEBUG` from v2, remove it, unless you want those logs.
 
 **If you set `MESSAGE_ID_KEY`, rename it before deploying**: otherwise, messages are published with their id in the default `laravel-kafka::message-id` header, and the applications consuming them, PHP ones included, no longer find it. The cache store does not fall back to `CACHE_DRIVER` either: without `KAFKA_CACHE_STORE`, the default cache store of the application is used, which reads `CACHE_STORE`.
 
@@ -279,7 +281,7 @@ The PHP assertions take an optional expected message, an optional callback, or b
 | `assertNothingPublishedOn('orders')` | `assert_nothing_published_on("orders")` |
 | `assertNothingPublished()` | `assert_nothing_published()` |
 
-Like in v3, messages are compared without their id, and faked consumers go through the whole failure pipeline: retries, the `failed` hook and the `on_message_failed` callback, then the dead letter queue (which only dispatches the `MessageSentToDlq` event), skipping, or stopping with `Error::StoppedOnFailure`. Like real consumers, they give a message without an id a new one, so `message_identifier` never returns `Error::MessageIdNotSet` in handlers. `ConsumerMessage` already has `with_headers` and `with_header`, which return the changed message, so there is no `withHeaders()` contract method to add.
+Like in v3, messages are compared without their id, and faked consumers go through the whole failure pipeline: retries, the `failed` hook and the `on_message_failed` callback, then the dead letter queue, skipping, or stopping with `Error::StoppedOnFailure`. Messages sent to the dead letter queue are recorded as published, so `assert_published_on` sees them, and `assert_nothing_published` fails when a message is sent to the dead letter queue. Like the real dead letter queue producer, this is never transactional and dispatches no publishing events. Like real consumers, they give a message without an id a new one, so `message_identifier` never returns `Error::MessageIdNotSet` in handlers. `ConsumerMessage` already has `with_headers` and `with_header`, which return the changed message, so there is no `withHeaders()` contract method to add.
 
 Inside an application, the fake belongs to that application only, so tests run in parallel. Requests and commands of the application share it, so `app.command("kafka:consume store_order")` consumes the messages given to `should_receive_messages`. The fake dispatches the events of the package, so `laravel::event::fake()` works together with it. Outside an application, the fake belongs to the current thread. See [Kafka fake](testing/fake.md) and [mocking your kafka consumer](testing/mocking-your-kafka-consumer.md).
 

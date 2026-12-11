@@ -294,7 +294,9 @@ impl ConnectionConfig {
         }
     }
 
-    /// The `default` connection, read from the same environment variables as the PHP package.
+    /// The `default` connection, read from the same environment variables as the PHP package,
+    /// and from `KAFKA_DEBUG`, which only this package reads: when true, it sets the librdkafka
+    /// `debug` option to `all`.
     pub fn from_env(env: &Env) -> Self {
         let mut connection = Self::new(string(env, "KAFKA_BROKERS").unwrap_or_else(|| "localhost:9092".into()));
 

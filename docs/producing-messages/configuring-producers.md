@@ -36,7 +36,7 @@ Application::configure().with_config(|config, _env| {
 
 The producer starts from the brokers and the security settings of the connection, then applies the `options` of the connection and its `producer.options` on top. Options that only apply to consumers, such as `auto.offset.reset` or `enable.auto.commit`, are removed, so librdkafka does not reject the configuration.
 
-To enable debug mode while developing your application, set the `KAFKA_DEBUG` environment variable, which sets the `debug` option of the `default` connection to `all`, or set the option yourself with `with_option("debug", "all")`:
+To enable the librdkafka debug logs while developing your application, set the `KAFKA_DEBUG` environment variable, which sets the `debug` option of the `default` connection to `all`, for its producer and its consumers. The PHP package doesn't read this variable. You can also set the option yourself, with `with_option("debug", "all")` for the whole connection, or `with_producer_option("debug", "all")` for the producer only:
 
 ```ini
 KAFKA_DEBUG=true

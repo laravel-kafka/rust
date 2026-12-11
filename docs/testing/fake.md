@@ -38,6 +38,8 @@ The following assertions are available:
 - [`assert_nothing_published_on`](assert-not-published.md): no message was published on a topic.
 - [`assert_nothing_published`](assert-nothing-published.md): no message was published.
 
+Messages that faked consumers send to their [dead letter queue](mocking-your-kafka-consumer.md#failed-messages) are recorded too, so `kafka.assert_published_on("orders-dlq")` passes when a consumer of the `orders` topic sends a failed message there.
+
 Most of them have a `_message` variant, which takes the expected message, and a `_where` variant, which takes a callback receiving each published message and returning whether it matches. When comparing messages, their body, key and headers are compared, and their [ids](../producing-messages/configuring-message-payload.md#message-ids) are ignored, since every message gets its own.
 
 To test consumers, including [consumer classes](../consuming-messages/class-structure.md), see [mocking your kafka consumer](mocking-your-kafka-consumer.md).
@@ -91,7 +93,7 @@ async fn the_command_publishes_the_order(app: Application) {
 }
 ```
 
-The fake still dispatches the publishing and consuming [events](../advanced-usage/events.md) of the package, so `laravel::event::fake()` works together with it:
+The fake still dispatches the publishing and consuming [events](../advanced-usage/events.md) of the package, except the publishing events of dead letters, which the real dead letter queue producer doesn't dispatch either, so `laravel::event::fake()` works together with it:
 
 ```rust
 use laravel_kafka::events::MessagePublished;
