@@ -264,8 +264,30 @@ impl ConsumerBuilder {
     }
 
     /// Send failed messages to the given dead letter queue.
+    ///
+    /// The topic can't be blank: [`ConsumerBuilder::build`] returns [`Error::InvalidArgument`]
+    /// for an empty topic, or one made of whitespace. Call [`with_dlq`](Self::with_dlq) to
+    /// name the dead letter queue after the first subscribed topic instead.
     pub fn with_dlq_topic(mut self, topic: impl Into<String>) -> Self {
-        self.dlq = Some(Dlq::Topic(topic.into()));
+        let topic = topic.into();
+
+        if topic.trim().is_empty() {
+            self.error.get_or_insert(Error::InvalidArgument(
+                "The dead letter queue topic can not be blank. Call with_dlq() to name it after the first consumed \
+                 topic."
+                    .into(),
+            ));
+            return self;
+        }
+
+        self.dlq = Some(Dlq::Topic(topic));
+        self
+    }
+
+    /// Make [`ConsumerBuilder::build`] fail with [`Error::InvalidArgument`], unless an earlier
+    /// argument already makes it fail.
+    pub(crate) fn invalid_argument(mut self, message: String) -> Self {
+        self.error.get_or_insert(Error::InvalidArgument(message));
         self
     }
 

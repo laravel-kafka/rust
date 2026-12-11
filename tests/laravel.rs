@@ -29,7 +29,7 @@ use laravel_kafka::{
     Message, Middleware, Next, StopReason, consumer,
 };
 
-#[consumer(topics = ["orders"], group = "orders", retries = 2, backoff = 0.seconds())]
+#[consumer(topics = ["orders"], group = "orders", tries = 3, backoff = 0.seconds())]
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(&message);
     Ok(())
@@ -683,7 +683,7 @@ async fn consumers_stop_when_the_restart_signal_changes() {
 
 static RECEIPTS: AtomicUsize = AtomicUsize::new(0);
 
-#[consumer(topics = ["receipts"], queued, queue = "kafka", retries = 2, backoff = 5.seconds())]
+#[consumer(topics = ["receipts"], queued, queue = "kafka", tries = 3, backoff = 5.seconds())]
 pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
     if message.body()["fail"] == true {
         return Err(HandlerError::msg("The receipt could not be sent").into());
@@ -739,7 +739,7 @@ async fn queued_messages_are_retried_then_fail(app: Application) {
 }
 
 /// Copies each receipt to the topic its body names.
-#[consumer(topics = ["receipt-copies"], queued, retries = 1, backoff = 0.seconds())]
+#[consumer(topics = ["receipt-copies"], queued, tries = 2, backoff = 0.seconds())]
 pub async fn copy_receipt(message: ConsumerMessage) -> laravel::Result<()> {
     let topic = message.body()["to"].as_str().unwrap().to_owned();
 
@@ -1158,7 +1158,8 @@ pub struct TrackOrders;
     connection = "analytics",
     group = "tracking",
     dlq = "orders-tracking-dlq",
-    skip_failed_messages
+    tries = 3,
+    backoff = 1.seconds()
 )]
 impl TrackOrders {
     async fn handle(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
@@ -1167,6 +1168,10 @@ impl TrackOrders {
     }
 
     async fn failed(_message: &ConsumerMessage, _error: &HandlerError) {}
+
+    fn should_skip_failed_message(_error: &HandlerError) -> bool {
+        true
+    }
 
     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
         builder
@@ -1191,6 +1196,15 @@ async fn consumer_for_builds_a_registered_consumer_with_its_options(app: Applica
     assert_eq!(consumer.group_id(), Some("tracking"));
     assert_eq!(consumer.topics(), ["orders"]);
     assert_eq!(consumer.config().dlq(), Some("orders-tracking-dlq"));
+    assert_eq!(
+        consumer.config().failed_message_retries(),
+        2,
+        "tries counts the first attempt"
+    );
+    assert_eq!(
+        consumer.config().failed_message_retry_backoff().durations(),
+        [Duration::from_secs(1)]
+    );
     assert!(!consumer.config().is_auto_commit(), "configure enabled manual commits");
 
     consumer.consume().await.unwrap();
@@ -1293,7 +1307,7 @@ async fn the_restart_command_restarts_the_named_consumers(app: Application) {
 
 static RECEIPT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
-#[consumer(topics = ["invoices"], queued, retries = 3, backoff = [1.seconds(), 5.seconds()])]
+#[consumer(topics = ["invoices"], queued, tries = 4, backoff = [1.seconds(), 5.seconds()])]
 pub async fn send_invoice(_message: ConsumerMessage) -> laravel::Result<()> {
     RECEIPT_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     Err(HandlerError::msg("The invoice could not be sent").into())
@@ -1362,7 +1376,7 @@ impl CheckOutOrders {
 /// Retries a failed order once, then skips it.
 pub struct SkipInvalidOrders;
 
-#[consumer(name = "skip_invalid_orders", topics = ["orders"], group = "orders", retries = 1, backoff = 0.seconds())]
+#[consumer(name = "skip_invalid_orders", topics = ["orders"], group = "orders", tries = 2, backoff = 0.seconds())]
 impl SkipInvalidOrders {
     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
         check_out(message).await
@@ -1385,6 +1399,140 @@ impl QueueInvalidOrders {
     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
         builder.with_dlq_topic("orders-dlq")
     }
+}
+
+/// The errors `should_skip_failed_message` received, with the attempts the handler made by then.
+static SKIP_DECISIONS: Mutex<Vec<(String, Vec<u32>)>> = Mutex::new(Vec::new());
+static SKIP_ATTEMPTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Tries each order three times, then skips the invalid ones and stops on the others.
+pub struct SkipOnlyInvalidOrders;
+
+#[consumer(name = "skip_only_invalid_orders", topics = ["orders"], group = "orders", tries = 3)]
+impl SkipOnlyInvalidOrders {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        SKIP_ATTEMPTS.lock().unwrap().push(message.attempts());
+        check_out(message).await
+    }
+
+    fn should_skip_failed_message(error: &HandlerError) -> bool {
+        let attempts = SKIP_ATTEMPTS.lock().unwrap().clone();
+        SKIP_DECISIONS.lock().unwrap().push((error.message(), attempts));
+
+        error.is::<InvalidOrder>()
+    }
+}
+
+static DLQ_SKIP_ASKED: AtomicUsize = AtomicUsize::new(0);
+
+/// Sends failed orders to the dead letter queue, so it is never asked whether to skip them.
+pub struct QueueFailedOrders;
+
+#[consumer(name = "queue_failed_orders", topics = ["orders"], group = "orders", dlq = "orders-failed")]
+impl QueueFailedOrders {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        check_out(message).await
+    }
+
+    fn should_skip_failed_message(_error: &HandlerError) -> bool {
+        DLQ_SKIP_ASKED.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+}
+
+/// Names its dead letter queue after its first topic, and retries like `configure` says.
+pub struct ConfigureFailedOrders;
+
+#[consumer(name = "configure_failed_orders", topics = ["orders"], tries = 4, backoff = 2.seconds())]
+impl ConfigureFailedOrders {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        check_out(message).await
+    }
+
+    fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
+        builder.with_dlq().retry_failed_messages(1, Duration::from_millis(250))
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consumer_struct_decides_which_failed_messages_are_skipped_once_after_the_last_try(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(0), order_at(1)]);
+
+    let consumer = kafka::consumer_for("skip_only_invalid_orders")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(consumer.config().failed_message_retries(), 2);
+
+    app.command("kafka:consume skip_only_invalid_orders")
+        .await
+        .assert_successful();
+
+    assert_eq!(
+        *SKIP_ATTEMPTS.lock().unwrap(),
+        [1, 2, 3, 1],
+        "the last try is the third attempt"
+    );
+    assert_eq!(
+        *SKIP_DECISIONS.lock().unwrap(),
+        [("The order is invalid".to_owned(), vec![1, 2, 3])],
+        "it is asked once, after the third try, with the last error"
+    );
+
+    // An order failing with another error is not skipped, so it stops the consumer.
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([
+        failing_order(2).with_body(json!({ "fail": true, "explain": true })),
+        order_at(3),
+    ]);
+
+    app.command("kafka:consume skip_only_invalid_orders")
+        .await
+        .assert_exit_code(1);
+
+    assert_eq!(
+        *SKIP_ATTEMPTS.lock().unwrap(),
+        [1, 2, 3, 1, 1, 2, 3],
+        "the next order isn't handled"
+    );
+    assert_eq!(SKIP_DECISIONS.lock().unwrap().len(), 2);
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consumer_struct_is_not_asked_whether_to_skip_messages_sent_to_the_dead_letter_queue(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(0)]);
+
+    app.command("kafka:consume queue_failed_orders --max-messages=1")
+        .await
+        .assert_successful();
+
+    assert_eq!(DLQ_SKIP_ASKED.load(Ordering::SeqCst), 0);
+}
+
+#[laravel::test(app = common::create)]
+async fn consumers_try_each_message_once_and_have_no_dead_letter_queue_by_default() {
+    let consumer = kafka::consumer_for("check_out_orders").unwrap().build().unwrap();
+
+    assert_eq!(consumer.config().failed_message_retries(), 0);
+    assert_eq!(consumer.config().dlq(), None);
+}
+
+#[laravel::test(app = common::create)]
+async fn the_configure_function_replaces_the_options_of_the_consumer_struct() {
+    let consumer = kafka::consumer_for("configure_failed_orders").unwrap().build().unwrap();
+
+    assert_eq!(
+        consumer.config().dlq(),
+        Some("orders-dlq"),
+        "with_dlq() names it after the first topic"
+    );
+    assert_eq!(consumer.config().failed_message_retries(), 1);
+    assert_eq!(
+        consumer.config().failed_message_retry_backoff().durations(),
+        [Duration::from_millis(250)]
+    );
 }
 
 /// The output of a command, with the run time of each message replaced by `<time>`.

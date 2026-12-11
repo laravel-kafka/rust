@@ -109,10 +109,12 @@ A PHP consumer class extends `KafkaConsumer`, and its methods configure the cons
 | `topics()` | `topics = ["orders"]` |
 | `connection()` | `connection = "analytics"` |
 | `group()` | `group = "orders"` |
-| `retries()` | `retries = 3` |
+| `tries()` | `tries = 3`, which counts the first attempt too, defaults to `1` and must be at least `1` |
 | `backoff()` | `backoff = 1.seconds()`, or `backoff = [1.seconds(), 5.seconds()]` |
-| `dlq()` | `dlq`, or `dlq = "orders-dlq"` |
-| `skipFailedMessages()` | `skip_failed_messages` |
+| `dlq()` | `dlq = "orders-dlq"` |
+| `shouldSkipFailedMessage(Throwable $exception)` | `skip_failed_messages` on a function, or a `should_skip_failed_message` function on a consumer struct |
+
+The `backoff()` method of the PHP class returns seconds, while the `backoff` option takes durations, such as `1.seconds()` or `500.milliseconds()`, so it has no unit to convert, and a backoff below a second needs no `configure` function. The `dlq()` method returns the topic, and the option takes it the same way. To name the dead letter queue after the first topic followed by `-dlq`, call `with_dlq()` from the `configure` function of a consumer struct, as PHP consumer classes call `$builder->withDlq()` from `configure`. A function can't receive the error like `shouldSkipFailedMessage` does, so it takes the `skip_failed_messages` flag, which skips every failed message like returning `true`, and a consumer struct decides per error with its `should_skip_failed_message` function.
 
 The function takes the `ConsumerMessage`, followed by services as `Inject<T>`, config sections as `Section<T>` or the `Consumer`, in any order, and returns `()` or `laravel::Result<()>`. Where the PHP class receives its dependencies in its constructor, the function takes them as arguments:
 
@@ -130,7 +132,7 @@ impl Orders {
     }
 }
 
-#[consumer(topics = ["orders"], group = "orders", dlq, retries = 3, backoff = [1.seconds(), 5.seconds()])]
+#[consumer(topics = ["orders"], group = "orders", dlq = "orders-dlq", tries = 4, backoff = [1.seconds(), 5.seconds()])]
 pub async fn store_order(message: ConsumerMessage, orders: Inject<Orders>) -> laravel::Result<()> {
     orders.store(message.body()).await
 }
@@ -148,14 +150,14 @@ laravel kafka:consume store_order
 
 As in v3, `--max-messages` and `--max-time` must be whole numbers of at least 1. An invalid value fails with an error naming the option and the value given, without reporting it to the error handler, as clap rejects it before the command runs, so the command exits with status `2` for invalid arguments instead of `1`. Likewise, `stop_after_messages` and `stop_after_seconds` reject 0. They take a `u64`, so negative numbers can't be given, and as builder methods return the builder, `build` returns the `Error::InvalidArgument` instead of the methods throwing an `InvalidArgumentException`. `ConsumerConfig::max_messages()` and `max_time()`, the `getMaxMessages()` and `getMaxTime()` of the PHP `Config`, return `None` when there is no limit. The limits and `consumed_messages_count()` are counted again on each call to `consume()`.
 
-A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware` or `using_middleware`:
+A consumer class with a `failed` or a `configure` method becomes a unit struct with `#[consumer]` on its `impl` block, named after the struct in snake case unless you set `name`. Its functions take no `self`: `handle` takes the same arguments as a consumer function, `failed` is notified when a message is handled as failed, `should_skip_failed_message` receives the error of a failed message, like `shouldSkipFailedMessage`, and `configure` receives the consumer builder. The `middleware()` method of the PHP class has no equivalent of its own, add the middlewares in `configure` with `with_middleware` or `using_middleware`:
 
 ```rust
 use laravel_kafka::{ConsumerBuilder, ConsumerMessage, HandlerError, Next, consumer};
 
 pub struct StorePayment;
 
-#[consumer(topics = ["payments"], dlq)]
+#[consumer(topics = ["payments"], tries = 3)]
 impl StorePayment {
     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
         // Store the payment...
@@ -167,8 +169,13 @@ impl StorePayment {
         tracing::warn!(offset = message.offset(), %error, "Couldn't store the payment");
     }
 
+    fn should_skip_failed_message(error: &HandlerError) -> bool {
+        error.code() == 422
+    }
+
     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
         builder
+            .with_dlq()
             .with_option("max.poll.interval.ms", 600000)
             .with_middleware(|message: ConsumerMessage, next: Next| async move {
                 tracing::info!(offset = message.offset(), "Handling a payment");
@@ -183,12 +190,12 @@ There is no `make:kafka-consumer` command: declare the function, or the struct, 
 
 ### Queued consumers
 
-Queued consumers have no PHP equivalent. A consumer with the `queued` option pushes a `laravel_kafka::queue::HandleMessage` job to the application's queue for each message, and stores the offset of the message once the job is on the queue. Your queue workers (`laravel queue:work`) run the consumer, retrying a failing message as many times as its `retries`, waiting its `backoff` between attempts:
+Queued consumers have no PHP equivalent. A consumer with the `queued` option pushes a `laravel_kafka::queue::HandleMessage` job to the application's queue for each message, and stores the offset of the message once the job is on the queue. Your queue workers (`laravel queue:work`) run the consumer, trying a failing message as many times as its `tries`, the first attempt included, waiting its `backoff` between attempts:
 
 ```rust
 use laravel_kafka::{ConsumerMessage, consumer};
 
-#[consumer(topics = ["orders"], queued, queue_connection = "redis", queue = "kafka", retries = 3)]
+#[consumer(topics = ["orders"], queued, queue_connection = "redis", queue = "kafka", tries = 3)]
 pub async fn send_receipt(message: ConsumerMessage) -> laravel::Result<()> {
     // Send the receipt...
 

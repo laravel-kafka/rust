@@ -8,7 +8,7 @@ Consumers can be declared with the `#[consumer]` attribute, and are run by the `
 ```rust
 use laravel_kafka::{ConsumerMessage, consumer};
 
-#[consumer(topics = ["orders"], group = "orders", retries = 3, backoff = 1.seconds(), dlq)]
+#[consumer(topics = ["orders"], group = "orders", tries = 4, backoff = 1.seconds(), dlq = "orders-dlq")]
 pub async fn store_order(message: ConsumerMessage) -> laravel::Result<()> {
     // Handle your message here
 
@@ -31,25 +31,27 @@ Only `topics` is required, unless the consumer subscribes in its [`configure` fu
 | `topics = ["orders"]` | The topics to consume. |
 | `connection = "analytics"` | The [connection](../advanced-usage/connections.md) to consume from. Defaults to the default connection. |
 | `group = "orders"` | The consumer group. Defaults to the group of the connection. |
-| `retries = 3` | How many times a failed message is retried before it is handled as failed. Defaults to `0`. See [handling failed messages](handling-failed-messages.md). |
-| `backoff = 1.seconds()` | How long to wait before each retry. It also takes a list, to wait for a different time before each retry, like `[1.seconds(), 5.seconds(), 10.seconds()]`. No wait by default. |
-| `dlq`, `dlq = "orders-dlq"` | The dead letter queue topic. Without a topic, the name of the first topic followed by `-dlq` is used. Disabled by default. |
-| `skip_failed_messages` | Skip failed messages when there is no dead letter queue, instead of stopping the consumer. |
+| `tries = 4` | How many times a message may be handled before it is handled as failed, including the first attempt, like the tries of a queued job. Defaults to `1`, which does not retry failed messages. Unlike a job, it must be at least `1`, as a message retried forever would block its partition. The last attempt is the one where `message.attempts()` equals `tries`. See [handling failed messages](handling-failed-messages.md). |
+| `backoff = 1.seconds()` | How long to wait before each retry. It also takes a list, to wait for a different time before each retry, like `[1.seconds(), 5.seconds(), 10.seconds()]`. No wait by default. Unlike a job, which is released back to the queue, the consumer waits and consumes nothing else meanwhile, so keep the total wait [below the poll interval](handling-failed-messages.md#retrying-failed-messages). |
+| `dlq = "orders-dlq"` | The topic failed messages are sent to, once all their tries fail. Disabled by default. To name it after the first topic followed by `-dlq`, call `with_dlq()` from the [`configure` function](#configuring-the-consumer-builder) of a consumer struct instead. |
+| `skip_failed_messages` | Skip failed messages when there is no dead letter queue, instead of stopping the consumer. Consumer functions only: consumer structs use a [`should_skip_failed_message` function](#consumer-structs) instead. |
 | `name = "orders"` | The name of the consumer. See [naming consumers](#naming-consumers). |
 | `queued`, `queue = "kafka"`, `queue_connection = "redis"` | Handle each message on the application's queue. See [queued consumers](queueable-handlers.md). |
 
-The `backoff` option takes anything that converts into a `Backoff`, such as a `std::time::Duration` or a `laravel::time::Span`. The attribute imports `ToSpan`, so `1.seconds()` needs no `use` line.
+The `backoff` option takes anything that converts into a `Backoff`, such as a `std::time::Duration` or a `laravel::time::Span`. The attribute imports `ToSpan`, so `1.seconds()` needs no `use` line. As the backoff is a duration rather than a number, it has no unit to get wrong.
+
+An option the attribute does not take, or a value it rejects, fails to compile with an error saying what to use instead. For instance `retries = 3` points to `tries = 4`, as `tries` counts the first attempt too, and `tries = 0` or `dlq = ""` are rejected.
 
 ### Consumer structs
 
-When a consumer needs more than a handler, put `#[consumer]` on the `impl` block of a unit struct instead. Its functions take no `self`. The `handle` function is required, and takes the same arguments as a consumer function. The `failed` and `configure` functions are optional:
+When a consumer needs more than a handler, put `#[consumer]` on the `impl` block of a unit struct instead. Its functions take no `self`. The `handle` function is required, and takes the same arguments as a consumer function. The `failed`, `should_skip_failed_message` and `configure` functions are optional:
 
 ```rust
 use laravel_kafka::{ConsumerBuilder, ConsumerMessage, HandlerError, consumer};
 
 pub struct StoreOrder;
 
-#[consumer(topics = ["orders"], group = "orders", retries = 3, dlq)]
+#[consumer(topics = ["orders"], group = "orders", tries = 3)]
 impl StoreOrder {
     async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
         // Handle your message here
@@ -61,6 +63,10 @@ impl StoreOrder {
         tracing::warn!(offset = message.offset(), %error, "Couldn't store the order");
     }
 
+    fn should_skip_failed_message(error: &HandlerError) -> bool {
+        error.code() == 422
+    }
+
     fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
         builder.with_option("max.poll.interval.ms", 600_000)
     }
@@ -68,6 +74,8 @@ impl StoreOrder {
 ```
 
 The `failed` function is called when a message is handled as failed. See [handling failed messages](handling-failed-messages.md#being-notified-of-failed-messages).
+
+The `should_skip_failed_message` function decides whether a failed message is skipped when there is no dead letter queue, instead of stopping the consumer. It receives the error that made the message fail, so only some failures can be skipped, and is not async. Without it, failed messages are not skipped. See [skipping failed messages](handling-failed-messages.md#skipping-failed-messages).
 
 ### Naming consumers
 
@@ -193,7 +201,7 @@ Application::configure().with_providers(|providers| {
 
 ### Registering consumers manually
 
-To register a consumer without the attribute, such as a function of another crate, use the `consumer` method of the provider. It takes the name, the handler, and a `ConsumerOptions`, whose methods match the attribute options, plus `configure` for the consumer builder. A type implementing the [`Handler` trait](message-handlers.md#handler-types) is registered with the `handler` method instead:
+To register a consumer without the attribute, such as a function of another crate, use the `consumer` method of the provider. It takes the name, the handler, and a `ConsumerOptions`, whose methods match the attribute options, plus `skip_failed_messages_when`, which the `should_skip_failed_message` function of a consumer struct is passed to, and `configure` for the consumer builder. A type implementing the [`Handler` trait](message-handlers.md#handler-types) is registered with the `handler` method instead:
 
 ```rust
 use laravel::Application;
@@ -210,8 +218,8 @@ Application::configure().with_providers(|providers| {
         store_refund,
         ConsumerOptions::new()
             .topics(["refunds"])
-            .dlq()
-            .retries(3)
+            .dlq_topic("refunds-dlq")
+            .tries(4)
             .backoff([1.seconds(), 5.seconds()])
             .configure(|builder| builder.with_manual_commit()),
     ));

@@ -8,7 +8,7 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, Lit, LitStr, Meta, Token, Type};
 
-const OPTIONS: &str = "`name`, `topics`, `connection`, `group`, `retries`, `backoff`, `dlq`, \
+const OPTIONS: &str = "`name`, `topics`, `connection`, `group`, `tries`, `backoff`, `dlq`, \
      `skip_failed_messages`, `queued`, `queue` or `queue_connection`";
 
 /// Declares a named Kafka consumer. See `laravel_kafka::consumer`.
@@ -22,6 +22,8 @@ pub fn consumer(args: TokenStream, input: TokenStream) -> TokenStream {
 struct Options {
     name: Option<LitStr>,
     setters: Vec<TokenStream2>,
+    /// Where the `skip_failed_messages` flag is given, which only consumer functions take.
+    skip_failed_messages: Option<proc_macro2::Span>,
 }
 
 /// The options of earlier versions, with what replaces them.
@@ -33,7 +35,12 @@ fn removed(key: &str) -> Option<&'static str> {
         }
         "commit" => "`commit` was removed: offsets are committed in the background in auto commit mode",
         "stop_on_failure" => {
-            "`stop_on_failure` was removed: consumers stop on failed messages by default, use `skip_failed_messages` to skip them"
+            "`stop_on_failure` was removed: consumers stop on failed messages by default, use `skip_failed_messages` on a \
+             consumer function, or a `should_skip_failed_message` function on a consumer struct, to skip them"
+        }
+        "retries" => {
+            "`retries` was replaced by `tries`, which counts every attempt including the first one, like the tries of a \
+             queued job: `retries = 3` becomes `tries = 4`"
         }
         _ => return None,
     })
@@ -43,6 +50,7 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
     let mut name = None;
     let mut setters = Vec::new();
     let mut given = Vec::new();
+    let mut skip_failed_messages = None;
 
     for option in Punctuated::<Meta, Token![,]>::parse_terminated.parse2(args)? {
         let key = option.path().get_ident().map(ToString::to_string).unwrap_or_default();
@@ -81,14 +89,37 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
                 let group = string(&option.value, "group")?;
                 setters.push(quote_spanned!(span=> .group(#group)));
             }
-            ("dlq", Meta::Path(_)) => setters.push(quote_spanned!(span=> .dlq())),
+            ("dlq", Meta::Path(_)) => {
+                return Err(syn::Error::new(
+                    span,
+                    "`dlq` takes the topic failed messages are sent to, as in `dlq = \"orders-dlq\"`. To name it after \
+                     the first topic followed by `-dlq`, call `with_dlq()` from a `configure` function of a consumer struct",
+                ));
+            }
             ("dlq", Meta::NameValue(option)) => {
                 let topic = string(&option.value, "dlq")?;
+                if topic.value().trim().is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        &option.value,
+                        "the dead letter queue topic can't be blank",
+                    ));
+                }
                 setters.push(quote_spanned!(span=> .dlq_topic(#topic)));
             }
-            ("retries", Meta::NameValue(option)) => {
+            ("tries", Meta::NameValue(option)) => {
                 let value = option.value;
-                setters.push(quote_spanned!(span=> .retries(#value)));
+                if let Expr::Lit(syn::ExprLit {
+                    lit: Lit::Int(tries), ..
+                }) = &value
+                    && tries.base10_parse::<u64>()? < 1
+                {
+                    return Err(syn::Error::new_spanned(
+                        tries,
+                        "`tries` counts every attempt including the first one, so it must be at least 1: a message \
+                         retried forever would block its partition",
+                    ));
+                }
+                setters.push(quote_spanned!(span=> .tries(#value)));
             }
             ("backoff", Meta::NameValue(option)) => {
                 let value = option.value;
@@ -98,7 +129,10 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
                     #value
                 })));
             }
-            ("skip_failed_messages", Meta::Path(_)) => setters.push(quote_spanned!(span=> .skip_failed_messages())),
+            ("skip_failed_messages", Meta::Path(_)) => {
+                skip_failed_messages = Some(span);
+                setters.push(quote_spanned!(span=> .skip_failed_messages()));
+            }
             ("queued", Meta::Path(_)) => setters.push(quote_spanned!(span=> .queued())),
             ("queue_connection", Meta::NameValue(option)) => {
                 let connection = string(&option.value, "queue_connection")?;
@@ -128,7 +162,11 @@ fn parse_options(args: TokenStream2) -> syn::Result<Options> {
         }
     }
 
-    Ok(Options { name, setters })
+    Ok(Options {
+        name,
+        setters,
+        skip_failed_messages,
+    })
 }
 
 fn string(expr: &Expr, option: &str) -> syn::Result<LitStr> {
@@ -267,7 +305,36 @@ fn expand_impl(options: Options, implementation: ItemImpl) -> syn::Result<TokenS
         });
     }
 
+    if let Some(span) = options.skip_failed_messages {
+        return Err(syn::Error::new(
+            span,
+            "`skip_failed_messages` is for consumer functions: add `fn should_skip_failed_message(error: &HandlerError) -> \
+             bool` to the impl block of a consumer struct, returning `true` for the failed messages to skip",
+        ));
+    }
+
     let mut setters = options.setters;
+
+    if let Some(should_skip) = function(&implementation, "should_skip_failed_message")? {
+        if should_skip.sig.asyncness.is_some() {
+            return Err(syn::Error::new_spanned(
+                should_skip.sig.asyncness,
+                "`should_skip_failed_message` isn't async: it receives the error of the failed message and returns \
+                 whether to skip it",
+            ));
+        }
+        setters.push(
+            quote_spanned! {should_skip.sig.ident.span()=> .skip_failed_messages_when(<#ty>::should_skip_failed_message)},
+        );
+    }
+
+    if let Some(skip) = function(&implementation, "skip_failed_messages")? {
+        return Err(syn::Error::new_spanned(
+            &skip.sig.ident,
+            "a consumer struct decides which failed messages to skip with `should_skip_failed_message`, which \
+             receives the error: `fn should_skip_failed_message(error: &HandlerError) -> bool`",
+        ));
+    }
 
     if let Some(configure) = function(&implementation, "configure")? {
         if configure.sig.asyncness.is_some() {
@@ -356,4 +423,140 @@ fn snake_case(name: &str) -> String {
     }
 
     snake
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(args: TokenStream2, input: TokenStream2) -> String {
+        match expand(args, input) {
+            Ok(_) => panic!("the consumer should not compile"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn function() -> TokenStream2 {
+        quote! {
+            async fn store_order(message: ConsumerMessage) {}
+        }
+    }
+
+    fn consumer_struct(items: TokenStream2) -> TokenStream2 {
+        quote! {
+            impl StoreOrders {
+                async fn handle(message: ConsumerMessage) {}
+                #items
+            }
+        }
+    }
+
+    #[test]
+    fn tries_counts_every_attempt() {
+        let expanded = expand(quote!(topics = ["orders"], tries = 3), function())
+            .unwrap()
+            .to_string();
+
+        assert!(expanded.contains(". tries (3)"), "{expanded}");
+    }
+
+    #[test]
+    fn tries_must_be_at_least_one() {
+        let error = error(quote!(topics = ["orders"], tries = 0), function());
+
+        assert!(error.contains("`tries` counts every attempt including the first one, so it must be at least 1"));
+    }
+
+    #[test]
+    fn retries_points_to_tries() {
+        let error = error(quote!(topics = ["orders"], retries = 3), function());
+
+        assert!(error.starts_with("`retries` was replaced by `tries`"), "{error}");
+        assert!(error.contains("`retries = 3` becomes `tries = 4`"), "{error}");
+    }
+
+    #[test]
+    fn dlq_takes_a_topic() {
+        let error = error(quote!(topics = ["orders"], dlq), function());
+
+        assert!(error.contains("as in `dlq = \"orders-dlq\"`"), "{error}");
+        assert!(
+            error.contains("call `with_dlq()` from a `configure` function"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dlq_cannot_be_blank() {
+        let error = error(quote!(topics = ["orders"], dlq = " "), function());
+
+        assert_eq!(error, "the dead letter queue topic can't be blank");
+    }
+
+    #[test]
+    fn consumer_functions_can_skip_failed_messages() {
+        let expanded = expand(quote!(topics = ["orders"], skip_failed_messages), function())
+            .unwrap()
+            .to_string();
+
+        assert!(expanded.contains(". skip_failed_messages ()"), "{expanded}");
+    }
+
+    #[test]
+    fn consumer_structs_decide_which_failed_messages_to_skip() {
+        let expanded = expand(
+            quote!(topics = ["orders"]),
+            consumer_struct(quote! {
+                fn should_skip_failed_message(error: &HandlerError) -> bool { true }
+            }),
+        )
+        .unwrap()
+        .to_string();
+
+        assert!(
+            expanded.contains(". skip_failed_messages_when (< StoreOrders > :: should_skip_failed_message)"),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn consumer_structs_do_not_take_the_skip_failed_messages_flag() {
+        let error = error(
+            quote!(topics = ["orders"], skip_failed_messages),
+            consumer_struct(quote!()),
+        );
+
+        assert!(
+            error.starts_with("`skip_failed_messages` is for consumer functions"),
+            "{error}"
+        );
+        assert!(
+            error.contains("fn should_skip_failed_message(error: &HandlerError) -> bool"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn should_skip_failed_message_is_not_async() {
+        let error = error(
+            quote!(topics = ["orders"]),
+            consumer_struct(quote! {
+                async fn should_skip_failed_message(error: &HandlerError) -> bool { true }
+            }),
+        );
+
+        assert!(error.starts_with("`should_skip_failed_message` isn't async"), "{error}");
+    }
+
+    #[test]
+    fn a_skip_failed_messages_function_points_to_should_skip_failed_message() {
+        let error = error(
+            quote!(topics = ["orders"]),
+            consumer_struct(quote! {
+                fn skip_failed_messages() -> bool { true }
+            }),
+        );
+
+        assert!(error.contains("`should_skip_failed_message`"), "{error}");
+    }
 }

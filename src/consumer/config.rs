@@ -23,6 +23,16 @@ pub(crate) enum SkipFailedMessages {
     When(ErrorPredicate),
 }
 
+impl fmt::Debug for SkipFailedMessages {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SkipFailedMessages::Never => "Never",
+            SkipFailedMessages::Always => "Always",
+            SkipFailedMessages::When(_) => "When(..)",
+        })
+    }
+}
+
 /// How long to wait before each retry of a failed message: one duration for every retry, or a
 /// list with one duration per retry, whose last value is used for the remaining retries.
 ///

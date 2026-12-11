@@ -516,6 +516,157 @@ fn the_dlq_may_be_set_before_subscribing() {
 }
 
 #[test]
+fn a_blank_dlq_topic_is_rejected() {
+    for topic in ["", "  "] {
+        let error = kafka::consumer(["orders"]).with_dlq_topic(topic).build().err().unwrap();
+
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "The dead letter queue topic can not be blank. Call with_dlq() to name it after the first consumed topic."
+        );
+
+        let error = ConsumerOptions::new()
+            .dlq_topic(topic)
+            .apply(kafka::consumer(["orders"]))
+            .build()
+            .err()
+            .unwrap();
+
+        assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    }
+}
+
+#[test]
+fn consumer_options_set_the_dlq_topic() {
+    let consumer = ConsumerOptions::new()
+        .dlq_topic("orders-failed")
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .unwrap();
+
+    assert_eq!(consumer.config().dlq(), Some("orders-failed"));
+}
+
+#[test]
+fn consumer_options_count_every_try_including_the_first() {
+    let consumer = ConsumerOptions::new()
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .unwrap();
+    assert_eq!(
+        consumer.config().failed_message_retries(),
+        0,
+        "a message is tried once by default"
+    );
+
+    let consumer = ConsumerOptions::new()
+        .tries(4)
+        .backoff([std::time::Duration::from_secs(1), std::time::Duration::from_secs(5)])
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .unwrap();
+    assert_eq!(consumer.config().failed_message_retries(), 3);
+    assert_eq!(
+        consumer.config().failed_message_retry_backoff().durations(),
+        [std::time::Duration::from_secs(1), std::time::Duration::from_secs(5)]
+    );
+}
+
+#[test]
+fn consumer_options_try_each_message_at_least_once() {
+    let error = ConsumerOptions::new()
+        .tries(0)
+        .apply(kafka::consumer(["orders"]))
+        .build()
+        .err()
+        .unwrap();
+
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "The consumer must try each message at least once, [0] given. Messages can't be retried forever, as they \
+         block their partition."
+    );
+}
+
+#[tokio::test]
+async fn consumer_options_call_the_handler_as_many_times_as_the_tries() {
+    let fake = kafka::fake();
+    fake.should_receive_messages([ConsumerMessage::new("orders").with_body(json!({"fail": true}))]);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+
+    let recorded = attempts.clone();
+    ConsumerOptions::new()
+        .tries(3)
+        .skip_failed_messages()
+        .apply(kafka::consumer(["orders"]))
+        .with_handler(move |message: ConsumerMessage| {
+            recorded.lock().unwrap().push(message.attempts());
+            std::future::ready(laravel::Result::<()>::Err(
+                HandlerError::msg("The order is invalid").into(),
+            ))
+        })
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    assert_eq!(*attempts.lock().unwrap(), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn consumer_options_decide_which_failed_messages_are_skipped() {
+    let skipped = Arc::new(Mutex::new(Vec::new()));
+    let consume = |skip_when: &'static str| {
+        let fake = kafka::fake();
+        fake.should_receive_messages(orders());
+        let recorded = skipped.clone();
+
+        let consumer = ConsumerOptions::new()
+            .skip_failed_messages_when(move |error| {
+                recorded.lock().unwrap().push(error.message());
+                error.message().contains(skip_when)
+            })
+            .apply(kafka::consumer(["orders"]))
+            .with_handler(failing_handler(&Calls::default()))
+            .build()
+            .unwrap();
+
+        async move {
+            let _fake = fake;
+            consumer.consume().await
+        }
+    };
+
+    assert!(consume("invalid").await.is_ok());
+    assert!(consume("timeout").await.is_err());
+    assert_eq!(
+        *skipped.lock().unwrap(),
+        ["The order is invalid", "The order is invalid"]
+    );
+}
+
+#[tokio::test]
+async fn configure_replaces_the_skipping_of_the_consumer_options() {
+    let fake = kafka::fake();
+    fake.should_receive_messages(orders());
+
+    let consumed = ConsumerOptions::new()
+        .skip_failed_messages_when(|_| false)
+        .configure(|builder| builder.skip_failed_messages())
+        .apply(kafka::consumer(["orders"]))
+        .with_handler(failing_handler(&Calls::default()))
+        .build()
+        .unwrap()
+        .consume()
+        .await;
+
+    assert!(consumed.is_ok(), "{consumed:?}");
+}
+
+#[test]
 fn the_dlq_requires_a_subscribed_topic() {
     let error = kafka::create_consumer().with_dlq().build().err().unwrap();
 

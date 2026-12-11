@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
+use crate::consumer::config::SkipFailedMessages;
 use crate::consumer::handler::{FnHandler, Handler, HandlerFn, QueueOptions};
 use crate::consumer::{Backoff, ConsumerBuilder};
+use crate::error::HandlerError;
 use crate::factory::Factory;
 use crate::queue::PushToQueue;
 
@@ -25,22 +27,38 @@ pub type ConfigureConsumer = Arc<dyn Fn(ConsumerBuilder) -> ConsumerBuilder + Se
 /// let options = ConsumerOptions::new()
 ///     .topics(["orders"])
 ///     .group("orders")
-///     .dlq()
-///     .retries(3)
+///     .dlq_topic("orders-dlq")
+///     .tries(4)
 ///     .backoff([1.seconds(), 5.seconds()])
 ///     .configure(|builder| builder.with_manual_commit());
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ConsumerOptions {
     pub(crate) topics: Vec<String>,
     pub(crate) connection: Option<String>,
     pub(crate) group: Option<String>,
-    pub(crate) dlq: Option<Dlq>,
-    pub(crate) retries: u32,
+    pub(crate) dlq: Option<String>,
+    pub(crate) tries: u32,
     pub(crate) backoff: Backoff,
-    pub(crate) skip_failed_messages: bool,
+    pub(crate) skip_failed_messages: SkipFailedMessages,
     pub(crate) queued: Option<QueueOptions>,
     pub(crate) configure: Option<ConfigureConsumer>,
+}
+
+impl Default for ConsumerOptions {
+    fn default() -> Self {
+        Self {
+            topics: Vec::new(),
+            connection: None,
+            group: None,
+            dlq: None,
+            tries: 1,
+            backoff: Backoff::none(),
+            skip_failed_messages: SkipFailedMessages::Never,
+            queued: None,
+            configure: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for ConsumerOptions {
@@ -50,20 +68,13 @@ impl std::fmt::Debug for ConsumerOptions {
             .field("connection", &self.connection)
             .field("group", &self.group)
             .field("dlq", &self.dlq)
-            .field("retries", &self.retries)
+            .field("tries", &self.tries)
             .field("backoff", &self.backoff)
             .field("skip_failed_messages", &self.skip_failed_messages)
             .field("queued", &self.queued)
             .field("configure", &self.configure.is_some())
             .finish()
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Dlq {
-    /// The first subscribed topic with a `-dlq` suffix.
-    Default,
-    Topic(String),
 }
 
 impl ConsumerOptions {
@@ -93,22 +104,29 @@ impl ConsumerOptions {
         self
     }
 
-    /// Send failed messages to the dead letter queue named after the first topic, with a
-    /// `-dlq` suffix.
-    pub fn dlq(mut self) -> Self {
-        self.dlq = Some(Dlq::Default);
-        self
-    }
-
-    /// Send failed messages to the given dead letter queue topic.
+    /// Send failed messages to the given dead letter queue topic, once all their tries fail.
+    ///
+    /// The topic can't be blank: building the consumer returns
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for an empty topic, or one made
+    /// of whitespace. To name the dead letter queue after the first topic, followed by `-dlq`,
+    /// call [`ConsumerBuilder::with_dlq`] from [`configure`](Self::configure) instead.
     pub fn dlq_topic(mut self, topic: impl Into<String>) -> Self {
-        self.dlq = Some(Dlq::Topic(topic.into()));
+        self.dlq = Some(topic.into());
         self
     }
 
-    /// Retry a failed message up to `times` times before it is handled as failed.
-    pub fn retries(mut self, times: u32) -> Self {
-        self.retries = times;
+    /// How many times a message may be handled before it is handled as failed, including the
+    /// first attempt, like the tries of a queued job. Defaults to 1, which doesn't retry failed
+    /// messages. The attempt number is available through [`ConsumerMessage::attempts`], so the
+    /// last attempt is the one where it equals `tries`.
+    ///
+    /// Unlike a job, it must be at least 1, as a message retried forever would block its
+    /// partition: building the consumer returns
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) for 0.
+    ///
+    /// [`ConsumerMessage::attempts`]: crate::ConsumerMessage::attempts
+    pub fn tries(mut self, tries: u32) -> Self {
+        self.tries = tries;
         self
     }
 
@@ -122,13 +140,26 @@ impl ConsumerOptions {
 
     /// Skip failed messages when there is no dead letter queue, instead of stopping the consumer.
     pub fn skip_failed_messages(mut self) -> Self {
-        self.skip_failed_messages = true;
+        self.skip_failed_messages = SkipFailedMessages::Always;
+        self
+    }
+
+    /// Skip the failed messages whose error matches the predicate when there is no dead letter
+    /// queue. Other failed messages stop the consumer. The predicate is called once per failed
+    /// message, after its last try, and not when the message goes to a dead letter queue.
+    ///
+    /// The `should_skip_failed_message` function of a consumer struct is passed here.
+    pub fn skip_failed_messages_when<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&HandlerError) -> bool + Send + Sync + 'static,
+    {
+        self.skip_failed_messages = SkipFailedMessages::When(Arc::new(predicate));
         self
     }
 
     /// Handle each message on the application's queue instead of in the consumer, like a
     /// queued listener. The consumer pushes a [`HandleMessage`](crate::queue::HandleMessage)
-    /// job, and a queue worker runs the handler, with the consumer's retries and backoff.
+    /// job, and a queue worker runs the handler, with the consumer's tries and backoff.
     pub fn queued(mut self) -> Self {
         self.queued.get_or_insert_with(QueueOptions::new);
         self
@@ -189,19 +220,30 @@ impl ConsumerOptions {
             builder = builder.with_group_id(group.clone());
         }
 
-        builder = match &self.dlq {
-            Some(Dlq::Default) => builder.with_dlq(),
-            Some(Dlq::Topic(topic)) => builder.with_dlq_topic(topic.clone()),
-            None => builder,
+        if let Some(topic) = &self.dlq {
+            builder = builder.with_dlq_topic(topic.clone());
+        }
+
+        match self.tries {
+            0 => {
+                builder = builder.invalid_argument(
+                    "The consumer must try each message at least once, [0] given. Messages can't be retried \
+                     forever, as they block their partition."
+                        .into(),
+                );
+            }
+            1 => {}
+            tries => builder = builder.retry_failed_messages(tries - 1, self.backoff.clone()),
+        }
+
+        builder = match &self.skip_failed_messages {
+            SkipFailedMessages::Never => builder,
+            SkipFailedMessages::Always => builder.skip_failed_messages(),
+            SkipFailedMessages::When(predicate) => {
+                let predicate = predicate.clone();
+                builder.skip_failed_messages_when(move |error| predicate(error))
+            }
         };
-
-        if self.retries > 0 {
-            builder = builder.retry_failed_messages(self.retries, self.backoff.clone());
-        }
-
-        if self.skip_failed_messages {
-            builder = builder.skip_failed_messages();
-        }
 
         match &self.configure {
             Some(configure) => configure(builder),

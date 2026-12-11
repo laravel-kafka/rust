@@ -174,4 +174,4 @@ async fn the_job_sends_the_receipt(app: Application) {
 }
 ```
 
-The job retries a failing message as many times as the `retries` of the consumer, so `app.job(..).attempt(n)` together with `assert_released_after` and `assert_failed` test the retries too.
+The job tries a failing message as many times as the `tries` of the consumer, so `app.job(..).attempt(n)` together with `assert_released_after` and `assert_failed` test the retries too.
