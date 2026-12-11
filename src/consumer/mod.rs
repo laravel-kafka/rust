@@ -79,7 +79,7 @@ pub enum StopReason {
     Requested,
     /// The process received a termination signal.
     Signal,
-    /// Consumers were asked to restart, with the `kafka:restart-consumers` command.
+    /// Consumers were asked to restart, with the `kafka:restart` command.
     Restart,
     /// There were no messages left in the assigned partitions, with
     /// [`ConsumerBuilder::stop_when_empty`].

@@ -106,7 +106,7 @@ impl ConsumerBuilder {
     }
 
     /// Set the name of the consumer, which identifies it in events and when restarting it with
-    /// `kafka:restart-consumers`. Consumers without a name are named after their topics.
+    /// `kafka:restart`. Consumers without a name are named after their topics.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.config.name = Some(name.into());
         self

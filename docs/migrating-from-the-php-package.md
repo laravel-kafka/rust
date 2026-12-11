@@ -75,7 +75,7 @@ The `$timeoutInMilliseconds` argument of the `beginTransaction()`, `commitTransa
 | `Kafka::consumerMiddleware(...)` | `KafkaServiceProvider::new().consumer_middleware(...)` |
 | `Kafka::configureConsumersUsing(...)` | `KafkaServiceProvider::new().configure_consumers_using(...)` |
 | `php artisan kafka:consume OrdersConsumer` | `laravel kafka:consume orders_consumer` |
-| `php artisan kafka:restart-consumers` | `laravel kafka:restart-consumers` |
+| `php artisan kafka:restart` (`kafka:restart-consumers` before v3) | `laravel kafka:restart` |
 | `Kafka::fake()` | `let kafka = kafka::fake();` |
 | `Kafka::shouldReceiveMessages([...])` | `kafka.should_receive_messages([...])` |
 
@@ -231,7 +231,7 @@ Like in v3, delivering the messages a handler publishes is part of handling a me
 
 ### The restart signal
 
-`kafka:restart-consumers` stores the restart signal in a cache store of the application, under the same keys as the PHP package, for every consumer or for the ones named after the command. Like the `cache_store` key of v3, the `cache_store` field of `KafkaConfig`, read from `KAFKA_CACHE_STORE`, names the store, and the default cache store of the application is used when it is not set. Pick a store every server shares, such as `database` or `redis`. Unlike PHP, an application whose `KAFKA_CACHE_STORE` names a store that is not defined does not start, instead of failing on the first restart check. Outside an application, the signal is stored in the file at `restart_signal_path`.
+`kafka:restart` stores the restart signal in a cache store of the application, under the same keys as the PHP package, for every consumer or for the ones named after the command. Like the `cache_store` key of v3, the `cache_store` field of `KafkaConfig`, read from `KAFKA_CACHE_STORE`, names the store, and the default cache store of the application is used when it is not set. Pick a store every server shares, such as `database` or `redis`. Unlike PHP, an application whose `KAFKA_CACHE_STORE` names a store that is not defined does not start, instead of failing on the first restart check. Outside an application, the signal is stored in the file at `restart_signal_path`.
 
 ### Testing
 

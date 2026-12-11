@@ -3,7 +3,7 @@
 //! ```shell
 //! cargo run --example app -- orders:publish 42
 //! cargo run --example app -- kafka:consume store_order
-//! cargo run --example app -- kafka:restart-consumers store_order
+//! cargo run --example app -- kafka:restart store_order
 //! ```
 
 use std::process::ExitCode;

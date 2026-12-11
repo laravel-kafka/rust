@@ -48,8 +48,8 @@ pub struct KafkaConfig {
     pub message_id_key: String,
     /// The cache store holding the consumer restart signal inside a Laravel application, read
     /// from `KAFKA_CACHE_STORE`. When `None`, the default cache store of the application is used.
-    /// Consumers and `kafka:restart-consumers` must share it, so pick a store every server
-    /// reaches, such as `database` or `redis`.
+    /// Consumers and `kafka:restart` must share it, so pick a store every server reaches, such
+    /// as `database` or `redis`.
     pub cache_store: Option<String>,
     /// Where the consumer restart signal is stored outside a Laravel application, read from
     /// `KAFKA_RESTART_SIGNAL_PATH`. Inside an application, the signal is stored in the

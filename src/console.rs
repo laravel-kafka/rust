@@ -1,4 +1,4 @@
-//! The `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands.
+//! The `kafka:consume`, `kafka:consumers` and `kafka:restart` commands.
 //!
 //! [`KafkaServiceProvider`](crate::KafkaServiceProvider) registers the commands, and discovers
 //! the [`#[consumer]`](macro@crate::consumer) functions of the application, which
@@ -444,14 +444,14 @@ impl Consumers {
 /// Consumers stop once they finish the message they are handling, so a process manager can
 /// start them again with the new code.
 #[derive(Clone, Debug, clap::Parser)]
-#[command(name = "kafka:restart-consumers")]
-pub struct RestartConsumers {
+#[command(name = "kafka:restart")]
+pub struct Restart {
     /// The names of the consumers to restart. Every consumer is restarted when none is given
     pub consumers: Vec<String>,
 }
 
 #[laravel::console::command]
-impl RestartConsumers {
+impl Restart {
     async fn handle(self, console: &mut Console, factory: Inject<Factory>) -> laravel::Result<()> {
         let store = factory.restart_signal_store();
 
@@ -549,14 +549,9 @@ mod tests {
 
     #[test]
     fn consumers_to_restart_are_optional() {
-        assert!(
-            RestartConsumers::try_parse_from(["kafka:restart-consumers"])
-                .unwrap()
-                .consumers
-                .is_empty()
-        );
+        assert!(Restart::try_parse_from(["kafka:restart"]).unwrap().consumers.is_empty());
         assert_eq!(
-            RestartConsumers::try_parse_from(["kafka:restart-consumers", "orders", "payments"])
+            Restart::try_parse_from(["kafka:restart", "orders", "payments"])
                 .unwrap()
                 .consumers,
             ["orders", "payments"]

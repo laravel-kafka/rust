@@ -68,7 +68,7 @@ Every consumer event has a `consumer` field, the `laravel_kafka::Consumer` that 
 | --- | --- |
 | `StopReason::Requested` | It was asked to stop through [`stop_consuming()`](stopping-a-consumer.md). |
 | `StopReason::Signal` | The process received a `SIGTERM`, `SIGINT` or `SIGQUIT` signal, or the future given to `consume_until` completed, see [graceful shutdown](graceful-shutdown.md). |
-| `StopReason::Restart` | Consumers were asked to restart through the [`kafka:restart-consumers`](running-consumers-in-production.md#restarting-consumers-after-deployments) command. |
+| `StopReason::Restart` | Consumers were asked to restart through the [`kafka:restart`](running-consumers-in-production.md#restarting-consumers-after-deployments) command. |
 | `StopReason::Empty` | There were no messages left in its partitions, with [`stop_when_empty()`](stop-consumer-after-last-message.md). |
 | `StopReason::MessageLimit` | It handled the number of messages given to `stop_after_messages()`. |
 | `StopReason::TimeLimit` | It ran for the number of seconds given to `stop_after_seconds()`. |

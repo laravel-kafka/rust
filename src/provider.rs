@@ -12,7 +12,7 @@ use laravel::queue::events::JobProcessed;
 use laravel::time::ToSpan;
 
 use crate::config::KafkaConfig;
-use crate::console::{Consume, ConsumeCommands, Consumers, RestartConsumers};
+use crate::console::{Consume, ConsumeCommands, Consumers, Restart};
 use crate::consumer::{
     ConfigureConsumer, ConsumerBuilder, ConsumerOptions, ConsumerRegistry, Handler, HandlerFn, Middleware,
 };
@@ -27,7 +27,7 @@ use crate::testing::Fakes;
 /// The provider reads the [`KafkaConfig`] section from the environment, binds the services
 /// producers and consumers use, discovers the [`#[consumer]`](macro@crate::consumer) functions
 /// of the application's `app` crate, and registers the `kafka:consume`, `kafka:consumers` and
-/// `kafka:restart-consumers` commands. Register it in `src/app.rs`:
+/// `kafka:restart` commands. Register it in `src/app.rs`:
 ///
 /// ```
 /// use laravel::Application;
@@ -168,10 +168,7 @@ impl ServiceProvider for KafkaServiceProvider {
             }
         });
 
-        app.commands()
-            .add::<Consume>()
-            .add::<Consumers>()
-            .add::<RestartConsumers>();
+        app.commands().add::<Consume>().add::<Consumers>().add::<Restart>();
 
         // Published messages are queued, so they are flushed after each queued job, and
         // regularly while the server, queue workers and consumers run, and when they shut down.
@@ -321,8 +318,8 @@ impl RestartSignalStore for CacheRestartSignalStore {
     }
 
     /// The `memory` cache store only lives as long as the process that writes to it, so a signal
-    /// sent from `kafka:restart-consumers` never reaches the running consumers. The `discard`
-    /// store keeps nothing at all.
+    /// sent from `kafka:restart` never reaches the running consumers. The `discard` store keeps
+    /// nothing at all.
     fn reaches_other_processes(&self) -> Result<Option<String>> {
         let config = laravel::config();
         let configured = configured_cache_store(&config);

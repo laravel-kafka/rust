@@ -450,7 +450,7 @@ async fn the_restart_command_stores_the_signal_in_the_cache(app: Application) {
     let before: Option<i64> = laravel::cache::get(RESTART_CACHE_KEY).await.unwrap();
     assert_eq!(before, None);
 
-    app.command("kafka:restart-consumers")
+    app.command("kafka:restart")
         .await
         .assert_successful()
         .assert_error_output_contains("Kafka consumers restart signal sent.");
@@ -460,7 +460,7 @@ async fn the_restart_command_stores_the_signal_in_the_cache(app: Application) {
 
 #[laravel::test(app = common::create)]
 async fn the_restart_command_warns_when_the_cache_store_only_reaches_this_process(app: Application) {
-    app.command("kafka:restart-consumers")
+    app.command("kafka:restart")
         .await
         .assert_successful()
         .assert_error_output_contains("The default cache store [memory] only reaches this process")
@@ -473,7 +473,7 @@ fn create_with_discarded_cache() -> Application {
 
 #[laravel::test(app = create_with_discarded_cache)]
 async fn the_restart_command_fails_when_the_cache_store_keeps_nothing(app: Application) {
-    app.command("kafka:restart-consumers")
+    app.command("kafka:restart")
         .await
         .assert_failed()
         .assert_error_output_contains("The default cache store [discard] keeps nothing")
@@ -493,7 +493,7 @@ fn create_with_a_kafka_cache_store() -> Application {
 
 #[laravel::test(app = create_with_a_kafka_cache_store)]
 async fn the_restart_command_stores_the_signal_in_the_kafka_cache_store(app: Application) {
-    app.command("kafka:restart-consumers orders")
+    app.command("kafka:restart orders")
         .await
         .assert_successful()
         .assert_error_output_contains("The cache store [signals] only reaches this process");
@@ -549,7 +549,7 @@ fn create_with_shared_restart_store() -> Application {
 
 #[laravel::test(app = create_with_shared_restart_store)]
 async fn the_restart_command_does_not_warn_with_a_custom_restart_store(app: Application) {
-    app.command("kafka:restart-consumers")
+    app.command("kafka:restart")
         .await
         .assert_successful()
         .assert_error_output_missing("only reaches this process")
@@ -1389,7 +1389,7 @@ async fn global_middlewares_and_configuration_apply_to_every_consumer(app: Appli
 
 #[laravel::test(app = common::create)]
 async fn the_restart_command_restarts_the_named_consumers(app: Application) {
-    app.command("kafka:restart-consumers store_order payments")
+    app.command("kafka:restart store_order payments")
         .await
         .assert_successful()
         .assert_error_output_contains("Kafka consumers restart signal sent to: store_order, payments.");

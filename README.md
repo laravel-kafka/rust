@@ -12,7 +12,7 @@ The crate is published as `laravel-kafka-rs`, but you import it as `laravel_kafk
 
 The package needs Rust 1.99 or newer and a C toolchain to build librdkafka. Enable the `avro` feature for Avro messages with a Confluent compatible schema registry, and `ssl` to connect to brokers over TLS.
 
-Register the service provider in `src/app.rs`. It reads the `KAFKA_*` variables of your environment (`.env` included) into a `default` connection, binds the services producers and consumers use, discovers your consumers, and registers the `kafka:consume`, `kafka:consumers` and `kafka:restart-consumers` commands:
+Register the service provider in `src/app.rs`. It reads the `KAFKA_*` variables of your environment (`.env` included) into a `default` connection, binds the services producers and consumers use, discovers your consumers, and registers the `kafka:consume`, `kafka:consumers` and `kafka:restart` commands:
 
 ```rust
 use laravel::Application;
@@ -87,7 +87,7 @@ Run it by its name with the `kafka:consume` command:
 laravel kafka:consume store_order
 ```
 
-The command handles each message in a fresh application context, the way queue workers handle jobs, and stops cleanly on Ctrl+C and `SIGTERM`. It also takes `--max-messages`, `--max-time` and `--stop-when-empty`. Run `kafka:restart-consumers` after a deploy to stop every running consumer once it finishes its current message, or `kafka:restart-consumers store_order` to restart only that one.
+The command handles each message in a fresh application context, the way queue workers handle jobs, and stops cleanly on Ctrl+C and `SIGTERM`. It also takes `--max-messages`, `--max-time` and `--stop-when-empty`. Run `kafka:restart` after a deploy to stop every running consumer once it finishes its current message, or `kafka:restart store_order` to restart only that one.
 
 A message that still fails after its retries goes to the dead letter queue when the consumer has one. Without one, the consumer stops, and the message is consumed again once it is restarted. Add `skip_failed_messages` to skip failed messages instead, or a `should_skip_failed_message` function to a consumer struct to decide per error.
 

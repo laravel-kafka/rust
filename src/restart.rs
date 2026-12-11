@@ -1,4 +1,4 @@
-//! The consumer restart signal, sent by the `kafka:restart-consumers` command.
+//! The consumer restart signal, sent by the `kafka:restart` command.
 //!
 //! Consumers check the signal every second, and stop once it changes. A signal is sent either
 //! to every consumer, or to the consumers with a given name. The PHP package stores the signal
@@ -47,8 +47,7 @@ pub trait RestartSignalStore: Send + Sync + 'static {
 
     /// Check that a signal stored here reaches consumers running in other processes. An error
     /// means no consumer would ever see it, and a warning that only consumers in this process
-    /// would, so `kafka:restart-consumers` fails or warns instead of reporting a signal nobody
-    /// receives.
+    /// would, so `kafka:restart` fails or warns instead of reporting a signal nobody receives.
     fn reaches_other_processes(&self) -> Result<Option<String>> {
         Ok(None)
     }
