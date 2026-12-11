@@ -18,7 +18,6 @@ use crate::consumer::{
 };
 use crate::error::Result;
 use crate::factory::Factory;
-use crate::logger::{Logger, ReportingLogger};
 use crate::restart::{RestartSignalStore, restart_cache_key};
 use crate::serializers::{JsonDeserializer, JsonSerializer, MessageDeserializer, MessageSerializer};
 use crate::testing::Fakes;
@@ -133,7 +132,6 @@ impl ServiceProvider for KafkaServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.singleton_as(|_| async { Ok(Arc::new(JsonSerializer) as Arc<dyn MessageSerializer>) });
         app.singleton_as(|_| async { Ok(Arc::new(JsonDeserializer) as Arc<dyn MessageDeserializer>) });
-        app.singleton_as(|_| async { Ok(Arc::new(ReportingLogger) as Arc<dyn Logger>) });
         app.singleton_as(|_| async { Ok(Arc::new(CacheRestartSignalStore) as Arc<dyn RestartSignalStore>) });
 
         let mut consumers = self.consumers.clone();
@@ -156,7 +154,6 @@ impl ServiceProvider for KafkaServiceProvider {
                 let factory = Factory::new(config)
                     .with_shared_serializer(app.resolve::<dyn MessageSerializer>().await?)
                     .with_shared_deserializer(app.resolve::<dyn MessageDeserializer>().await?)
-                    .with_shared_logger(app.resolve::<dyn Logger>().await?)
                     .with_shared_restart_signal_store(app.resolve::<dyn RestartSignalStore>().await?)
                     .with_consumers(consumers);
 

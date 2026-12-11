@@ -297,10 +297,13 @@ impl Pipeline {
     }
 
     /// Notify the handler and the failure callbacks that a message failed. They can't change
-    /// what happens to the message, so their failures are reported instead of returned.
-    pub(crate) async fn failed(&self, message: &ConsumerMessage, error: &HandlerError) {
+    /// what happens to the message, so their failures are reported instead of returned, with
+    /// the failed message as context.
+    pub(crate) async fn failed(&self, error: &HandlerError, context: &crate::support::FailureContext<'_>) {
+        let message = context.message;
+
         if let Err(failure) = self.handler.failed(message, error).await {
-            crate::support::report_failure(failure);
+            crate::support::report_failure(failure, context);
         }
 
         for callback in &self.on_failure {

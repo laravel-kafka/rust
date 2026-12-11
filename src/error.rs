@@ -426,6 +426,15 @@ impl HandlerError {
     pub fn as_std_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
         &*self.0.inner
     }
+
+    /// The error to report: the Laravel error this error was created from, so the reporting
+    /// rules of the application, such as `dont_report`, see its original type, or this error.
+    pub(crate) fn to_report(&self) -> laravel::Error {
+        match &self.0.laravel {
+            Some(error) => error.clone(),
+            None => laravel::Error::from(self.clone()),
+        }
+    }
 }
 
 impl fmt::Display for HandlerError {
@@ -485,3 +494,35 @@ impl AsRef<dyn StdError + Send + Sync> for HandlerError {
 
 /// The result returned by message handlers and middlewares.
 pub type HandlerResult<T = ()> = std::result::Result<T, HandlerError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct InvalidOrder;
+
+    impl fmt::Display for InvalidOrder {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("The order is invalid")
+        }
+    }
+
+    impl StdError for InvalidOrder {}
+
+    #[test]
+    fn errors_returned_by_laravel_handlers_are_reported_with_their_original_type() {
+        let error = HandlerError::from_laravel(InvalidOrder.into()).with_code(422);
+
+        assert!(error.to_report().is::<InvalidOrder>());
+    }
+
+    #[test]
+    fn other_errors_are_reported_whole() {
+        let error = HandlerError::msg("The order is invalid").with_code(422);
+        let reported = error.to_report();
+
+        assert_eq!(reported.to_string(), "The order is invalid");
+        assert_eq!(HandlerError::from_laravel(reported).code(), 422);
+    }
+}

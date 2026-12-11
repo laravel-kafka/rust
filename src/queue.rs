@@ -68,7 +68,14 @@ impl HandleMessage {
 
         // The failed hook is notified, and can't change what happens to the message.
         if let Err(failure) = handler.failed(&self.message, &error).await {
-            crate::support::report_failure(failure);
+            let context = crate::support::FailureContext {
+                consumer: &self.consumer,
+                connection: options.connection_name(),
+                group: options.consumer_group(),
+                message: &self.message,
+            };
+
+            crate::support::report_failure(failure, &context);
         }
 
         attempt.fail(error);

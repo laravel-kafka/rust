@@ -9,7 +9,6 @@ use crate::connection::Connection;
 use crate::consumer::registry::ConfigureConsumer;
 use crate::consumer::{ConsumerBuilder, ConsumerRegistry, Middleware};
 use crate::error::{Error, Result};
-use crate::logger::{Logger, TracingLogger};
 use crate::producer::PendingMessage;
 use crate::restart::{FileRestartSignalStore, RestartSignalStore};
 use crate::serializers::{JsonDeserializer, JsonSerializer, MessageDeserializer, MessageSerializer};
@@ -22,7 +21,6 @@ pub(crate) struct Services {
     pub(crate) config: Arc<KafkaConfig>,
     pub(crate) serializer: Arc<dyn MessageSerializer>,
     pub(crate) deserializer: Arc<dyn MessageDeserializer>,
-    pub(crate) logger: Arc<dyn Logger>,
     pub(crate) restart: Arc<dyn RestartSignalStore>,
     /// The middlewares every consumer goes through, before its own.
     pub(crate) consumer_middleware: Vec<Arc<dyn Middleware>>,
@@ -40,7 +38,6 @@ impl Services {
             config: Arc::new(config),
             serializer: Arc::new(JsonSerializer),
             deserializer: Arc::new(JsonDeserializer),
-            logger: Arc::new(TracingLogger),
             restart,
             consumer_middleware: Vec::new(),
             configure_consumers: Vec::new(),
@@ -110,16 +107,6 @@ impl Factory {
     /// Replace the default JSON deserializer with a shared deserializer.
     pub fn with_shared_deserializer(self, deserializer: Arc<dyn MessageDeserializer>) -> Self {
         self.map_services(|services| services.deserializer = deserializer)
-    }
-
-    /// Replace the default tracing logger.
-    pub fn with_logger(self, logger: impl Logger) -> Self {
-        self.with_shared_logger(Arc::new(logger))
-    }
-
-    /// Replace the default tracing logger with a shared logger.
-    pub fn with_shared_logger(self, logger: Arc<dyn Logger>) -> Self {
-        self.map_services(|services| services.logger = logger)
     }
 
     /// Replace the store of the consumer restart signal.
