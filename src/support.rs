@@ -242,7 +242,9 @@ pub(crate) struct FailureContext<'a> {
 /// error is reported in, instead of being added to the error, so the log line of the report
 /// carries the consumer, connection, group, topic, partition, offset and attempts. Outside an
 /// application, they are the fields of the logged event.
-pub(crate) fn report_failure(error: crate::error::HandlerError, context: &FailureContext<'_>) {
+///
+/// Returns false when the reporting rules of the application skipped the error.
+pub(crate) fn report_failure(error: crate::error::HandlerError, context: &FailureContext<'_>) -> bool {
     let message = context.message;
 
     if laravel::context::Context::current().is_some() {
@@ -259,7 +261,7 @@ pub(crate) fn report_failure(error: crate::error::HandlerError, context: &Failur
         );
         let _entered = span.enter();
 
-        laravel::report(error.to_report());
+        report_checked(error.to_report())
     } else {
         tracing::error!(
             target: "laravel_kafka",
@@ -272,7 +274,43 @@ pub(crate) fn report_failure(error: crate::error::HandlerError, context: &Failur
             attempts = message.attempts(),
             "{error}"
         );
+
+        true
     }
+}
+
+thread_local! {
+    /// Whether the error being reported on this thread reached the reporters of the application,
+    /// or `None` when no report is checked.
+    static REPORTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Registered by the service provider as a reporter of the application. The error handler only
+/// passes the errors its reporting rules let through to its reporters, synchronously, on the
+/// thread reporting them, which tells [`report_checked`] whether its error was reported.
+pub(crate) fn record_report(_error: &laravel::Error) {
+    REPORTED.with(|reported| {
+        if reported.get().is_some() {
+            reported.set(Some(true));
+        }
+    });
+}
+
+/// Report an error through the error handler of the current application, and return whether its
+/// reporting rules let it through. The error handler of Laravel for Rust has no way to ask this
+/// before reporting, so the reporter the service provider registers records it. Without the
+/// service provider, the error is taken as reported.
+fn report_checked(error: laravel::Error) -> bool {
+    if crate::provider::Runtime::with_current(|_, _| ()).is_none() {
+        laravel::report(error);
+
+        return true;
+    }
+
+    let previous = REPORTED.replace(Some(false));
+    laravel::report(error);
+
+    REPORTED.replace(previous) == Some(true)
 }
 
 #[cfg(test)]

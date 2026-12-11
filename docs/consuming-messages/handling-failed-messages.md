@@ -11,7 +11,7 @@ When a message handler returns an error, or the deserializer can't decode the me
 
 ## Default behavior
 
-Without a dead letter queue, the consumer stops when a message fails, and **the offset of the failed message is not committed**. The consumer is closed, leaving the consumer group, and `consume` returns an `Error::StoppedOnFailure`, which makes the `kafka:consume` command fail. It holds the `topic`, `partition` and `offset` of the failed message, and the original error as its `source`. The next consumer of the partition, including the same consumer once it is restarted, starts from the failed message, so failed messages are not lost.
+Without a dead letter queue, the consumer stops when a message fails, and **the offset of the failed message is not committed**. The consumer is closed, leaving the consumer group, and `consume` returns an `Error::StoppedOnFailure`, which makes the `kafka:consume` command fail. It holds the `topic`, `partition` and `offset` of the failed message, the original error as its `source`, and whether the consumer reported that error to the error handler of your application as `reported`, so it is not reported twice. The next consumer of the partition, including the same consumer once it is restarted, starts from the failed message, so failed messages are not lost.
 
 ```rust
 use laravel_kafka::{self as kafka, ConsumerMessage};

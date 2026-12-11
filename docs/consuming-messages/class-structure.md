@@ -148,6 +148,18 @@ The command accepts the following options:
 
 Like a queue worker, the command handles each message in a fresh application context, so values memoized with `laravel::once` or added to the context while handling a message never leak into the next one. It stops on Ctrl+C and `SIGTERM` after the message being handled, and fails when the consumer stops because of an error, for instance a [failed message](handling-failed-messages.md).
 
+Like `queue:work`, the command writes a line for each message, with its topic, partition and offset, the time since it was received, and its outcome: `DONE`, `RETRY` before each retry, `DLQ` when it was sent to the dead letter queue, `SKIPPED`, or `FAIL` when it stopped the consumer. It then writes why the consumer stopped. Only the messages of the consumer the command runs are written, not the ones of a consumer its handler runs. Use the `--quiet` option to write nothing but errors:
+
+```text
+Consuming `payments` on the `default` connection as the `payments` group. Press Ctrl+C to stop.
+payments-0@0 DONE  0.1ms
+payments-0@1 RETRY  0.1ms
+payments-0@1 DLQ  848.7ms
+Consumer stopped. No messages left.
+```
+
+When a failed message stops the consumer, the command writes the error and the error that caused it, and exits with status `1`. Use the `-v` option to write every error of the chain instead. The consumer already reported the failure to the error handler of your application, so the command does not report it again. When your application does not report the error of the message, for instance because of `dont_report`, the command reports the stop itself, so a stopped consumer always leaves a log entry. Any other error, such as one received from Kafka, was not reported, so the command returns it, and the console writes it with its causes and reports it, as it does for any command.
+
 The `kafka:consumers` command lists the registered consumers, with their handler, connection, group and topics:
 
 ```bash
@@ -234,6 +246,38 @@ async fn consume_my_topic(console: &mut Console, app: &Application) -> laravel::
 ```
 
 See [graceful shutdown](../advanced-usage/graceful-shutdown.md) for how `without_signal_handling` and `consume_until` work together. Without `with_application`, every message is handled in the context of the command.
+
+When a failed message stops the consumer, the consumer has reported its failure already, and the `reported` field of the returned `Error::StoppedOnFailure` is `true`. Returning that error from your command reports it a second time, so write it and return a failure status instead, as `kafka:consume` does:
+
+```rust
+use laravel::Application;
+use laravel::console::{Console, command};
+use laravel_kafka::{self as kafka, ConsumerMessage, Error};
+
+/// Consume Kafka messages from my-topic.
+#[command("consume:my-topic", long_running)]
+async fn consume_my_topic(console: &mut Console, app: &Application) -> laravel::Result<u8> {
+    let shutdown = console.trap_shutdown()?;
+
+    let consumer = kafka::consumer(["my-topic"])
+        .with_group_id("my-group")
+        .with_handler(|message: ConsumerMessage| async move {
+            // Handle your message here
+        })
+        .with_application(app)
+        .without_signal_handling()
+        .build()?;
+
+    match consumer.consume_until(async move { shutdown.wait().await }).await {
+        Ok(()) => Ok(0),
+        Err(error @ Error::StoppedOnFailure { reported: true, .. }) => {
+            console.error(error.to_string());
+            Ok(1)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+```
 
 ### Consumers outside an application
 

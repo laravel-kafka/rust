@@ -1284,3 +1284,287 @@ async fn an_invalid_security_protocol_stops_the_application_from_starting() {
 
     assert!(error.contains("KAFKA_SECURITY_PROTOCOL"), "{error}");
 }
+
+/// An order that can't be checked out, caused by an `InvalidOrder`.
+#[derive(Debug)]
+struct CheckoutFailed(InvalidOrder);
+
+impl std::fmt::Display for CheckoutFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The order can't be checked out")
+    }
+}
+
+impl std::error::Error for CheckoutFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Checks out orders, failing the ones marked as failing with `InvalidOrder`, or with a
+/// `CheckoutFailed` caused by it when the order asks for it.
+async fn check_out(message: ConsumerMessage) -> laravel::Result<()> {
+    match (message.body()["fail"] == true, message.body()["explain"] == true) {
+        (true, true) => Err(CheckoutFailed(InvalidOrder).into()),
+        (true, false) => Err(InvalidOrder.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Stops on the first order that fails.
+pub struct CheckOutOrders;
+
+#[consumer(name = "check_out_orders", topics = ["orders"], group = "orders")]
+impl CheckOutOrders {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        check_out(message).await
+    }
+}
+
+/// Retries a failed order once, then skips it.
+pub struct SkipInvalidOrders;
+
+#[consumer(name = "skip_invalid_orders", topics = ["orders"], group = "orders", retries = 1, backoff = 0.seconds())]
+impl SkipInvalidOrders {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        check_out(message).await
+    }
+
+    fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
+        builder.skip_failed_messages()
+    }
+}
+
+/// Sends a failed order to the dead letter queue.
+pub struct QueueInvalidOrders;
+
+#[consumer(name = "queue_invalid_orders", topics = ["orders"], group = "orders")]
+impl QueueInvalidOrders {
+    async fn handle(message: ConsumerMessage) -> laravel::Result<()> {
+        check_out(message).await
+    }
+
+    fn configure(builder: ConsumerBuilder) -> ConsumerBuilder {
+        builder.with_dlq_topic("orders-dlq")
+    }
+}
+
+/// The output of a command, with the run time of each message replaced by `<time>`.
+fn without_run_times(output: &str) -> String {
+    output
+        .lines()
+        .map(|line| match line.rsplit_once("  ") {
+            Some((start, time)) if time.ends_with('s') && time.starts_with(|c: char| c.is_ascii_digit()) => {
+                format!("{start}  <time>")
+            }
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn order_at(offset: i64) -> ConsumerMessage {
+    order(offset).with_offset(offset)
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_writes_a_line_for_each_message_and_why_the_consumer_stopped(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order_at(0), order_at(1)]);
+
+    let result = app.command("kafka:consume store_order").await;
+
+    result.assert_successful();
+    assert_eq!(result.output(), "");
+    assert_eq!(
+        without_run_times(result.error_output()),
+        "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+         orders-0@0 DONE  <time>\n\
+         orders-0@1 DONE  <time>\n\
+         Consumer stopped. No messages left."
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_writes_the_retries_and_the_skipped_messages(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(0), order_at(1)]);
+
+    let result = app.command("kafka:consume skip_invalid_orders").await;
+
+    result.assert_successful();
+    assert_eq!(
+        without_run_times(result.error_output()),
+        "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+         orders-0@0 RETRY  <time>\n\
+         orders-0@0 SKIPPED  <time>\n\
+         orders-0@1 DONE  <time>\n\
+         Consumer stopped. No messages left."
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_writes_the_messages_sent_to_the_dead_letter_queue(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([failing_order(0)]);
+
+    let result = app.command("kafka:consume queue_invalid_orders --max-messages=1").await;
+
+    result.assert_successful();
+    assert_eq!(
+        without_run_times(result.error_output()),
+        "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+         orders-0@0 DLQ  <time>\n\
+         Consumer stopped. Maximum messages reached."
+    );
+}
+
+#[laravel::test]
+async fn the_consume_command_fails_with_the_error_when_a_failed_message_stops_the_consumer() {
+    let (app, reports) = reporting_application(false);
+    let kafka = app.scope(async || kafka::fake()).await;
+    kafka.should_receive_messages([order_at(0), failing_order(1), order_at(2)]);
+
+    let result = app.command("kafka:consume check_out_orders").await;
+
+    result.assert_exit_code(1);
+    assert_eq!(result.output(), "");
+    assert_eq!(
+        without_run_times(result.error_output()),
+        "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+         orders-0@0 DONE  <time>\n\
+         orders-0@1 FAIL  <time>\n\
+         Consumer stopped. Consuming failed.\n\
+         Stopped consuming after the message at offset [1] of topic [orders] partition [0] failed, and its offset was not committed\n\
+         Caused by: The order is invalid"
+    );
+
+    // The consumer reported the failure, so the command does not report it again.
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].is::<InvalidOrder>(), "{:?}", reports[0]);
+}
+
+#[laravel::test]
+async fn the_consume_command_writes_every_cause_of_the_error_when_verbose() {
+    let (app, _reports) = reporting_application(false);
+    let explained = || failing_order(0).with_body(json!({ "fail": true, "explain": true }));
+    let kafka = app.scope(async || kafka::fake()).await;
+    kafka.should_receive_messages([explained()]);
+
+    let result = app.command("kafka:consume check_out_orders").await;
+
+    result.assert_exit_code(1);
+    assert!(
+        result.error_output().trim_end().ends_with(
+            "Stopped consuming after the message at offset [0] of topic [orders] partition [0] failed, and its offset was not committed\n\
+             Caused by: The order can't be checked out"
+        ),
+        "{}",
+        result.error_output()
+    );
+
+    let kafka = app.scope(async || kafka::fake()).await;
+    kafka.should_receive_messages([explained()]);
+
+    let result = app.command("kafka:consume check_out_orders -v").await;
+
+    result.assert_exit_code(1);
+    assert!(
+        result.error_output().trim_end().ends_with(
+            "Stopped consuming after the message at offset [0] of topic [orders] partition [0] failed, and its offset was not committed\n\
+             Caused by: The order can't be checked out\n\
+             Caused by: The order is invalid"
+        ),
+        "{}",
+        result.error_output()
+    );
+}
+
+#[laravel::test]
+async fn the_consume_command_reports_the_stop_when_the_application_does_not_report_the_failure() {
+    let (app, reports) = reporting_application(true);
+    let kafka = app.scope(async || kafka::fake()).await;
+    kafka.should_receive_messages([failing_order(0)]);
+
+    let result = app.command("kafka:consume check_out_orders").await;
+
+    // The stop is returned, so the console writes it with its causes, and reports it.
+    result.assert_exit_code(1);
+    assert_eq!(
+        without_run_times(result.error_output()),
+        "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+         orders-0@0 FAIL  <time>\n\
+         Consumer stopped. Consuming failed.\n\
+         Stopped consuming after the message at offset [0] of topic [orders] partition [0] failed, and its offset was not committed: The order is invalid"
+    );
+
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        matches!(
+            reports[0].downcast_ref::<laravel_kafka::Error>(),
+            Some(laravel_kafka::Error::StoppedOnFailure { reported: false, .. })
+        ),
+        "{:?}",
+        reports[0]
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_writes_each_message_once_when_it_runs_several_times(app: Application) {
+    // Each run gets a new fake, with one message.
+    for _ in 0..2 {
+        let kafka = kafka::fake();
+        kafka.should_receive_messages([order_at(0)]);
+
+        let result = app.command("kafka:consume store_order").await;
+
+        assert_eq!(
+            without_run_times(result.error_output()),
+            "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+             orders-0@0 DONE  <time>\n\
+             Consumer stopped. No messages left."
+        );
+    }
+}
+
+/// Runs another consumer for each order, which receives the same faked messages.
+#[consumer(topics = ["orders"], group = "orders")]
+pub async fn run_nested_consumer(_message: ConsumerMessage) -> laravel::Result<()> {
+    kafka::consumer(["orders"])
+        .with_handler(|_message: ConsumerMessage| async { laravel::Result::Ok(()) })
+        .build()?
+        .consume()
+        .await?;
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_writes_only_the_messages_of_its_consumer(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order_at(0)]);
+
+    let result = app.command("kafka:consume run_nested_consumer").await;
+
+    // The consumer the handler runs dispatches the same events, which are left out.
+    result.assert_successful();
+    assert_eq!(
+        without_run_times(result.error_output()),
+        "Consuming `orders` on the `default` connection as the `orders` group. Press Ctrl+C to stop.\n\
+         orders-0@0 DONE  <time>\n\
+         Consumer stopped. No messages left."
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn the_consume_command_writes_nothing_when_quiet(app: Application) {
+    let kafka = kafka::fake();
+    kafka.should_receive_messages([order_at(0)]);
+
+    app.command("kafka:consume store_order -q")
+        .await
+        .assert_successful()
+        .assert_no_output();
+}

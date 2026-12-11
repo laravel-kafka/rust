@@ -60,7 +60,7 @@ When Supervisor stops a process, it sends a `SIGTERM` signal, and the consumer f
 
 ### Restarting after failures
 
-When a message fails and there is no dead letter queue, the consumer stops and `kafka:consume` exits with an error, so the message is consumed again once the process is restarted. Supervisor considers a process that exits within `startsecs` seconds of starting as a failed start, and gives up on it after `startretries` failed starts. Keep `startsecs` low, so a consumer that stops on a failed message is restarted, and monitor the logs, since a message that always fails stops the consumer every time it is consumed.
+When a message fails and there is no dead letter queue, the consumer stops and `kafka:consume` writes the error and exits with status `1`, so the message is consumed again once the process is restarted. The failure is reported once, by the consumer, to the error handler of your application. Supervisor considers a process that exits within `startsecs` seconds of starting as a failed start, and gives up on it after `startretries` failed starts. Keep `startsecs` low, so a consumer that stops on a failed message is restarted, and monitor the logs, since a message that always fails stops the consumer every time it is consumed.
 
 ## Restarting consumers after deployments
 

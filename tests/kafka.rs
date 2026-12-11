@@ -589,11 +589,14 @@ async fn the_consumer_stops_on_failure_without_committing_the_failed_message() {
             partition,
             offset,
             source,
+            reported,
         } => {
             assert_eq!(failed_topic, &topic);
             assert_eq!(*partition, 0);
             assert_eq!(*offset, 1);
             assert_eq!(source.message(), "Unable to process the message");
+            // Outside an application, the failure is logged.
+            assert!(*reported);
         }
         error => panic!("Unexpected error: {error}"),
     }
