@@ -14,7 +14,7 @@ for id in [1, 2, 3] {
 }
 ```
 
-The messages are delivered in the background, and flushed regularly, see [running consumers in production](running-consumers-in-production.md#producers-in-long-running-processes). If you need to wait until all of them are delivered before moving on, call `kafka::flush().await`, which flushes every connection and returns the first delivery failure. To flush a single connection, call `flush` on it, and to get its producer, call `producer()` on it.
+The messages are delivered in the background, and flushed regularly, see [running consumers in production](running-consumers-in-production.md#producers-in-long-running-processes). If you need to wait until all of them are delivered before moving on, call `kafka::flush().await`, which flushes every connection, reports the messages Kafka did not deliver to your exception handler, and returns an error when a flush failed, for instance because it timed out. To flush a single connection, call `flush` on it, and to get its producer, call `producer()` on it.
 
 ```+parse
 <x-sponsors.request-sponsor/>

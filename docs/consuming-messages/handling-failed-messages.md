@@ -38,7 +38,7 @@ Failed messages can be retried before they are handled as failed. After that, th
 
 ## Messages published by the handler
 
-Delivering the messages a handler publishes is part of handling a message. Once the handler returns, the consumer waits until they are delivered. When Kafka does not deliver one of them, for instance because its topic name is invalid, the application is not allowed to write to that topic, the message is too large for the topic or it was not acknowledged within the `message.timeout.ms` producer option, the message fails as if the handler had returned the `Error::CouldNotPublishMessage` of the delivery, so its offset is not committed while the messages it published are lost. The `code` method of the `HandlerError` returns the librdkafka error code, and the error message names the topic of the message that was not delivered.
+Delivering the messages a handler publishes is part of handling a message. Once the handler returns, the consumer waits until they are delivered. When Kafka does not deliver one of them, for instance because its topic name is invalid, the application is not allowed to write to that topic, the message is too large for the topic or it was not acknowledged within the `message.timeout.ms` producer option, the message fails as if the handler had returned the `Error::MessageNotDelivered` of the delivery, so its offset is not committed while the messages it published are lost. The failure is not reported again when the messages are flushed, even when a flush runs before the handler returns, such as the one after a job the handler runs synchronously. The `code` method of the `HandlerError` returns the librdkafka error code, and the error message names the topic of the message that was not delivered.
 
 The failed message is then retried, sent to the dead letter queue, skipped or stops the consumer, like any other failed message. A retry calls the handler again, which publishes its messages again, including the ones delivered in a previous attempt, so their consumers may receive them twice.
 
@@ -46,7 +46,7 @@ When the messages are still waiting to be delivered after the flush timeout of t
 
 When the handler commits the message itself with `commit` or `commit_async`, the messages it published are delivered first, and the commit returns the same error, without committing, when one of them can't be delivered. The message fails even when the handler ignores that error.
 
-Only the messages published by the task running the handler, on any connection, are checked. Other tasks may publish on the same connections while the consumer handles a message, for instance the HTTP requests of the same application, and their failures don't fail the message, even when they are delivered at the same time. This also means that the messages published by a task the handler spawns, with `tokio::spawn` for instance, are not checked: they are still delivered before the offset is stored, but a failure to deliver one of them is only reported to your exception handler. Await the work in the handler itself for it to count. Messages published by the `failed` function of the handler, by the `on_message_failed` callbacks, or by listeners of events such as `MessageFailed`, are not checked either. Messages published in a [transaction](../producing-messages/configuring-producers.md#transactions) are not checked, as `transaction` already returns an error when one of them is not delivered, and a transaction that succeeds when it is retried must not fail the message.
+Only the messages published by the task running the handler, on any connection, are checked. Other tasks may publish on the same connections while the consumer handles a message, for instance the HTTP requests of the same application, and their failures don't fail the message, even when they are delivered at the same time. This also means that the messages published by a task the handler spawns, with `tokio::spawn` for instance, are not checked: they are still delivered before the offset is stored, but a failure to deliver one of them is only reported to your exception handler, as a `MessageNotDelivered` error. Await the work in the handler itself for it to count. Messages published by the `failed` function of the handler, by the `on_message_failed` callbacks, or by listeners of events such as `MessageFailed`, are not checked either. Messages published in a [transaction](../producing-messages/configuring-producers.md#transactions) are not checked, as `transaction` already returns an error when one of them is not delivered, and a transaction that succeeds when it is retried must not fail the message.
 
 To keep consuming when the messages a handler publishes can't be delivered, while stopping on other failures, skip them:
 
@@ -56,7 +56,7 @@ use laravel_kafka::{self as kafka, ConsumerMessage, Error, HandlerError};
 let consumer = kafka::consumer(["orders"])
     .with_group_id("orders-group")
     .skip_failed_messages_when(|error: &HandlerError| {
-        matches!(error.downcast_ref::<Error>(), Some(Error::CouldNotPublishMessage { .. }))
+        matches!(error.downcast_ref::<Error>(), Some(Error::MessageNotDelivered(_)))
     })
     .with_handler(|message: ConsumerMessage| async move {
         // Store the order and publish an invoice...

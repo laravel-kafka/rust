@@ -37,7 +37,7 @@ To follow a message across events and applications, use its [message id](../prod
 | `MessagePublished` | A message was queued on the producer. It is delivered in the background, so this does not mean Kafka received it. | `message`, the published `Message`, and `connection`. |
 | `MessageDelivered` | Kafka acknowledged a queued message. | `topic`, `partition`, `offset`, `key` (as bytes), `message_identifier` and `connection`. |
 | `MessageDeliveryFailed` | A queued message could not be delivered, for instance because its topic does not exist or it was not acknowledged in time. | `topic`, `partition`, `key` and `payload` (the bytes sent to Kafka, as the serializer encoded them), `headers`, `error_code`, `error`, `message_identifier` and `connection`. |
-| `CouldNotPublishMessage` | Flushing the producer failed, because a queued message could not be delivered. The error is also returned by the flush, or reported when the flush happens in the background. | `error_code`, `message` (the error message) and `connection`. |
+| `CouldNotPublishMessage` | Flushing the producer failed, for instance because queued messages were not acknowledged before the flush timeout, or a message published with `publish_sync` could not be delivered. The error is also returned by the flush or by `send`, or reported when the flush happens in the background. | `error_code`, `message` (the error message) and `connection`. |
 
 The `connection` of the producer events is the name of the connection the message was published on, so listeners can tell the clusters of an application apart, or publish a message again on the same one.
 

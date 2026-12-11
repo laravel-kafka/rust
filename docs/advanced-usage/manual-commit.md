@@ -88,7 +88,7 @@ Both methods accept:
 
 Asynchronous commits don't return the errors Kafka reports later. Listen to the `OffsetCommitFailed` [event](events.md), or register an [offset commit callback](../consuming-messages/configuring-consumer-options.md#configuration-callbacks) with `on_offset_commit`, to find out about failures.
 
-Messages published while handling a message are flushed before each commit, so they are delivered before the consumed message is committed. When Kafka does not deliver one of the messages the handler published, the commit returns an `Error::CouldNotPublishMessage` without committing, and the message fails even when the handler ignores the error, see [messages published by the handler](../consuming-messages/handling-failed-messages.md#messages-published-by-the-handler). Commits go through the [committer](custom-committers.md) of the consumer. A commit without any new offset is ignored, and committing from a consumer that is not consuming returns an error.
+Messages published while handling a message are flushed before each commit, so they are delivered before the consumed message is committed. When Kafka does not deliver one of the messages the handler published, the commit returns an `Error::MessageNotDelivered` without committing, and the message fails even when the handler ignores the error, see [messages published by the handler](../consuming-messages/handling-failed-messages.md#messages-published-by-the-handler). Commits go through the [committer](custom-committers.md) of the consumer. A commit without any new offset is ignored, and committing from a consumer that is not consuming returns an error.
 
 ## Committing groups of messages
 
