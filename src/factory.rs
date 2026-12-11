@@ -267,7 +267,11 @@ impl Factory {
     }
 
     /// Wait until every message published through the connections of this factory is delivered.
-    /// Every connection is flushed, and the first failure is returned.
+    ///
+    /// Every connection is flushed, even when one of them fails, and each message Kafka did not
+    /// deliver is reported to the application's error handler as a
+    /// [`MessageNotDelivered`](crate::error::MessageNotDelivered) error, see [`Producer::flush`](crate::Producer::flush).
+    /// Only the first flush that failed, such as one that timed out, is returned.
     pub async fn flush(&self) -> Result<()> {
         let connections: Vec<Connection> = self
             .connections

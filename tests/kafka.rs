@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use laravel_kafka::error::MessageNotDelivered;
 use laravel_kafka::events::{
     ConsumerStopped, CouldNotPublishMessage, MessageConsumed, MessageDelivered, MessageDeliveryFailed,
     MessagePublished, MessageSentToDlq, OffsetsCommitted, PartitionsAssigned, PartitionsRevoked, PublishingMessage,
@@ -105,6 +106,39 @@ fn application() -> laravel::Application {
     laravel::Application::configure()
         .replace_env(laravel::config::Env::default())
         .create()
+}
+
+/// The errors an application reports, recorded by its error handler.
+#[derive(Clone, Default)]
+struct Reports(Arc<Mutex<Vec<laravel::Error>>>);
+
+impl Reports {
+    fn all(&self) -> Vec<laravel::Error> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// The reported messages Kafka did not deliver.
+    fn undelivered(&self) -> Vec<MessageNotDelivered> {
+        self.all()
+            .iter()
+            .filter_map(|error| error.downcast_ref::<MessageNotDelivered>().cloned())
+            .collect()
+    }
+}
+
+/// Like [`application`], recording the errors it reports.
+fn reporting_application() -> (laravel::Application, Reports) {
+    let reports = Reports::default();
+    let recorded = reports.clone();
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| recorded.0.lock().unwrap().push(error.clone()));
+        })
+        .create();
+
+    (app, reports)
 }
 
 fn uuid() -> String {
@@ -783,23 +817,111 @@ async fn delivery_events_are_dispatched_by_the_time_flush_returns() {
 }
 
 #[tokio::test]
-async fn flush_returns_the_first_delivery_failure_once() {
+async fn flush_reports_each_message_kafka_does_not_deliver_once() {
+    use laravel_kafka::rdkafka::error::RDKafkaErrorCode;
+
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
-    let app = application();
+    let invoices = cluster.rejecting_topic();
+    let (app, reports) = reporting_application();
 
     app.scope(async || {
         let events = laravel::event::fake();
-        cluster.cluster.request_errors(
-            laravel_kafka::rdkafka::types::RDKafkaApiKey::Produce,
-            &[laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_RECORD],
+
+        for id in 0..2 {
+            cluster
+                .factory
+                .publish(&invoices)
+                .with_key(format!("order-{id}"))
+                .with_header("x-source", "checkout")
+                .with_body(json!({ "id": id }))
+                .send()
+                .await
+                .unwrap();
+        }
+        cluster.publish(&topic, 1).await;
+
+        // The flush succeeded, so it returns nothing, and the undelivered messages are reported.
+        cluster.factory.flush().await.unwrap();
+
+        let undelivered = reports.undelivered();
+        assert_eq!(reports.all().len(), 2);
+        assert_eq!(
+            undelivered
+                .iter()
+                .map(|failure| failure.key.clone())
+                .collect::<Vec<_>>(),
+            vec![Some(b"order-0".to_vec()), Some(b"order-1".to_vec())]
         );
 
+        let failure = &undelivered[0];
+        assert_eq!(failure.connection, "default");
+        assert_eq!(failure.topic, invoices);
+        assert_eq!(failure.code, Some(RDKafkaErrorCode::TopicAuthorizationFailed));
+        assert!(failure.message_id.is_some());
+        assert!(failure.to_string().contains(&format!("[{invoices}]")), "{failure}");
+        assert_eq!(
+            failure.context().get("message_id"),
+            failure.message_id.as_ref(),
+            "The context holds the message id"
+        );
+        assert_eq!(failure.context().get("key").map(String::as_str), Some("order-0"));
+
+        events
+            .assert_dispatched_where::<MessageDeliveryFailed>(|event| {
+                event.topic == invoices
+                    && event.key.as_deref() == Some(b"order-0".as_slice())
+                    && event.payload.is_some()
+                    && event.headers.get("x-source").map(String::as_str) == Some("checkout")
+                    && event.message_identifier == failure.message_id
+            })
+            .assert_not_dispatched::<CouldNotPublishMessage>();
+
+        // Each failure is reported once.
+        cluster.factory.flush().await.unwrap();
+        assert_eq!(reports.all().len(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn messages_kafka_does_not_deliver_are_logged_outside_an_application() {
+    let cluster = Cluster::new();
+    let invoices = cluster.rejecting_topic();
+
+    cluster
+        .factory
+        .publish(&invoices)
+        .with_body(json!({"id": 1}))
+        .send()
+        .await
+        .unwrap();
+
+    cluster.factory.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_that_fails_to_flush_does_not_keep_the_others_from_being_flushed_and_reported() {
+    use laravel_kafka::rdkafka::error::RDKafkaErrorCode;
+
+    let cluster = Cluster::new();
+    let invoices = cluster.rejecting_topic();
+    let (app, reports) = reporting_application();
+
+    app.scope(async || {
+        // The unreachable connection is flushed first, and times out.
         cluster
             .factory
-            .publish(&topic)
-            .with_key("order-1")
-            .with_header("x-source", "checkout")
+            .connection("unreachable")
+            .publish("audit")
+            .with_body(json!({"id": 1}))
+            .send()
+            .await
+            .unwrap();
+        cluster
+            .factory
+            .connection("billing")
+            .publish(&invoices)
             .with_body(json!({"id": 1}))
             .send()
             .await
@@ -807,19 +929,54 @@ async fn flush_returns_the_first_delivery_failure_once() {
 
         let error = cluster.factory.flush().await.unwrap_err();
         assert!(matches!(error, Error::CouldNotPublishMessage { .. }), "{error}");
+        assert_eq!(error.kafka_error_code(), Some(RDKafkaErrorCode::OperationTimedOut));
 
-        events
-            .assert_dispatched_where::<MessageDeliveryFailed>(|event| {
-                event.topic == topic
-                    && event.key.as_deref() == Some(b"order-1".as_slice())
-                    && event.payload.is_some()
-                    && event.headers.get("x-source").map(String::as_str) == Some("checkout")
-                    && event.message_identifier.is_some()
+        let undelivered = reports.undelivered();
+        assert_eq!(undelivered.len(), 1);
+        assert_eq!(undelivered[0].connection, "billing");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn messages_the_handler_publishes_are_not_reported_even_when_flushed_while_it_runs() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let invoices = cluster.rejecting_topic();
+    cluster.publish(&topic, 1).await;
+    let (app, reports) = reporting_application();
+
+    app.scope(async || {
+        let factory = cluster.factory.clone();
+        let published_to = invoices.clone();
+
+        let error = cluster
+            .consumer([topic.as_str()])
+            .stop_after_seconds(20)
+            .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {
+                let factory = factory.clone();
+                let invoices = published_to.clone();
+                async move {
+                    factory.publish(&invoices).with_body(json!({"order": 1})).send().await?;
+
+                    // Like a job the handler runs synchronously, which flushes the producers.
+                    factory.flush().await?;
+                    Ok(())
+                }
             })
-            .assert_dispatched_times::<CouldNotPublishMessage>(1);
+            .build()
+            .unwrap()
+            .consume()
+            .await
+            .unwrap_err();
 
-        // The failure was returned, so the next flush succeeds.
+        let Error::StoppedOnFailure { source, .. } = &error else {
+            panic!("Unexpected error: {error}");
+        };
+        assert!(delivery_failure(source).0.contains(&invoices));
+
         cluster.factory.flush().await.unwrap();
+        assert!(reports.undelivered().is_empty());
     })
     .await;
 }
@@ -992,11 +1149,16 @@ async fn a_cancelled_synchronous_send_leaves_its_failure_for_the_next_flush() {
         .broker_round_trip_time(1, Duration::from_millis(500))
         .unwrap();
 
-    let send = cluster.factory.publish_sync(&topic).with_body(json!({"id": 1})).send();
-    assert!(tokio::time::timeout(Duration::from_millis(50), send).await.is_err());
+    let (app, reports) = reporting_application();
 
-    let error = cluster.factory.flush().await.unwrap_err();
-    assert!(matches!(error, Error::CouldNotPublishMessage { .. }), "{error}");
+    app.scope(async || {
+        let send = cluster.factory.publish_sync(&topic).with_body(json!({"id": 1})).send();
+        assert!(tokio::time::timeout(Duration::from_millis(50), send).await.is_err());
+
+        cluster.factory.flush().await.unwrap();
+        assert_eq!(reports.undelivered().len(), 1);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1009,25 +1171,34 @@ async fn messages_published_synchronously_return_their_own_delivery_failure() {
         &[laravel_kafka::rdkafka::types::RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_RECORD],
     );
 
-    let error = cluster
-        .factory
-        .publish_sync(&topic)
-        .with_body(json!({"id": 1}))
-        .send()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::CouldNotPublishMessage { .. }), "{error}");
+    let (app, reports) = reporting_application();
 
-    // The failure was returned to the sender, not to the next flush.
-    cluster.factory.flush().await.unwrap();
+    app.scope(async || {
+        let error = cluster
+            .factory
+            .publish_sync(&topic)
+            .with_body(json!({"id": 1}))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::MessageNotDelivered(failure) if failure.topic == topic),
+            "{error}"
+        );
 
-    cluster
-        .factory
-        .publish_sync(&topic)
-        .with_body(json!({"id": 2}))
-        .send()
-        .await
-        .unwrap();
+        // The failure was returned to the sender, so the next flush does not report it.
+        cluster.factory.flush().await.unwrap();
+        assert!(reports.all().is_empty());
+
+        cluster
+            .factory
+            .publish_sync(&topic)
+            .with_body(json!({"id": 2}))
+            .send()
+            .await
+            .unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1870,10 +2041,11 @@ async fn partition_and_commit_events_are_dispatched() {
     assert!(consumer.assigned_partitions().is_empty());
 }
 
-/// The delivery failure a handler error holds.
-fn delivery_failure(error: &HandlerError) -> (&str, Option<laravel_kafka::rdkafka::error::RDKafkaErrorCode>) {
+/// The delivery failure a handler error holds, as its message and code.
+fn delivery_failure(error: &HandlerError) -> (String, Option<laravel_kafka::rdkafka::error::RDKafkaErrorCode>) {
     match error.downcast_ref::<Error>() {
-        Some(Error::CouldNotPublishMessage { message, code }) => (message.as_str(), *code),
+        Some(Error::CouldNotPublishMessage { message, code }) => (message.clone(), *code),
+        Some(Error::MessageNotDelivered(failure)) => (failure.to_string(), failure.code),
         _ => panic!("Unexpected error: {}", error.message()),
     }
 }
@@ -1909,6 +2081,10 @@ async fn a_message_whose_published_message_is_not_delivered_stops_the_consumer_w
     let Error::StoppedOnFailure { offset: 0, source, .. } = &error else {
         panic!("Unexpected error: {error}");
     };
+    assert!(matches!(
+        source.downcast_ref::<Error>(),
+        Some(Error::MessageNotDelivered(_))
+    ));
     let (message, code) = delivery_failure(source);
     assert_eq!(code, Some(RDKafkaErrorCode::TopicAuthorizationFailed));
     assert!(message.contains(&format!("[{invoices}]")), "{message}");
@@ -1997,7 +2173,7 @@ async fn a_message_not_delivered_on_another_connection_fails_the_message() {
         .stop_after_seconds(20)
         .skip_failed_messages_when(move |error| {
             let (message, _) = delivery_failure(error);
-            recorded.lock().unwrap().push(message.to_owned());
+            recorded.lock().unwrap().push(message);
             true
         })
         .with_handler(move |_message: ConsumerMessage, _consumer: Consumer| {

@@ -17,7 +17,7 @@ use rdkafka::producer::DeliveryResult;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::context::{DeliveryReport, DeliveryReportCallback};
-use crate::error::{Error, Result};
+use crate::error::{Error, MessageNotDelivered};
 use crate::events::{MessageDelivered, MessageDeliveryFailed};
 use crate::message::{Headers, Message};
 use crate::producer::Producer;
@@ -31,10 +31,13 @@ use crate::producer::Producer;
 pub struct DeliveryOpaque {
     message_id: Option<String>,
     context: Option<Context>,
-    waiter: Option<oneshot::Sender<Result<()>>>,
+    waiter: Option<oneshot::Sender<Delivery>>,
     generation: Option<u64>,
     attempt: Option<Weak<HandlingAttemptFailure>>,
 }
+
+/// What the delivery report of a message published synchronously tells its sender.
+pub(crate) type Delivery = std::result::Result<(), MessageNotDelivered>;
 
 impl DeliveryOpaque {
     pub(crate) fn generation(&self) -> Option<u64> {
@@ -48,8 +51,8 @@ enum Item {
     /// A context to drop on the dispatching task rather than on the polling thread, since it may
     /// hold the last reference to the application owning the producer.
     Release(Context),
-    /// Answered once every item queued before it is handled, with the first failure when asked.
-    Barrier(oneshot::Sender<TakenFailure>, bool),
+    /// Answered once every item queued before it is handled, with the failures when asked.
+    Barrier(oneshot::Sender<TakenFailures>, bool),
 }
 
 tokio::task_local! {
@@ -86,20 +89,18 @@ pub(crate) enum Undelivered {
     Failed(Error),
 }
 
-/// The first delivery failure of a message tracked by an attempt, as the message and code of an
-/// [`Error::CouldNotPublishMessage`]. Delivery reports only hold a weak reference to it, so the
-/// attempt, and the producers it holds, are never dropped on the polling thread of a producer.
+/// The first delivery failure of a message tracked by an attempt. Delivery reports only hold a
+/// weak reference to it, so the attempt, and the producers it holds, are never dropped on the
+/// polling thread of a producer.
 #[derive(Default)]
-pub(crate) struct HandlingAttemptFailure(Mutex<Option<(String, Option<RDKafkaErrorCode>)>>);
+pub(crate) struct HandlingAttemptFailure(Mutex<Option<MessageNotDelivered>>);
 
 impl HandlingAttemptFailure {
-    fn record(&self, error: &Error) {
-        if let Error::CouldNotPublishMessage { message, code } = error {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert_with(|| (message.clone(), *code));
-        }
+    fn record(&self, failure: &MessageNotDelivered) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| failure.clone());
     }
 }
 
@@ -147,59 +148,59 @@ impl HandlingAttempt {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .map(|(message, code)| Error::CouldNotPublishMessage { message, code })
+            .map(Error::from)
     }
 }
 
-type FailureSlot = Arc<Mutex<Option<Error>>>;
+/// The delivery failures waiting to be reported by the next flush, in the order they were
+/// reported by librdkafka.
+type FailureSlot = Arc<Mutex<Vec<MessageNotDelivered>>>;
 
-/// A failure to return from the next flush, recorded when dropped: once its event is dispatched,
+/// A failure to report on the next flush, recorded when dropped: once its event is dispatched,
 /// or when the dispatching task stops before.
 struct Unrecorded {
-    error: Option<Error>,
-    failure: FailureSlot,
+    failure: Option<MessageNotDelivered>,
+    failures: FailureSlot,
 }
 
 impl Drop for Unrecorded {
     fn drop(&mut self) {
-        if let Some(error) = self.error.take() {
-            record(&self.failure, error);
+        if let Some(failure) = self.failure.take() {
+            record(&self.failures, failure);
         }
     }
 }
 
-/// A failure taken by a flush. It is given back, ahead of any later failure, unless the flush
-/// returns it, so a cancelled flush does not lose it.
-pub(crate) struct TakenFailure {
-    error: Option<Error>,
-    failure: FailureSlot,
+/// The failures taken by a flush. They are given back, ahead of any later failure, unless the
+/// flush reports them, so a cancelled flush does not lose them.
+pub(crate) struct TakenFailures {
+    taken: Vec<MessageNotDelivered>,
+    failures: FailureSlot,
 }
 
-impl TakenFailure {
-    fn take(failure: &FailureSlot, take: bool) -> Self {
+impl TakenFailures {
+    fn take(failures: &FailureSlot, take: bool) -> Self {
         Self {
-            error: if take {
-                failure.lock().unwrap_or_else(PoisonError::into_inner).take()
+            taken: if take {
+                std::mem::take(&mut *failures.lock().unwrap_or_else(PoisonError::into_inner))
             } else {
-                None
+                Vec::new()
             },
-            failure: failure.clone(),
+            failures: failures.clone(),
         }
     }
 
-    pub(crate) fn error(&self) -> Option<&Error> {
-        self.error.as_ref()
-    }
-
-    pub(crate) fn into_error(mut self) -> Option<Error> {
-        self.error.take()
+    pub(crate) fn into_failures(mut self) -> Vec<MessageNotDelivered> {
+        std::mem::take(&mut self.taken)
     }
 }
 
-impl Drop for TakenFailure {
+impl Drop for TakenFailures {
     fn drop(&mut self) {
-        if let Some(error) = self.error.take() {
-            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        if !self.taken.is_empty() {
+            let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+            let later = std::mem::replace(&mut *failures, std::mem::take(&mut self.taken));
+            failures.extend(later);
         }
     }
 }
@@ -219,7 +220,7 @@ pub(crate) struct Deliveries {
     report_only_errors: bool,
     /// Whether the producer has a `transactional.id`, so it only publishes inside transactions.
     transactional: bool,
-    failure: FailureSlot,
+    failures: FailureSlot,
     events: Mutex<Option<mpsc::UnboundedSender<Item>>>,
     generations: Mutex<Generations>,
 }
@@ -229,7 +230,7 @@ impl Deliveries {
     /// successful deliveries are neither reported nor dispatched. librdkafka must still report
     /// them, so the producer can release what it attached to each message.
     ///
-    /// The delivery failures of a `transactional` producer are not returned by a flush, as
+    /// The delivery failures of a `transactional` producer are not reported by a flush, as
     /// committing the transaction fails when one of its messages is not delivered.
     pub(crate) fn new(
         connection: &str,
@@ -242,7 +243,7 @@ impl Deliveries {
             report,
             report_only_errors,
             transactional,
-            failure: Arc::default(),
+            failures: Arc::default(),
             events: Mutex::new(None),
             generations: Mutex::default(),
         }
@@ -254,7 +255,7 @@ impl Deliveries {
     pub(crate) fn opaque(
         &self,
         message: &Message,
-        waiter: Option<oneshot::Sender<Result<()>>>,
+        waiter: Option<oneshot::Sender<Delivery>>,
         attempt: Option<Weak<HandlingAttemptFailure>>,
     ) -> Box<DeliveryOpaque> {
         let context = Context::current().filter(|_| self.start_dispatching());
@@ -267,7 +268,7 @@ impl Deliveries {
         };
 
         Box::new(DeliveryOpaque {
-            message_id: context.as_ref().and_then(|_| message.message_id().map(str::to_owned)),
+            message_id: message.message_id().map(str::to_owned),
             context,
             waiter,
             generation: Some(generation),
@@ -316,7 +317,7 @@ impl Deliveries {
         };
 
         let (sender, receiver) = mpsc::unbounded_channel();
-        runtime.spawn(DISPATCHING.scope((), dispatch_events(receiver, self.failure.clone())));
+        runtime.spawn(DISPATCHING.scope((), dispatch_events(receiver, self.failures.clone())));
         *events = Some(sender);
 
         true
@@ -375,12 +376,18 @@ impl Deliveries {
                 }
             }
             Err((error, message)) => {
-                let error = Error::CouldNotPublishMessage {
-                    message: format!("Delivery to [{}] failed: {error}", message.topic()),
+                let partition = (message.partition() >= 0).then_some(message.partition());
+                let failure = MessageNotDelivered {
+                    connection: self.connection.clone(),
+                    topic: message.topic().to_owned(),
+                    partition,
+                    key: message.key().map(<[u8]>::to_vec),
+                    message_id: message_id.clone(),
                     code: error.rdkafka_error_code(),
+                    error: error.to_string(),
                 };
-                let error_code = error.kafka_error_code().map(|code| code as i32);
-                let error_text = error.to_string();
+                let error_code = failure.code.map(|code| code as i32);
+                let error_text = failure.to_string();
 
                 self.report(DeliveryReport {
                     topic: message.topic().to_owned(),
@@ -390,41 +397,41 @@ impl Deliveries {
                 });
 
                 // A message sent synchronously reports its failure to its sender, once its event
-                // is queued. Every other failure is returned by the next flush, except for the
+                // is queued. Every other failure is reported by the next flush, except for the
                 // messages published in a transaction, whose commit fails instead, including the
                 // messages a transaction abort purged, and for messages sent directly through
                 // the rdkafka producer, which only the delivery report callback receives.
                 let purged = matches!(
-                    error.kafka_error_code(),
+                    failure.code,
                     Some(RDKafkaErrorCode::PurgeQueue | RDKafkaErrorCode::PurgeInflight)
                 );
 
                 // The failure of a message published while a consumer handles a message fails
-                // that attempt instead, so it is not returned by a flush, which may run in
+                // that attempt instead, so it is not reported by a flush, which may run in
                 // another task. When the attempt already ended, it is handled like any other.
                 let attempt = attempt.and_then(|attempt| attempt.upgrade()).filter(|_| !purged);
 
                 if let Some(attempt) = &attempt {
-                    attempt.record(&error);
+                    attempt.record(&failure);
                 }
 
                 let recorded = generation.is_some() && !purged && !self.transactional && attempt.is_none();
 
                 let (unrecorded, waiter) = match waiter {
-                    Some(waiter) => (None, Some((waiter, error))),
-                    None => (recorded.then_some(error), None),
+                    Some(waiter) => (None, Some((waiter, failure))),
+                    None => (recorded.then_some(failure), None),
                 };
 
                 let unrecorded = Unrecorded {
-                    error: unrecorded,
-                    failure: self.failure.clone(),
+                    failure: unrecorded,
+                    failures: self.failures.clone(),
                 };
 
                 match context {
                     Some(context) => {
                         let event = MessageDeliveryFailed {
                             topic: message.topic().to_owned(),
-                            partition: (message.partition() >= 0).then_some(message.partition()),
+                            partition,
                             key: message.key().map(<[u8]>::to_vec),
                             payload: message.payload().map(<[u8]>::to_vec),
                             headers: headers(message),
@@ -439,28 +446,28 @@ impl Deliveries {
                     None => drop(unrecorded),
                 }
 
-                if let Some((waiter, error)) = waiter
-                    && let Err(Err(error)) = waiter.send(Err(error))
+                if let Some((waiter, failure)) = waiter
+                    && let Err(Err(failure)) = waiter.send(Err(failure))
                     && recorded
                 {
-                    self.record_failure(error);
+                    self.record_failure(failure);
                 }
             }
         }
     }
 
-    pub(crate) fn record_failure(&self, error: Error) {
-        record(&self.failure, error);
+    pub(crate) fn record_failure(&self, failure: MessageNotDelivered) {
+        record(&self.failures, failure);
     }
 
     /// Wait until the events of every delivery handled so far are dispatched. With `take`, the
-    /// first failure recorded by then is returned, and later failures are left for the next call.
+    /// failures recorded by then are returned, and later failures are left for the next call.
     ///
     /// A listener of delivery events does not wait, since events may be queued behind its own,
     /// so a listener flushing a producer gets no guarantee about the dispatch of its events.
-    pub(crate) async fn settle(&self, take: bool) -> TakenFailure {
+    pub(crate) async fn settle(&self, take: bool) -> TakenFailures {
         if DISPATCHING.try_with(|()| ()).is_ok() {
-            return TakenFailure::take(&self.failure, take);
+            return TakenFailures::take(&self.failures, take);
         }
 
         let (sender, receiver) = oneshot::channel();
@@ -472,7 +479,7 @@ impl Deliveries {
         }
 
         // The dispatching task stopped, recording the failures it held.
-        TakenFailure::take(&self.failure, take)
+        TakenFailures::take(&self.failures, take)
     }
 
     fn report(&self, report: DeliveryReport) {
@@ -504,7 +511,7 @@ impl Deliveries {
     }
 }
 
-async fn dispatch_events(mut receiver: mpsc::UnboundedReceiver<Item>, failure: FailureSlot) {
+async fn dispatch_events(mut receiver: mpsc::UnboundedReceiver<Item>, failures: FailureSlot) {
     while let Some(item) = receiver.recv().await {
         match item {
             Item::Delivered(event, context) => dispatch(context, event).await,
@@ -516,7 +523,7 @@ async fn dispatch_events(mut receiver: mpsc::UnboundedReceiver<Item>, failure: F
             Item::Release(context) => drop(context),
             Item::Barrier(waiter, take) => {
                 // A failure the flush does not receive is given back when dropped.
-                let _ = waiter.send(TakenFailure::take(&failure, take));
+                let _ = waiter.send(TakenFailures::take(&failures, take));
             }
         }
     }
@@ -534,11 +541,8 @@ async fn dispatch<E: crate::events::Event + Clone>(context: Context, event: E) {
     }
 }
 
-fn record(failure: &FailureSlot, error: Error) {
-    failure
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert(error);
+fn record(failures: &FailureSlot, failure: MessageNotDelivered) {
+    failures.lock().unwrap_or_else(PoisonError::into_inner).push(failure);
 }
 
 fn headers(message: &impl rdkafka::message::Message) -> Headers {
@@ -583,20 +587,83 @@ mod tests {
         let attempt = HandlingAttempt::default();
         assert!(attempt.failure().is_none());
 
-        let failure = |message: &str| Error::CouldNotPublishMessage {
-            message: message.into(),
+        let failure = |topic: &str| MessageNotDelivered {
+            connection: "default".into(),
+            topic: topic.into(),
+            partition: Some(0),
+            key: None,
+            message_id: None,
             code: Some(RDKafkaErrorCode::TopicAuthorizationFailed),
+            error: "Topic authorization failed".into(),
         };
 
         attempt.failure.record(&failure("first"));
         attempt.failure.record(&failure("second"));
 
         match attempt.failure() {
-            Some(Error::CouldNotPublishMessage { message, code }) => {
-                assert_eq!(message, "first");
-                assert_eq!(code, Some(RDKafkaErrorCode::TopicAuthorizationFailed));
+            Some(Error::MessageNotDelivered(failure)) => {
+                assert_eq!(failure.topic, "first");
+                assert_eq!(failure.code, Some(RDKafkaErrorCode::TopicAuthorizationFailed));
             }
             failure => panic!("Unexpected failure: {failure:?}"),
         }
+    }
+
+    fn failure(topic: &str) -> MessageNotDelivered {
+        MessageNotDelivered {
+            connection: "default".into(),
+            topic: topic.into(),
+            partition: None,
+            key: None,
+            message_id: None,
+            code: None,
+            error: "Message timed out".into(),
+        }
+    }
+
+    fn topics(failures: &[MessageNotDelivered]) -> Vec<&str> {
+        failures.iter().map(|failure| failure.topic.as_str()).collect()
+    }
+
+    #[test]
+    fn every_failure_is_taken_once_in_the_order_it_was_recorded() {
+        let failures = FailureSlot::default();
+        record(&failures, failure("first"));
+        record(&failures, failure("second"));
+
+        assert!(TakenFailures::take(&failures, false).into_failures().is_empty());
+
+        let taken = TakenFailures::take(&failures, true).into_failures();
+        assert_eq!(topics(&taken), ["first", "second"]);
+        assert!(TakenFailures::take(&failures, true).into_failures().is_empty());
+    }
+
+    #[test]
+    fn failures_a_flush_did_not_report_are_given_back_ahead_of_later_ones() {
+        let failures = FailureSlot::default();
+        record(&failures, failure("first"));
+
+        // A cancelled flush drops the failures it took without reporting them.
+        let taken = TakenFailures::take(&failures, true);
+        record(&failures, failure("second"));
+        drop(taken);
+
+        assert_eq!(
+            topics(&TakenFailures::take(&failures, true).into_failures()),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn a_failure_is_recorded_once_its_event_is_dispatched() {
+        let failures = FailureSlot::default();
+        let unrecorded = Unrecorded {
+            failure: Some(failure("first")),
+            failures: failures.clone(),
+        };
+
+        assert!(failures.lock().unwrap().is_empty());
+        drop(unrecorded);
+        assert_eq!(failures.lock().unwrap().len(), 1);
     }
 }
