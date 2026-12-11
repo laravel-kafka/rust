@@ -224,9 +224,9 @@ impl Connection {
     /// Run the callback in a transaction, so the messages it publishes through this connection
     /// are delivered all together, or not at all.
     ///
-    /// Retriable errors beginning or committing the transaction are retried, and when Kafka
-    /// requires the transaction to be aborted, it is aborted and the callback runs again, up to
-    /// the given number of attempts. When the callback fails, the transaction is aborted. After
+    /// Retriable errors beginning, committing or aborting the transaction are retried, and when
+    /// Kafka requires the transaction to be aborted, it is aborted and the callback runs again, up
+    /// to the given number of attempts. When the callback fails, the transaction is aborted. After
     /// a fatal error, such as the producer being fenced off by a newer one using the same
     /// `transactional.id`, the error is returned without aborting, as the producer can't be used
     /// anymore, and the next message or transaction on this connection uses a new producer.
@@ -297,7 +297,7 @@ impl Connection {
                 Err(error) => {
                     // After a fatal error, there is no transaction left to abort.
                     if !producer.has_fatal_error() {
-                        Self::abort(producer).await;
+                        Self::abort(producer, attempts).await;
                     }
 
                     return Err(error);
@@ -313,10 +313,10 @@ impl Connection {
                 Err(error) if producer.has_fatal_error() => return Err(error.into()),
                 Err(error @ Error::TransactionShouldBeAborted(_)) if attempt < attempts => {
                     tracing::warn!(target: "laravel_kafka", connection = self.name(), %error, "Retrying an aborted Kafka transaction");
-                    Self::abort(producer).await;
+                    Self::abort(producer, attempts).await;
                 }
                 Err(error) => {
-                    Self::abort(producer).await;
+                    Self::abort(producer, attempts).await;
                     return Err(error.into());
                 }
             }
@@ -325,9 +325,10 @@ impl Connection {
         unreachable!("the transaction loop returns")
     }
 
-    /// Abort the transaction, reporting a failure to do so instead of hiding the error that caused it.
-    async fn abort(producer: &Producer) {
-        if let Err(error) = producer.abort_transaction(TRANSACTION_TIMEOUT).await {
+    /// Abort the transaction, retrying retriable errors, and reporting a failure to do so instead
+    /// of hiding the error that caused it.
+    async fn abort(producer: &Producer, attempts: u32) {
+        if let Err(error) = retrying(attempts, || producer.abort_transaction(TRANSACTION_TIMEOUT)).await {
             crate::support::report(&error);
         }
     }

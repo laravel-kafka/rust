@@ -1228,6 +1228,43 @@ async fn transaction_errors_that_are_not_fatal_keep_the_producer() {
 }
 
 #[tokio::test]
+async fn retriable_errors_aborting_a_transaction_are_retried() {
+    use laravel_kafka::rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let connection = cluster.factory.connection("transactional");
+
+    // The first transaction initializes the producer transactions.
+    connection
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+
+    // The coordinator keeps loading for longer than a single attempt waits for it.
+    let loading = [RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS; 6];
+    cluster.cluster.request_errors(RDKafkaApiKey::EndTxn, &loading);
+
+    let error = connection
+        .transaction(10, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+            // The partition is added to the transaction, so the abort is sent to the coordinator.
+            connection.flush().await?;
+
+            Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "rolled back");
+
+    // The transaction was aborted, so the next one begins.
+    connection
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn messages_are_published_in_transactions() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
