@@ -681,3 +681,70 @@ async fn transactions_can_not_be_nested() {
         .unwrap();
     assert_eq!(done, "done");
 }
+
+#[tokio::test]
+async fn faked_transactional_connections_only_publish_inside_a_transaction() {
+    let fake = kafka::fake();
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "default",
+        ConnectionConfig::new("localhost:9092").with_producer_option("transactional.id", "app"),
+    );
+    let connection = Factory::new(config).default_connection();
+
+    let error = connection
+        .publish("ledger")
+        .with_body(json!({"amount": 10}))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TransactionRequired { .. }), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "The [default] Kafka connection has a [transactional.id], so its messages can only be published inside a transaction. Publish them in the closure of kafka::connection(\"default\").transaction()."
+    );
+    fake.assert_nothing_published();
+
+    connection
+        .transaction(1, async |connection| {
+            connection
+                .publish("ledger")
+                .with_body(json!({"amount": 20}))
+                .send()
+                .await
+        })
+        .await
+        .unwrap();
+    fake.assert_published_times(1);
+
+    let error = connection
+        .publish_sync("ledger")
+        .with_body(json!({"amount": 30}))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TransactionRequired { .. }), "{error:?}");
+
+    // Transactions begun on the producer itself work as well.
+    let producer = connection.producer().unwrap();
+    producer
+        .begin_transaction(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    connection
+        .publish("ledger")
+        .with_body(json!({"amount": 40}))
+        .send()
+        .await
+        .unwrap();
+    producer
+        .abort_transaction(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    fake.assert_published_times(2);
+
+    assert!(matches!(
+        connection.publish("ledger").send().await,
+        Err(Error::TransactionRequired { .. })
+    ));
+}

@@ -46,6 +46,11 @@ pub enum Error {
     /// The transaction failed with a fatal error. The producer can not be used anymore, so its
     /// connection replaces it with a new one.
     TransactionFatal(KafkaError),
+    /// A message was published through a connection with a `transactional.id` outside of a
+    /// transaction. Kafka only accepts messages from such a producer inside a transaction, so
+    /// they must be published in the closure of
+    /// [`Connection::transaction`](crate::Connection::transaction).
+    TransactionRequired { connection: String },
     /// The message could not be serialized.
     Serialization(String),
     /// The message could not be deserialized.
@@ -115,6 +120,10 @@ impl fmt::Display for Error {
                     "This transaction failed with a fatal error, so its producer can not be used anymore. Reason: {error}"
                 )
             }
+            Error::TransactionRequired { connection } => write!(
+                f,
+                "The [{connection}] Kafka connection has a [transactional.id], so its messages can only be published inside a transaction. Publish them in the closure of kafka::connection(\"{connection}\").transaction()."
+            ),
             Error::Serialization(message) => write!(f, "Unable to serialize the message: {message}"),
             Error::Deserialization(message) => write!(f, "Unable to deserialize the message: {message}"),
             Error::SchemaRegistry(message) => write!(f, "{message}"),

@@ -383,6 +383,18 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether the producer of this connection has a `transactional.id`, in the `options` of the
+    /// connection or in its producer options, so it only publishes messages inside transactions.
+    /// A blank `transactional.id`, such as one read from an environment variable that is not
+    /// set, is ignored.
+    pub fn is_transactional(&self) -> bool {
+        self.producer
+            .options
+            .get(TRANSACTIONAL_ID)
+            .or_else(|| self.options.get(TRANSACTIONAL_ID))
+            .is_some_and(|id| !id.trim().is_empty())
+    }
+
     /// The connection options shared by producers and consumers: brokers, security and the
     /// `options` of the connection.
     pub(crate) fn client_options(&self) -> Options {
@@ -399,6 +411,13 @@ impl ConnectionConfig {
         let mut options = self.client_options();
         options.extend(self.producer.options.clone());
         options.retain(|key, _| !CONSUMER_ONLY_CONFIG_OPTIONS.contains(&key.as_str()));
+
+        // librdkafka ignores an empty id, but trims a blank one into an empty id, which makes
+        // the producer transactional.
+        if !self.is_transactional() {
+            options.shift_remove(TRANSACTIONAL_ID);
+        }
+
         options
     }
 }
@@ -633,6 +652,8 @@ impl FromStr for RebalanceStrategy {
     }
 }
 
+pub(crate) const TRANSACTIONAL_ID: &str = "transactional.id";
+
 pub(crate) const PRODUCER_ONLY_CONFIG_OPTIONS: &[&str] = &[
     "transactional.id",
     "transaction.timeout.ms",
@@ -762,6 +783,50 @@ mod tests {
         assert_eq!(connection.resolved_security_protocol(), SecurityProtocol::SaslSsl);
         assert_eq!(connection.consumer.options["auto.offset.reset"], "earliest");
         assert_eq!(connection.producer.options["compression.codec"], "snappy");
+    }
+
+    #[test]
+    fn connections_with_a_transactional_id_are_transactional() {
+        let connection = ConnectionConfig::new("localhost:9092");
+        assert!(!connection.is_transactional());
+
+        assert!(
+            connection
+                .clone()
+                .with_producer_option("transactional.id", "app")
+                .is_transactional()
+        );
+        assert!(
+            connection
+                .clone()
+                .with_option("transactional.id", "app")
+                .is_transactional()
+        );
+        assert!(
+            connection
+                .clone()
+                .with_option("transactional.id", "app")
+                .producer_client_options()
+                .contains_key("transactional.id")
+        );
+    }
+
+    #[test]
+    fn a_blank_transactional_id_does_not_make_the_connection_transactional() {
+        for id in ["", "  "] {
+            let connection = ConnectionConfig::new("localhost:9092").with_producer_option("transactional.id", id);
+
+            assert!(!connection.is_transactional());
+            assert!(!connection.producer_client_options().contains_key("transactional.id"));
+        }
+
+        // The producer options override the options of the connection.
+        let connection = ConnectionConfig::new("localhost:9092")
+            .with_option("transactional.id", "app")
+            .with_producer_option("transactional.id", "");
+
+        assert!(!connection.is_transactional());
+        assert!(!connection.producer_client_options().contains_key("transactional.id"));
     }
 
     #[test]

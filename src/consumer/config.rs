@@ -345,7 +345,7 @@ impl ConsumerConfig {
         );
 
         // Dead letter queue messages are not published in transactions.
-        producer_options.shift_remove("transactional.id");
+        producer_options.shift_remove(crate::config::TRANSACTIONAL_ID);
         producer_options
     }
 }
@@ -367,6 +367,17 @@ mod tests {
         assert_eq!(consumer["session.timeout.ms"], "6000");
         assert!(!producer.contains_key("session.timeout.ms"));
         assert_eq!(producer["linger.ms"], "5");
+    }
+
+    #[test]
+    fn the_dead_letter_queue_producer_is_never_transactional() {
+        let connection = ConnectionConfig::new("localhost:9092")
+            .with_option("transactional.id", "app")
+            .with_producer_option("transactional.id", "app");
+        let mut config = ConsumerConfig::new("default", &connection);
+        config.custom_options.insert("transactional.id".into(), "app".into());
+
+        assert!(!config.producer_options().contains_key("transactional.id"));
     }
 
     #[test]
