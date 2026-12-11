@@ -3,7 +3,7 @@ title: Handling failed messages
 weight: 6
 ---
 
-When a message handler returns an error, or the deserializer can't decode the message, the error is logged through the consumer [logger](../advanced-usage/custom-loggers.md) and reported through the application's error handler. Outside an application, it is written to `tracing` under the `laravel_kafka` target. What happens to the message next depends on how the consumer is configured.
+When a message handler returns an error, or the deserializer can't decode the message, the error is reported through the application's error handler, once its retries are used. It is reported in a `kafka` tracing span holding the consumer, connection, group, topic, partition, offset and attempts of the failed message, so the log line of the report carries them, without the payload of the message, which may hold personal data. The error is reported as the handler returned it, so like any reported error, it is not logged when the error handler ignores its type, for instance one added with `dont_report`. The `MessageFailed` [event](../advanced-usage/events.md) is dispatched for every failed message, whether it is reported or not, and retries dispatch the `RetryingMessage` event without being logged. Outside an application, the error is logged once with [tracing](https://crates.io/crates/tracing), under the `laravel_kafka` target, with the same fields. What happens to the message next depends on how the consumer is configured.
 
 ```+parse
 <x-sponsors.request-sponsor/>
@@ -219,7 +219,7 @@ let consumer = kafka::consumer(["orders"])
     .build()?;
 ```
 
-The callbacks run before the message is sent to the dead letter queue, skipped, or stops the consumer, and they can't change what happens to it. An error returned by the `failed` function is reported, and the message is handled as usual.
+The callbacks run before the message is sent to the dead letter queue, skipped, or stops the consumer, and they can't change what happens to it. An error returned by the `failed` function is reported with the same context as the failed message, and the message is handled as usual.
 
 To be notified of the failed messages of every consumer, listen to the `MessageFailed` [event](../advanced-usage/events.md), which is dispatched right before the failure callbacks are called. The `RetryingMessage` event is dispatched before each retry.
 

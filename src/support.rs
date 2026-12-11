@@ -225,13 +225,53 @@ pub(crate) fn report_undelivered(failure: crate::error::MessageNotDelivered) {
     }
 }
 
-/// Report a handler error through the application's error handler, keeping its type, or log it
-/// outside an application.
-pub(crate) fn report_failure(error: crate::error::HandlerError) {
+/// Where a failed message was consumed: the context its failure is reported with. The payload of
+/// the message is left out, as it may hold personal data.
+pub(crate) struct FailureContext<'a> {
+    pub(crate) consumer: &'a str,
+    pub(crate) connection: Option<&'a str>,
+    pub(crate) group: Option<&'a str>,
+    pub(crate) message: &'a crate::message::ConsumerMessage,
+}
+
+/// Report the error of a failed message, or of a failure callback, through the application's
+/// error handler, or log it outside an application. Each failure is reported once.
+///
+/// The error is reported as it was returned, so the application's reporting rules, such as
+/// `dont_report`, still apply to it. The failed message is the context of a `kafka` span the
+/// error is reported in, instead of being added to the error, so the log line of the report
+/// carries the consumer, connection, group, topic, partition, offset and attempts. Outside an
+/// application, they are the fields of the logged event.
+pub(crate) fn report_failure(error: crate::error::HandlerError, context: &FailureContext<'_>) {
+    let message = context.message;
+
     if laravel::context::Context::current().is_some() {
-        laravel::report(laravel::Error::from(error));
+        let span = tracing::error_span!(
+            target: "laravel_kafka",
+            "kafka",
+            consumer = context.consumer,
+            connection = context.connection,
+            group = context.group,
+            topic = message.topic_name(),
+            partition = message.partition(),
+            offset = message.offset(),
+            attempts = message.attempts(),
+        );
+        let _entered = span.enter();
+
+        laravel::report(error.to_report());
     } else {
-        tracing::error!(target: "laravel_kafka", "{error}");
+        tracing::error!(
+            target: "laravel_kafka",
+            consumer = context.consumer,
+            connection = context.connection,
+            group = context.group,
+            topic = message.topic_name(),
+            partition = message.partition(),
+            offset = message.offset(),
+            attempts = message.attempts(),
+            "{error}"
+        );
     }
 }
 

@@ -1,5 +1,7 @@
 //! Tests of the fakes, which do not need a Kafka cluster.
 
+mod logs;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -460,6 +462,50 @@ async fn a_failed_message_stops_the_consumer_by_default() {
         "{error:?}"
     );
     assert_eq!(*calls.lock().unwrap(), ["0:1", "1:1", "failed:1:The order is invalid"]);
+}
+
+#[tokio::test]
+async fn failures_are_logged_once_with_the_message_as_context_outside_an_application() {
+    let fake = kafka::fake();
+    fake.should_receive_messages([ConsumerMessage::new("orders")
+        .with_partition(2)
+        .with_offset(7)
+        .with_key("order-7")
+        .with_body(json!({"fail": true, "email": "jane@example.com"}))]);
+    let calls = Calls::default();
+
+    let (consumed, logs) = logs::Logs::record(
+        kafka::consumer(["orders"])
+            .with_name("orders-consumer")
+            .using_handler(Failing(calls.clone()))
+            .retry_failed_messages(2, std::time::Duration::ZERO)
+            .skip_failed_messages()
+            .build()
+            .unwrap()
+            .consume(),
+    )
+    .await;
+    consumed.unwrap();
+
+    // Retries are not logged, and the failure and the error of the failed hook are logged once each.
+    let lines = logs.of("laravel_kafka");
+    let messages: Vec<&str> = lines.iter().map(|line| line.message.as_str()).collect();
+    assert_eq!(messages, ["The order is invalid", "The failed hook failed"]);
+
+    for line in &lines {
+        assert_eq!(line.fields["consumer"], "orders-consumer");
+        assert_eq!(line.fields["connection"], "default");
+        assert_eq!(line.fields["topic"], "orders");
+        assert_eq!(line.fields["partition"], "2");
+        assert_eq!(line.fields["offset"], "7");
+        assert_eq!(line.fields["attempts"], "3");
+    }
+
+    // Neither the payload nor the key of the message is logged.
+    for line in logs.all() {
+        assert!(!line.values().contains("jane@example.com"), "{line:?}");
+        assert!(!line.values().contains("order-7"), "{line:?}");
+    }
 }
 
 #[tokio::test]

@@ -72,7 +72,6 @@ pub mod error;
 pub mod events;
 mod facade;
 mod factory;
-pub mod logger;
 pub mod message;
 pub mod producer;
 mod provider;

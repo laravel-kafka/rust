@@ -2,6 +2,7 @@
 //! the commands, handlers injecting services, and fakes scoped to the application.
 
 mod common;
+mod logs;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -877,6 +878,131 @@ async fn failed_messages_dispatch_the_retrying_failed_and_skipped_events() {
         .assert_dispatched_where::<MessageConsumed>(|event| event.message.body()["id"] == 1)
         .assert_dispatched_where::<ConsumerStopped>(|event| event.reason == StopReason::Empty && event.error.is_none())
         .assert_not_dispatched::<MessageSentToDlq>();
+}
+
+#[derive(Debug)]
+struct InvalidOrder;
+
+impl std::fmt::Display for InvalidOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The order is invalid")
+    }
+}
+
+impl std::error::Error for InvalidOrder {}
+
+/// A handler rejecting every order, whose failed hook fails too.
+struct RejectOrders;
+
+#[async_trait]
+impl laravel_kafka::Handler for RejectOrders {
+    async fn handle(&self, _message: ConsumerMessage, _consumer: Consumer) -> laravel_kafka::HandlerResult {
+        Err(HandlerError::from_laravel(InvalidOrder.into()))
+    }
+
+    async fn failed(&self, _message: &ConsumerMessage, _error: &HandlerError) -> laravel_kafka::HandlerResult {
+        Err(HandlerError::msg("The failed hook failed"))
+    }
+}
+
+fn order_with_personal_data() -> ConsumerMessage {
+    ConsumerMessage::new("orders")
+        .with_partition(2)
+        .with_offset(7)
+        .with_key("order-7")
+        .with_body(json!({ "email": "jane@example.com" }))
+}
+
+/// An application recording the errors it reports, ignoring `InvalidOrder` when asked.
+fn reporting_application(ignore_invalid_orders: bool) -> (Application, Arc<Mutex<Vec<laravel::Error>>>) {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reports.clone();
+
+    let app = common::configure()
+        .with_errors(move |errors, _| {
+            if ignore_invalid_orders {
+                errors.dont_report::<InvalidOrder>();
+            }
+
+            errors.report_all(move |error| recorded.lock().unwrap().push(error.clone()));
+        })
+        .create();
+
+    (app, reports)
+}
+
+/// Consume the order with personal data, retrying it twice, then skipping it.
+async fn reject_the_order_with_personal_data() -> laravel::event::EventFake {
+    let events = laravel::event::fake();
+    let kafka = kafka::fake();
+    kafka.should_receive_message(order_with_personal_data());
+
+    kafka::consumer(["orders"])
+        .with_name("orders-consumer")
+        .using_handler(RejectOrders)
+        .retry_failed_messages(2, Duration::ZERO)
+        .skip_failed_messages()
+        .build()
+        .unwrap()
+        .consume()
+        .await
+        .unwrap();
+
+    events
+}
+
+#[laravel::test]
+async fn failed_messages_are_reported_once_with_the_message_as_context() {
+    let (app, reports) = reporting_application(false);
+
+    let (events, logs) = logs::Logs::record(app.scope(reject_the_order_with_personal_data)).await;
+
+    events
+        .assert_dispatched_times::<RetryingMessage>(2)
+        .assert_dispatched_times::<MessageFailed>(1);
+
+    // The failure is reported once, as the error the handler returned, and so is the error of
+    // the failed hook. Retries are not logged.
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports[0].is::<InvalidOrder>(), "{:?}", reports[0]);
+    assert_eq!(reports[1].to_string(), "The failed hook failed");
+    assert!(logs.of("laravel_kafka").is_empty(), "{:?}", logs.of("laravel_kafka"));
+
+    let lines = logs.of("laravel::errors");
+    let messages: Vec<&str> = lines.iter().map(|line| line.message.as_str()).collect();
+    assert_eq!(messages, ["The order is invalid", "The failed hook failed"]);
+
+    for line in &lines {
+        let kafka = &line.spans["kafka"];
+        assert_eq!(kafka["consumer"], "orders-consumer");
+        assert_eq!(kafka["connection"], "default");
+        assert_eq!(kafka["topic"], "orders");
+        assert_eq!(kafka["partition"], "2");
+        assert_eq!(kafka["offset"], "7");
+        assert_eq!(kafka["attempts"], "3");
+    }
+
+    // Neither the payload nor the key of the message is logged.
+    for line in logs.all() {
+        assert!(!line.values().contains("jane@example.com"), "{line:?}");
+        assert!(!line.values().contains("order-7"), "{line:?}");
+    }
+}
+
+#[laravel::test]
+async fn failed_messages_follow_the_reporting_rules_of_the_application() {
+    let (app, reports) = reporting_application(true);
+
+    let (events, logs) = logs::Logs::record(app.scope(reject_the_order_with_personal_data)).await;
+
+    // The failure is not reported, but the listeners are still told about it.
+    events.assert_dispatched_times::<MessageFailed>(1);
+
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].to_string(), "The failed hook failed");
+    assert_eq!(logs.of("laravel::errors").len(), 1);
 }
 
 #[laravel::test(app = common::create)]

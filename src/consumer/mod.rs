@@ -39,7 +39,9 @@ use crate::factory::Services;
 use crate::message::{ConsumerMessage, Headers, Offset, TopicPartition, owned_headers};
 use crate::producer::{HandlingAttempt, Undelivered};
 use crate::serializers::MessageDeserializer;
-use crate::support::{AtomicTimestamp, MessageCounter, NativeSleeper, Retryable, Timer, report_failure};
+use crate::support::{
+    AtomicTimestamp, FailureContext, MessageCounter, NativeSleeper, Retryable, Timer, report_failure,
+};
 use handler::Pipeline;
 
 /// Errors received from Kafka that do not stop the consumer.
@@ -411,7 +413,7 @@ impl Consumer {
 
     /// Messages published by the handler are delivered before committing, and a commit without
     /// any offset to commit is not an error. Other errors are returned to the handler without
-    /// being logged here: one it does not handle fails the message, which is logged and reported.
+    /// being reported here: one it does not handle fails the message, which is reported.
     async fn commit_with(&self, offsets: CommitOffsets, asynchronously: bool) -> Result<()> {
         let Some(state) = self.state() else {
             return match self.inner.backend {
@@ -802,8 +804,6 @@ impl Consumer {
             return Ok(());
         }
 
-        self.services().logger.error(None, Some(&error), "CONSUMER");
-
         Err(Error::Consumer {
             message: error.to_string(),
             code,
@@ -866,8 +866,6 @@ impl Consumer {
                 return self.handle_failed_message(handled, error, state).await;
             }
 
-            self.services().logger.error(Some(&handled), Some(&error), "RETRY");
-
             crate::events::dispatch(RetryingMessage {
                 message: handled,
                 error,
@@ -924,8 +922,15 @@ impl Consumer {
         error: HandlerError,
         state: Option<&RunState>,
     ) -> Result<()> {
-        self.services().logger.error(Some(&message), Some(&error), "ERROR");
-        report_failure(error.clone());
+        let name = self.name();
+        let context = FailureContext {
+            consumer: &name,
+            connection: Some(self.connection_name()),
+            group: self.group_id(),
+            message: &message,
+        };
+
+        report_failure(error.clone(), &context);
 
         crate::events::dispatch(MessageFailed {
             message: message.clone(),
@@ -934,7 +939,7 @@ impl Consumer {
         })
         .await;
 
-        self.inner.pipeline.failed(&message, &error).await;
+        self.inner.pipeline.failed(&error, &context).await;
 
         if self.inner.config.should_send_to_dlq() {
             return self.send_to_dead_letter_queue(message, error, state).await;
