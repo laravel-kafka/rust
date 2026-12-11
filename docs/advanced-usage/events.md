@@ -41,7 +41,7 @@ To follow a message across events and applications, use its [message id](../prod
 
 The `connection` of the producer events is the name of the connection the message was published on, so listeners can tell the clusters of an application apart, or publish a message again on the same one.
 
-The producer waits for the delivery of the queued messages when it flushes them, so `MessageDelivered` and `MessageDeliveryFailed` are dispatched when the messages are flushed. See [producing messages](../producing-messages/producing-messages.md) for when queued messages are flushed.
+`MessageDelivered` and `MessageDeliveryFailed` are dispatched as soon as Kafka reports the delivery of a message, in the order the deliveries are reported, by a task running in the application context the producer was created in. When a flush returns, the events of every message it flushed have been dispatched. See [producing messages](../producing-messages/producing-messages.md) for when queued messages are flushed.
 
 ### Consumer events
 
