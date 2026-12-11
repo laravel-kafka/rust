@@ -1038,6 +1038,73 @@ async fn transactions_can_not_be_nested() {
 }
 
 #[tokio::test]
+async fn the_factory_runs_transactions_on_the_default_connection() {
+    let fake = kafka::fake();
+    let mut config = KafkaConfig::default();
+    config.add_connection(
+        "payments",
+        ConnectionConfig::new("localhost:9092").with_producer_option("transactional.id", "app"),
+    );
+    config.default = "payments".into();
+    let factory = Factory::new(config);
+
+    let name = factory
+        .transaction(1, async |connection| {
+            connection
+                .publish("ledger")
+                .with_body(json!({"amount": 10}))
+                .send()
+                .await?;
+
+            Ok::<_, Error>(connection.name().to_owned())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(name, "payments");
+    fake.assert_published_on_times("ledger", 1);
+
+    // Failing callbacks abort the transaction and return their error.
+    let error = factory
+        .transaction(1, async |_connection| {
+            Err::<(), _>(Error::InvalidArgument("rolled back".into()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "rolled back");
+}
+
+#[tokio::test]
+async fn the_factory_requires_a_transactional_default_connection() {
+    let _fake = kafka::fake();
+
+    let error = Factory::new(KafkaConfig::default())
+        .transaction(1, async |_connection| Ok::<_, Error>(()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Transactions require a [transactional.id] in the producer options of the [default] Kafka connection."
+    );
+}
+
+#[tokio::test]
+async fn faked_connections_have_no_lag() {
+    let _fake = kafka::fake();
+    // No broker listens on the port, so measuring the lag would fail if it connected to Kafka.
+    let mut config = KafkaConfig::default();
+    config.add_connection("default", ConnectionConfig::new("127.0.0.1:1"));
+    let factory = Factory::new(config);
+
+    let lag = factory
+        .lag("orders", ["orders"], std::time::Duration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(lag.is_empty());
+}
+
+#[tokio::test]
 async fn faked_transactional_connections_only_publish_inside_a_transaction() {
     let fake = kafka::fake();
     let mut config = KafkaConfig::default();

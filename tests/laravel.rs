@@ -106,6 +106,54 @@ async fn the_application_configuration_replaces_the_environment(_app: Applicatio
     assert_eq!(kafka::connection("analytics").config().brokers, "analytics:9092");
 }
 
+fn with_a_transactional_default_connection() -> Application {
+    common::configure()
+        .with_config(|config, _env| {
+            config
+                .section_mut::<KafkaConfig>()
+                .connection_mut("default")
+                .producer
+                .options
+                .insert("transactional.id".into(), "app".into());
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_transactional_default_connection)]
+async fn faked_transactions_run_on_the_default_connection_and_record_their_messages(_app: Application) {
+    let kafka = kafka::fake();
+
+    let result = kafka::transaction(3, async |connection| {
+        assert_eq!(connection.name(), "default");
+        connection
+            .publish("ledger")
+            .with_body(json!({ "amount": 10 }))
+            .send()
+            .await?;
+
+        Ok::<_, kafka::Error>("done")
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(result, "done");
+    kafka.assert_published_on_times("ledger", 1);
+}
+
+#[laravel::test(app = with_brokers)]
+async fn faked_connections_have_no_lag(_app: Application) {
+    let _kafka = kafka::fake();
+
+    let lag = kafka::lag("orders", ["orders"], Duration::from_secs(10)).await.unwrap();
+    assert!(lag.is_empty());
+
+    let lag = kafka::connection("analytics")
+        .lag("orders", ["orders"], Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(lag.is_empty());
+}
+
 #[laravel::test(app = common::create)]
 async fn consumers_are_discovered_with_their_options(app: Application) {
     let registry = app.resolve::<ConsumerRegistry>().await;

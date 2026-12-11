@@ -1371,6 +1371,55 @@ async fn the_lag_of_a_consumer_group_is_measured() {
 }
 
 #[tokio::test]
+async fn the_factory_measures_the_lag_on_the_default_connection() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(2);
+    cluster.publish(&topic, 3).await;
+
+    let lag = cluster
+        .factory
+        .lag("not-consuming", [topic.as_str()], Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert_eq!(lag.len(), 2);
+    assert_eq!(lag.iter().map(|partition| partition.high_watermark).sum::<i64>(), 3);
+    assert!(
+        lag.iter()
+            .all(|partition| partition.topic == topic && partition.lag.is_none())
+    );
+}
+
+#[tokio::test]
+async fn the_factory_runs_transactions_on_the_default_connection() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let mut config = cluster.factory.config().clone();
+    config.default = "transactional".into();
+    let factory = Factory::new(config);
+
+    let committed = factory
+        .transaction(3, async |connection| {
+            connection.publish(&topic).with_body(json!({"id": 0})).send().await?;
+            connection.publish(&topic).with_body(json!({"id": 1})).send().await?;
+
+            Ok::<_, Error>(connection.name().to_owned())
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, "transactional");
+
+    let lag = factory
+        .lag("not-consuming", [topic.as_str()], Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // The two messages, and the commit marker of the transaction on a real cluster, which the mock
+    // cluster does not write.
+    assert!(lag[0].high_watermark >= 2, "{lag:?}");
+}
+
+#[tokio::test]
 async fn messages_purged_by_an_aborted_transaction_do_not_fail_the_next_flush() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);

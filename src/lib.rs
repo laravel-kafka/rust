@@ -97,8 +97,8 @@ pub use consumer::{
 pub use context::{DeliveryReport, KafkaContext, RebalanceEvent};
 pub use error::{BoxError, Error, HandlerError, HandlerResult, Result};
 pub use facade::{
-    config, configure, connection, consumer, consumer_for, create_consumer, default_connection, factory, flush,
-    publish, publish_sync, swap,
+    config, configure, connection, consumer, consumer_for, create_consumer, default_connection, factory, flush, lag,
+    publish, publish_sync, swap, transaction,
 };
 pub use factory::Factory;
 pub use message::{ConsumerMessage, Headers, Message, Offset, TopicPartition};

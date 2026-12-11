@@ -385,6 +385,9 @@ impl Connection {
     /// comparing the offsets committed by the group with the offsets the next messages
     /// published to each partition get. The consumer group is not joined, so its consumers are
     /// not rebalanced.
+    ///
+    /// While Kafka is faked, connections don't connect to Kafka, so consumer groups have no lag
+    /// and this returns an empty list.
     pub async fn lag<I, S>(
         &self,
         group_id: impl Into<String>,
@@ -395,6 +398,10 @@ impl Connection {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        if testing::current_fake().is_some() {
+            return Ok(Vec::new());
+        }
+
         let mut options: Options = self.inner.config.client_options();
         options.extend(self.inner.config.consumer.options.clone());
         options.insert("group.id".into(), group_id.into());
