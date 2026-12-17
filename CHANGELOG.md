@@ -2,6 +2,10 @@
 
 All relevant changes to `laravel-kafka-rs` will be documented here.
 
+## [2026-12-17 v0.3.1](https://github.com/laravel-kafka/rust/compare/v0.3.0...v0.3.1)
+* Skip waits for idle producers and reduce message copying in the consumer loop by [@mateusjunges](https://github.com/mateusjunges) in [#25](https://github.com/laravel-kafka/rust/pull/25)
+* Keep consumers responsive to shutdown signals while processing a backlog by [@mateusjunges](https://github.com/mateusjunges) in [#25](https://github.com/laravel-kafka/rust/pull/25)
+
 ## [2026-12-11 v0.3.0](https://github.com/laravel-kafka/rust/compare/v0.2.0...v0.3.0)
 * Replace the producer of a connection after a fatal transaction error, such as being fenced off by a newer producer with the same `transactional.id`, retry retriable errors beginning a transaction, and return `Error::InvalidArgument` for nested transactions by [@mateusjunges](https://github.com/mateusjunges) in [#4](https://github.com/laravel-kafka/rust/pull/4)
 * Return `Error::TransactionRequired` when publishing on a transactional connection outside a transaction, and retry retriable errors aborting a transaction by [@mateusjunges](https://github.com/mateusjunges) in [#5](https://github.com/laravel-kafka/rust/pull/5)
