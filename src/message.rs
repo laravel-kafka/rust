@@ -2,7 +2,7 @@
 
 use indexmap::IndexMap;
 use rdkafka::Message as _;
-use rdkafka::message::{Headers as _, OwnedHeaders, OwnedMessage};
+use rdkafka::message::{BorrowedMessage, Headers as _, OwnedHeaders};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -396,7 +396,7 @@ impl ConsumerMessage {
         self
     }
 
-    pub(crate) fn from_kafka(message: &OwnedMessage, message_id_key: &str) -> Self {
+    pub(crate) fn from_kafka(message: &BorrowedMessage<'_>, message_id_key: &str) -> Self {
         let mut headers = Headers::new();
 
         if let Some(kafka_headers) = message.headers() {

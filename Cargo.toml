@@ -19,6 +19,10 @@ categories = ["api-bindings", "asynchronous"]
 # Imported as `laravel_kafka`, the name of the PHP package. The macros generate paths to it.
 name = "laravel_kafka"
 
+[[bench]]
+name = "consumer"
+harness = false
+
 [features]
 default = []
 # Avro serialization with a Confluent compatible schema registry.

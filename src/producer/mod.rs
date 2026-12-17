@@ -326,10 +326,15 @@ impl Producer {
         deliveries: &Arc<Deliveries>,
         take: bool,
     ) -> (Result<()>, deliveries::TakenFailures) {
-        let generation = deliveries.begin_flush();
-        let pending = deliveries.clone();
-        let flushed = self.flush_until(move || pending.flushed(generation)).await;
+        let flushed = match deliveries.begin_flush() {
+            Some(generation) => {
+                let pending = deliveries.clone();
+                self.flush_until(move || pending.flushed(generation)).await
+            }
+            None => Ok(()),
+        };
 
+        // Even an idle producer can have delivery events or unreported failures.
         (flushed, deliveries.settle(take).await)
     }
 

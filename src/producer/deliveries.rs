@@ -214,6 +214,40 @@ struct Generations {
     pending: BTreeMap<u64, usize>,
 }
 
+/// A completed barrier covers only the events queued before it. Later flushes can skip
+/// the round trip to the dispatching task until another event is queued.
+#[derive(Default)]
+struct EventQueue {
+    sender: Option<mpsc::UnboundedSender<Item>>,
+    queued: u64,
+    settled: u64,
+}
+
+impl EventQueue {
+    /// Boxing the item would allocate for every delivery, to save a copy when the task stopped.
+    #[allow(clippy::result_large_err)]
+    fn send(&mut self, item: Item) -> std::result::Result<(), Item> {
+        let Some(sender) = &self.sender else {
+            return Err(item);
+        };
+
+        sender.send(item).map_err(|error| error.0)?;
+        self.queued += 1;
+
+        Ok(())
+    }
+
+    fn barrier(&self, take: bool) -> Option<(u64, oneshot::Receiver<TakenFailures>)> {
+        if self.queued == self.settled {
+            return None;
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        self.sender.as_ref()?.send(Item::Barrier(sender, take)).ok()?;
+        Some((self.queued, receiver))
+    }
+}
+
 pub(crate) struct Deliveries {
     connection: String,
     report: Option<DeliveryReportCallback>,
@@ -221,7 +255,7 @@ pub(crate) struct Deliveries {
     /// Whether the producer has a `transactional.id`, so it only publishes inside transactions.
     transactional: bool,
     failures: FailureSlot,
-    events: Mutex<Option<mpsc::UnboundedSender<Item>>>,
+    events: Mutex<EventQueue>,
     generations: Mutex<Generations>,
 }
 
@@ -244,7 +278,7 @@ impl Deliveries {
             report_only_errors,
             transactional,
             failures: Arc::default(),
-            events: Mutex::new(None),
+            events: Mutex::default(),
             generations: Mutex::default(),
         }
     }
@@ -292,11 +326,16 @@ impl Deliveries {
         }
     }
 
-    /// Start a flush, returning the generation whose messages it waits for.
-    pub(crate) fn begin_flush(&self) -> u64 {
+    /// Start a flush, returning the generation to wait for only if messages are pending.
+    pub(crate) fn begin_flush(&self) -> Option<u64> {
         let mut generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if generations.pending.is_empty() {
+            return None;
+        }
+
         generations.current += 1;
-        generations.current - 1
+        Some(generations.current - 1)
     }
 
     pub(crate) fn flushed(&self, generation: u64) -> bool {
@@ -308,7 +347,7 @@ impl Deliveries {
     fn start_dispatching(&self) -> bool {
         let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if events.as_ref().is_some_and(|events| !events.is_closed()) {
+        if events.sender.as_ref().is_some_and(|sender| !sender.is_closed()) {
             return true;
         }
 
@@ -318,7 +357,7 @@ impl Deliveries {
 
         let (sender, receiver) = mpsc::unbounded_channel();
         runtime.spawn(DISPATCHING.scope((), dispatch_events(receiver, self.failures.clone())));
-        *events = Some(sender);
+        events.sender = Some(sender);
 
         true
     }
@@ -470,15 +509,16 @@ impl Deliveries {
             return TakenFailures::take(&self.failures, take);
         }
 
-        let (sender, receiver) = oneshot::channel();
-
-        if self.send(Item::Barrier(sender, take)).is_ok()
+        let barrier = self.events.lock().unwrap_or_else(PoisonError::into_inner).barrier(take);
+        if let Some((queued, receiver)) = barrier
             && let Ok(taken) = receiver.await
         {
+            let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+            events.settled = events.settled.max(queued);
             return taken;
         }
 
-        // The dispatching task stopped, recording the failures it held.
+        // No events to wait for, or the dispatching task stopped.
         TakenFailures::take(&self.failures, take)
     }
 
@@ -494,19 +534,9 @@ impl Deliveries {
     /// another thread, since its context may hold the last reference to the application owning
     /// the producer, which must not be dropped on the polling thread. Dropping a failure records it.
     fn queue(&self, item: Item) {
-        if let Err(item) = self.send(item) {
+        let sent = self.events.lock().unwrap_or_else(PoisonError::into_inner).send(item);
+        if let Err(item) = sent {
             std::thread::spawn(move || drop(item));
-        }
-    }
-
-    /// Boxing the item would allocate for every delivery, to save a copy when the task stopped.
-    #[allow(clippy::result_large_err)]
-    fn send(&self, item: Item) -> std::result::Result<(), Item> {
-        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-
-        match events.as_ref() {
-            Some(events) => events.send(item).map_err(|error| error.0),
-            None => Err(item),
         }
     }
 }
@@ -623,6 +653,44 @@ mod tests {
 
     fn topics(failures: &[MessageNotDelivered]) -> Vec<&str> {
         failures.iter().map(|failure| failure.topic.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_barrier_does_not_settle_events_queued_while_it_waits() {
+        let context = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .create()
+            .scope(async || Context::current().unwrap())
+            .await;
+        let deliveries = Deliveries::new("default", None, false, false);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        deliveries.events.lock().unwrap().sender = Some(sender);
+
+        deliveries.queue(Item::Release(context.clone()));
+        let mut first = std::pin::pin!(deliveries.settle(false));
+        assert!(futures::poll!(&mut first).is_pending());
+        deliveries.queue(Item::Release(context));
+
+        // Acknowledge the first barrier while the second item is still queued.
+        assert!(matches!(receiver.try_recv(), Ok(Item::Release(_))));
+        let Item::Barrier(waiter, _) = receiver.try_recv().unwrap() else {
+            panic!("Expected a barrier");
+        };
+        assert!(waiter.send(TakenFailures::take(&deliveries.failures, false)).is_ok());
+        first.await;
+
+        assert!(deliveries.settle(true).now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_idle_flush_still_takes_unreported_failures() {
+        let deliveries = Deliveries::new("default", None, false, false);
+        deliveries.record_failure(failure("orders"));
+
+        assert!(deliveries.begin_flush().is_none());
+        assert!(deliveries.settle(false).await.into_failures().is_empty());
+        assert_eq!(topics(&deliveries.settle(true).await.into_failures()), ["orders"]);
+        assert!(deliveries.settle(true).await.into_failures().is_empty());
     }
 
     #[test]
