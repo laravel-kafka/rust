@@ -172,6 +172,12 @@ LARAVEL_KAFKA_TEST_SCHEMA_REGISTRY=http://localhost:8081 \
 cargo test --features avro --test live
 ```
 
+## Benchmarking the consumer
+
+Run `cargo bench --bench consumer` to compare a consumer on a fresh connection with one whose producer has finished publishing. The benchmark replays the same small JSON messages with and without Laravel event dispatch. It reports the median throughput of five runs, timing 20,000 messages per run after 1,000 warmup messages.
+
+It uses the mock cluster by default. Set `LARAVEL_KAFKA_TEST_BROKERS=localhost:9092` to run against the local test broker instead. The benchmark creates new topics and requires automatic topic creation on that broker.
+
 ## License
 
 The MIT License (MIT). See [LICENSE](LICENSE) for more information.

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rdkafka::consumer::Consumer as _;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
-use rdkafka::message::OwnedMessage;
+use rdkafka::message::BorrowedMessage;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use tokio::sync::Notify;
 
@@ -674,6 +674,10 @@ impl Consumer {
 
                 self.run_after_callbacks();
 
+                // A backlogged consumer and an idle producer can both be ready on every poll.
+                // Give shutdown signals and other tasks a turn when Tokio's budget runs out.
+                tokio::task::consume_budget().await;
+
                 if restart_timer.is_timed_out() {
                     restart_timer = Timer::start(config.restart_interval);
 
@@ -755,7 +759,7 @@ impl Consumer {
 
     /// Fetch the next message. `None` when no message was received, or the consumer was asked
     /// to stop while waiting.
-    async fn receive(&self, state: &RunState) -> Result<Option<OwnedMessage>> {
+    async fn receive<'a>(&self, state: &'a RunState) -> Result<Option<BorrowedMessage<'a>>> {
         let notified = self.inner.stop_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -766,10 +770,9 @@ impl Consumer {
 
         let timeout = Duration::from_millis(self.inner.config.timeout_ms);
 
-        let received: std::result::Result<OwnedMessage, KafkaError> = tokio::select! {
+        let received = tokio::select! {
             result = tokio::time::timeout(timeout, state.consumer.recv()) => match result {
-                Ok(Ok(message)) => Ok(message.detach()),
-                Ok(Err(error)) => Err(error),
+                Ok(received) => received,
                 Err(_) => Err(KafkaError::MessageConsumption(RDKafkaErrorCode::OperationTimedOut)),
             },
             _ = &mut notified => return Ok(None),
@@ -838,7 +841,12 @@ impl Consumer {
         })
     }
 
-    async fn execute_message(&self, services: &Services, state: &RunState, kafka_message: &OwnedMessage) -> Result<()> {
+    async fn execute_message(
+        &self,
+        services: &Services,
+        state: &RunState,
+        kafka_message: &BorrowedMessage<'_>,
+    ) -> Result<()> {
         let message = ConsumerMessage::from_kafka(kafka_message, &services.config.message_id_key);
 
         // Listeners are told that a message was received, before it is deserialized and handled.
@@ -852,31 +860,31 @@ impl Consumer {
             Ok(deserialized) => self.process_message(deserialized, Some(state)).await?,
             // A message that can't be deserialized fails without reaching the handler.
             Err(error) => {
-                self.handle_failed_message(message.clone(), HandlerError::new(error), Some(state))
+                self.handle_failed_message(message, HandlerError::new(error), Some(state))
                     .await?
             }
         }
 
         self.flush_producers().await;
-        self.store_offset_if_required(state, &message)
+        self.store_offset_if_required(state, kafka_message)
     }
 
     /// Handle the message, calling the handler again while it fails and has retries left,
-    /// waiting for the backoff between attempts, with a copy of the message holding the attempt
-    /// number. Retries stop early when the consumer is asked to stop consuming, or when the
+    /// waiting for the backoff between attempts and updating the attempt number.
+    /// Retries stop early when the consumer is asked to stop consuming, or when the
     /// error does not match the retry condition. A message that still fails is sent to the dead
     /// letter queue, skipped, or stops the consumer.
-    async fn process_message(&self, message: ConsumerMessage, state: Option<&RunState>) -> Result<()> {
+    async fn process_message(&self, mut message: ConsumerMessage, state: Option<&RunState>) -> Result<()> {
         let config = &self.inner.config;
         let mut attempt = 1;
 
         loop {
-            let handled = message.clone().with_attempts(attempt);
+            message = message.with_attempts(attempt);
 
-            let error = match self.run_attempt(handled.clone()).await? {
+            let error = match self.run_attempt(&message).await? {
                 Ok(()) => {
                     crate::events::dispatch(MessageConsumed {
-                        message: handled,
+                        message,
                         consumer: self.clone(),
                     })
                     .await;
@@ -891,11 +899,11 @@ impl Consumer {
                 || !config.should_retry_failed_message(&error)
             {
                 // The failed message is the one the handler last received.
-                return self.handle_failed_message(handled, error, state).await;
+                return self.handle_failed_message(message, error, state).await;
             }
 
             crate::events::dispatch(RetryingMessage {
-                message: handled,
+                message: message.clone(),
                 error,
                 consumer: self.clone(),
             })
@@ -921,7 +929,7 @@ impl Consumer {
     /// When they are still queued after the flush timeout of their connection, the problem lies
     /// with Kafka rather than with the message, and the next message would fail the same way, so
     /// the consumer stops without committing it, instead of retrying it or handling it as failed.
-    async fn run_attempt(&self, message: ConsumerMessage) -> Result<std::result::Result<(), HandlerError>> {
+    async fn run_attempt(&self, message: &ConsumerMessage) -> Result<std::result::Result<(), HandlerError>> {
         let attempt = Arc::new(HandlingAttempt::default());
 
         if let Err(error) = attempt.run(self.run_pipeline(message.clone())).await {
@@ -1093,15 +1101,12 @@ impl Consumer {
 
     /// Store the offset of a processed message. librdkafka commits the stored offsets in the
     /// background, every `auto.commit.interval.ms`, and when the consumer is closed.
-    fn store_offset_if_required(&self, state: &RunState, message: &ConsumerMessage) -> Result<()> {
+    fn store_offset_if_required(&self, state: &RunState, message: &BorrowedMessage<'_>) -> Result<()> {
         if !self.inner.config.should_store_offsets_after_processing() {
             return Ok(());
         }
 
-        match state
-            .consumer
-            .store_offset(message.topic_name(), message.partition(), message.offset())
-        {
+        match state.consumer.store_offset_from_message(message) {
             // The partition was revoked while the message was processed. Its new owner
             // resumes from the last committed offset, so there is nothing to store.
             Err(error) if error.rdkafka_error_code() == Some(RDKafkaErrorCode::State) => Ok(()),

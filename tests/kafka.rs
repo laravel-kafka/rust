@@ -850,6 +850,26 @@ async fn events_are_dispatched_to_the_application() {
 }
 
 #[tokio::test]
+async fn flushing_an_idle_producer_completes_without_yielding() {
+    use futures::FutureExt;
+
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    let producer = cluster.factory.default_connection().producer().unwrap();
+
+    cluster.publish(&topic, 1).await;
+    assert!(matches!(producer.flush().now_or_never(), Some(Ok(()))));
+
+    // The same holds once a Laravel delivery event has been dispatched.
+    application()
+        .scope(async || {
+            cluster.publish(&topic, 1).await;
+            assert!(matches!(producer.flush().now_or_never(), Some(Ok(()))));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn delivery_events_are_dispatched_by_the_time_flush_returns() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
@@ -1940,6 +1960,32 @@ async fn consumers_stop_when_a_restart_signal_is_sent() {
 }
 
 #[tokio::test]
+async fn a_busy_consumer_still_polls_its_shutdown_signal() {
+    let cluster = Cluster::new();
+    let topic = cluster.topic(1);
+    cluster.publish(&topic, 1000).await;
+
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let signal = shutdown.clone();
+    let consumer = cluster
+        .consumer([topic.as_str()])
+        .assign_partitions([TopicPartition::new(&topic, 0).with_offset(Offset::Beginning)])
+        .stop_after_messages(1000)
+        .stop_after_seconds(20)
+        .with_handler(move |message: ConsumerMessage| {
+            if message.offset() == 0 {
+                signal.notify_one();
+            }
+            std::future::ready(())
+        })
+        .build()
+        .unwrap();
+
+    consumer.consume_until(shutdown.notified()).await.unwrap();
+    assert!((1..1000).contains(&consumer.consumed_messages_count()));
+}
+
+#[tokio::test]
 async fn consumers_can_be_stopped_from_another_task() {
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
@@ -2373,14 +2419,23 @@ async fn the_consumer_stops_without_retrying_when_published_messages_are_not_del
 
 #[tokio::test]
 async fn committing_returns_the_delivery_failure_of_a_published_message() {
+    use laravel_kafka::rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
     let cluster = Cluster::new();
     let topic = cluster.topic(1);
-    let invoices = cluster.rejecting_topic();
+    let invoices = cluster.topic(1);
     cluster.publish(&topic, 1).await;
+
+    // Reject delivery, since a topic metadata error can fail send() before the handler commits.
+    cluster.cluster.request_errors(
+        RDKafkaApiKey::Produce,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED],
+    );
 
     let committed = Arc::new(Mutex::new(None));
     let result = committed.clone();
     let factory = cluster.factory.clone();
+    let published_to = invoices.clone();
 
     let error = cluster
         .consumer([topic.as_str()])
@@ -2388,12 +2443,12 @@ async fn committing_returns_the_delivery_failure_of_a_published_message() {
         .stop_after_seconds(20)
         .with_handler(move |message: ConsumerMessage, consumer: Consumer| {
             let factory = factory.clone();
-            let invoices = invoices.clone();
+            let invoices = published_to.clone();
             let result = result.clone();
             async move {
                 factory.publish(&invoices).with_body(json!({"order": 1})).send().await?;
                 let commit = consumer.commit(&message).await;
-                *result.lock().unwrap() = Some(commit.map_err(|error| error.to_string()));
+                *result.lock().unwrap() = Some(commit);
 
                 // Ignoring the error does not keep the message from failing.
                 Ok(())
@@ -2407,8 +2462,8 @@ async fn committing_returns_the_delivery_failure_of_a_published_message() {
 
     assert!(matches!(error, Error::StoppedOnFailure { .. }), "{error}");
 
-    let commit = committed.lock().unwrap().clone().expect("the handler committed");
-    assert!(commit.unwrap_err().contains("rejecting-"));
+    let commit = committed.lock().unwrap().take().expect("the handler committed");
+    assert!(matches!(commit, Err(Error::MessageNotDelivered(failure)) if failure.topic == invoices));
 }
 
 #[tokio::test]
