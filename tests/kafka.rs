@@ -850,6 +850,73 @@ async fn events_are_dispatched_to_the_application() {
 }
 
 #[tokio::test]
+async fn consuming_does_not_wait_for_an_idle_producer() {
+    assert_consumer_finishes_ready_messages(&Cluster::new()).await;
+}
+
+#[tokio::test]
+async fn consuming_does_not_wait_for_an_idle_producer_with_laravel_events() {
+    let cluster = Cluster::new();
+    // Both the application's factory and the consumer's connection flush the same producer.
+    let factory = cluster.factory.clone();
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_providers(|providers| {
+            providers.add(laravel_kafka::KafkaServiceProvider::new());
+        })
+        .with_services(move |services| {
+            services.instance(factory);
+        })
+        .create();
+
+    app.scope(async || assert_consumer_finishes_ready_messages(&cluster).await)
+        .await;
+}
+
+async fn assert_consumer_finishes_ready_messages(cluster: &Cluster) {
+    const MESSAGES: usize = 8;
+
+    let topic = cluster.topic(1);
+    // Publish and flush on the consumer's connection so the producer exists but is idle.
+    cluster.publish(&topic, MESSAGES).await;
+
+    let handled = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let after = finished.clone();
+    let consumer = cluster
+        .consumer([topic.as_str()])
+        .assign_partitions([TopicPartition::new(&topic, 0).with_offset(Offset::Beginning)])
+        .with_handler(counting_handler(&handled))
+        .after_consuming(move |consumer| {
+            after.store(consumer.consumed_messages_count() as usize, Ordering::SeqCst);
+        })
+        .stop_after_messages(MESSAGES as u64)
+        .stop_after_seconds(20)
+        .build()
+        .unwrap();
+
+    // The consumer may wait for a fetch or yield between records. With no deliveries
+    // pending, the handler and the after callback should run in the same poll.
+    let mut run = std::pin::pin!(consumer.consume());
+    std::future::poll_fn(|cx| {
+        let result = run.as_mut().poll(cx);
+        if result.is_pending() {
+            assert_eq!(
+                handled.load(Ordering::SeqCst),
+                finished.load(Ordering::SeqCst),
+                "the consumer suspended after handling a message with no pending deliveries"
+            );
+        }
+        result
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(handled.load(Ordering::SeqCst), MESSAGES);
+    assert_eq!(finished.load(Ordering::SeqCst), MESSAGES);
+}
+
+#[tokio::test]
 async fn flushing_an_idle_producer_completes_without_yielding() {
     use futures::FutureExt;
 
